@@ -2637,6 +2637,7 @@ public class KVMStorageProcessor implements StorageProcessor {
         } finally {
             closeRbdImage(rbd, image, disk.getName());
             destroyRadosIoCtx(r, io, disk.getName());
+            shutDownRados(r);
         }
         return snapshotSize;
     }
@@ -2928,6 +2929,15 @@ public class KVMStorageProcessor implements StorageProcessor {
         return ((availablePoolSize * 1d) / (diskSize * 1d)) < MIN_RATE_BETWEEN_AVAILABLE_POOL_AND_DISK_SIZE_TO_TAKE_DISK_SNAPSHOT;
     }
 
+    protected Rados radosConnect(final KVMStoragePool primaryPool) throws RadosException {
+        return CephUtil.connect(primaryPool.getAuthUserName(), primaryPool.getSourceHost(), primaryPool.getSourcePort(), primaryPool.getAuthSecret());
+    }
+
+    /** Releases a RADOS cluster handle if it was opened; never throws. */
+    protected void shutDownRados(Rados r) {
+        CephUtil.shutDownQuietly(r);
+    }
+
     /**
      * Closes an RBD image if it was opened; never throws. An image left open keeps this client's RBD
      * exclusive-lock, which later makes 'rbd snap rollback' (revertSnapshot) fail with EROFS and keeps
@@ -3136,7 +3146,7 @@ public class KVMStorageProcessor implements StorageProcessor {
 
         try {
 
-            r = LibvirtStorageAdaptor.connectToCeph(srcPool);
+            r = radosConnect(srcPool);
 
             io = r.ioCtxCreate(srcPool.getSourceDir());
             rbd = new Rbd(io);
@@ -3176,6 +3186,7 @@ public class KVMStorageProcessor implements StorageProcessor {
             unprotectRbdSnapshot(srcImage, snapshotName, snapProtected);
             closeRbdImage(rbd, srcImage, volume.getName());
             destroyRadosIoCtx(r, io, snapshotName);
+            shutDownRados(r);
         }
 
         return disk;
@@ -3195,11 +3206,16 @@ public class KVMStorageProcessor implements StorageProcessor {
             if (primaryPool.getType() == StoragePoolType.RBD) {
                 KVMPhysicalDisk disk = storagePoolMgr.getPhysicalDisk(primaryStore.getPoolType(), primaryStore.getUuid(), volume.getPath());
                 snapshotFullName = disk.getName() + "@" + snapshotName;
-                Rados r = LibvirtStorageAdaptor.connectToCeph(primaryPool);
-                IoCTX io = r.ioCtxCreate(primaryPool.getSourceDir());
-                Rbd rbd = new Rbd(io);
-                RbdImage image = rbd.open(disk.getName());
+                Rados r = null;
+                IoCTX io = null;
+                Rbd rbd = null;
+                RbdImage image = null;
                 try {
+                    r = radosConnect(primaryPool);
+                    io = r.ioCtxCreate(primaryPool.getSourceDir());
+                    rbd = new Rbd(io);
+                    image = rbd.open(disk.getName());
+
                     logger.info("Attempting to remove RBD snapshot " + snapshotFullName);
                     if (image.snapIsProtected(snapshotName)) {
                         logger.debug("Unprotecting RBD snapshot " + snapshotFullName);
@@ -3212,8 +3228,9 @@ public class KVMStorageProcessor implements StorageProcessor {
                     logger.error("Failed to remove snapshot " + snapshotFullName + ", with exception: " + e.toString() +
                         ", RBD error: " + ErrorCode.getErrorMessage(e.getReturnValue()));
                 } finally {
-                    rbd.close(image);
-                    r.ioCtxDestroy(io);
+                    closeRbdImage(rbd, image, disk.getName());
+                    destroyRadosIoCtx(r, io, snapshotFullName);
+                    shutDownRados(r);
                 }
 
             } else if (storagePoolTypesToDeleteSnapshotFile.contains(primaryPool.getType())) {
