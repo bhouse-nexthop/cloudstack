@@ -724,26 +724,23 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
      */
     private KVMPhysicalDisk getRbdPhysicalDisk(String volumeUuid, LibvirtStoragePool pool) {
         Rados r = null;
+        IoCTX io = null;
         try {
-            r = connectToCeph(pool);
+            r = CephUtil.connect(pool.getAuthUserName(), pool.getSourceHost(), pool.getSourcePort(), pool.getAuthSecret());
 
-            IoCTX io = r.ioCtxCreate(pool.getSourceDir());
+            io = r.ioCtxCreate(pool.getSourceDir());
+            Rbd rbd = new Rbd(io);
+            // The image is only stat'ed, so it is opened read only and cannot take the exclusive lock.
+            RbdImage image = rbd.openReadOnly(volumeUuid);
             try {
-                Rbd rbd = new Rbd(io);
-                // The image is only stat'ed, so it is opened read only and cannot take the exclusive lock.
-                RbdImage image = rbd.openReadOnly(volumeUuid);
-                try {
-                    RbdImageInfo rbdInfo = image.stat();
-                    KVMPhysicalDisk disk = new KVMPhysicalDisk(pool.getSourceDir() + "/" + volumeUuid, volumeUuid, pool);
-                    disk.setFormat(PhysicalDiskFormat.RAW);
-                    disk.setSize(rbdInfo.size);
-                    disk.setVirtualSize(rbdInfo.size);
-                    return disk;
-                } finally {
-                    closeRbdImage(rbd, image, volumeUuid);
-                }
+                RbdImageInfo rbdInfo = image.stat();
+                KVMPhysicalDisk disk = new KVMPhysicalDisk(pool.getSourceDir() + "/" + volumeUuid, volumeUuid, pool);
+                disk.setFormat(PhysicalDiskFormat.RAW);
+                disk.setSize(rbdInfo.size);
+                disk.setVirtualSize(rbdInfo.size);
+                return disk;
             } finally {
-                r.ioCtxDestroy(io);
+                closeRbdImage(rbd, image, volumeUuid);
             }
         } catch (RadosException e) {
             logger.error("A Ceph RADOS operation failed (" + e.getReturnValue() + "). The error was: " + e.getMessage()
@@ -754,9 +751,8 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
                     + " - " + ErrorCode.getErrorMessage(e.getReturnValue()));
             throw new CloudRuntimeException(e.toString(), e);
         } finally {
-            if (r != null) {
-                r.shutDown();
-            }
+            CephUtil.ioCtxDestroyQuietly(r, io);
+            CephUtil.shutDownQuietly(r);
         }
     }
 
