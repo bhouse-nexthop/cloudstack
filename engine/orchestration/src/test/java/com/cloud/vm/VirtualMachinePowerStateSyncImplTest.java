@@ -35,7 +35,9 @@ import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import com.cloud.agent.api.HostVmStateReportEntry;
+import com.cloud.alert.AlertManager;
 import com.cloud.configuration.ManagementServiceConfiguration;
+import com.cloud.host.dao.HostDao;
 import com.cloud.vm.dao.VMInstanceDao;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -45,7 +47,11 @@ public class VirtualMachinePowerStateSyncImplTest {
     @Mock
     VMInstanceDao instanceDao;
     @Mock
+    HostDao hostDao;
+    @Mock
     ManagementServiceConfiguration mgmtServiceConf;
+    @Mock
+    AlertManager alertManager;
 
     @InjectMocks
     VirtualMachinePowerStateSyncImpl virtualMachinePowerStateSync = new VirtualMachinePowerStateSyncImpl();
