@@ -70,6 +70,11 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
         super(kubernetesCluster, clusterManager);
     }
 
+    /**
+     * Adds the nodes to the cluster. The cluster is taken before the ISO is attached, so that an add which is refused
+     * leaves nothing behind. A failure before that must not end the operation that holds the cluster; after it, the
+     * cluster is only moved while this operation still holds it, see {@link #stateTransitTo}.
+     */
     public boolean addNodesToCluster(List<Long> nodeIds, boolean mountCksIsoOnVr, boolean manualUpgrade) throws CloudRuntimeException {
         try {
             init();
@@ -86,8 +91,8 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
             } catch (ManagementServerException e) {
                 throw new CloudRuntimeException(String.format("Failed to retrieve public IP for the network: %s ", network.getName()));
             }
+            transitToOperationState(KubernetesCluster.Event.AddNodeRequested);
             attachCksIsoForNodesAdditionToCluster(nodeIds, kubernetesCluster.getId(), mountCksIsoOnVr);
-            stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.AddNodeRequested);
             String controlNodeGuestIp = getControlVmPrivateIp();
             Ternary<Integer, Long, Long> nodesAddedAndMemory = importNodeToCluster(nodeIds, network, publicIp, controlNodeGuestIp, mountCksIsoOnVr);
             int nodesAdded = nodesAddedAndMemory.first();
@@ -113,7 +118,12 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
                     description, kubernetesCluster.getId(), ApiCommandResourceType.KubernetesCluster.toString(), 0);
             return true;
         } catch (Exception e) {
-            stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationFailed);
+            if (isOperationStarted()) {
+                stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationFailed);
+            }
+            if (e instanceof CloudRuntimeException) {
+                throw (CloudRuntimeException) e;
+            }
             throw new CloudRuntimeException(e);
         }
     }
