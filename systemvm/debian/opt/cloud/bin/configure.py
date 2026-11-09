@@ -1678,11 +1678,18 @@ class FirewallExecutor:
         rvpn = CsRemoteAccessVpn("remoteaccessvpn", self.config)
         rvpn.process()
 
-        lb = CsLoadBalancer("loadbalancer", self.config)
-        lb.process()
+        # The flushes above emptied the IPv6 and egress rules, so finish the firewall before failing on a load balancer error
+        lb_error = None
+        try:
+            CsLoadBalancer("loadbalancer", self.config).process()
+        except Exception as e:
+            lb_error = e
 
         logging.info("Loading the nftables ruleset")
         CsNetfilters(self.config).apply()
+
+        if lb_error:
+            raise lb_error
 
 
 def main(argv):
