@@ -190,6 +190,9 @@
           </template>
         </a-table>
       </a-tab-pane>
+      <a-tab-pane :tab="$t('label.migrations')" key="migrations" v-if="resource.clustertype === 'CloudManaged' && 'listKubernetesClusterMigrations' in $store.getters.apis">
+        <KubernetesClusterMigrations :resource="resource" />
+      </a-tab-pane>
       <a-tab-pane :tab="$t('label.firewall')" key="firewall" v-if="publicIpAddress">
         <FirewallRules :resource="publicIpAddress" :loading="networkLoading" />
       </a-tab-pane>
@@ -224,6 +227,7 @@ import Status from '@/components/widgets/Status'
 import AnnotationsTab from '@/components/view/AnnotationsTab'
 import EventsTab from '@/components/view/EventsTab'
 import KubernetesNodeTypeSettings from '@/views/compute/KubernetesNodeTypeSettings'
+import KubernetesClusterMigrations from '@/views/compute/KubernetesClusterMigrations'
 
 export default {
   name: 'KubernetesServiceTab',
@@ -235,7 +239,8 @@ export default {
     Status,
     AnnotationsTab,
     EventsTab,
-    KubernetesNodeTypeSettings
+    KubernetesNodeTypeSettings,
+    KubernetesClusterMigrations
   },
   mixins: [mixinDevice],
   inject: ['parentFetchData'],
