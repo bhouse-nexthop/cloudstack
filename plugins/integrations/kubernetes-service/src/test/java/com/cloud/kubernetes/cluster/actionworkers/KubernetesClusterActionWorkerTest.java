@@ -959,4 +959,19 @@ public class KubernetesClusterActionWorkerTest {
 
         Assert.assertEquals(Collections.singletonList(vm20), controlVms);
     }
+
+    @Test
+    public void testUpdateKubeConfigWithRegistryDetailsRunsSetupAfterContainerdConfig() throws IOException {
+        Mockito.when(kubernetesClusterDetailsDao.listDetails(DEFAULT_ID)).thenReturn(Arrays.asList(
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_USER_NAME, "user", true),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_PASSWORD, "pass", false),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_URL, "http://registry.example:5000", true)));
+        for (String template : Arrays.asList("k8s-node.yml", "k8s-control-node.yml", "k8s-control-node-add.yml")) {
+            String config = actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/" + template));
+            Assert.assertTrue(template, config.contains("  - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml\n" +
+                    "  - bash -x /opt/bin/setup-containerd\n"));
+            Assert.assertTrue(template, config.contains("url='http://registry.example:5000'"));
+            Assert.assertTrue(template, config.contains("\"dXNlcjpwYXNz\" >> \"$config\""));
+        }
+    }
 }
