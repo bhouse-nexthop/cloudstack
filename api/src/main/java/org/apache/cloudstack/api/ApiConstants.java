@@ -1346,6 +1346,7 @@ public class ApiConstants {
     public static final String MAX_UNAVAILABLE = "maxunavailable";
     public static final String DISRUPTIVE = "disruptive";
     public static final String UNMET_PRECONDITION = "unmetprecondition";
+    public static final String SURGE = "surge";
     public static final String CONTROL_AFFINITY_GROUP_IDS = "controlaffinitygroupids";
     public static final String CONTROL_AFFINITY_GROUP_NAMES = "controlaffinitygroupnames";
     public static final String WORKER_AFFINITY_GROUP_IDS = "workeraffinitygroupids";

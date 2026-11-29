@@ -877,21 +877,107 @@ public class KubernetesClusterManagerImplUpdateTest {
     }
 
     @Test
-    public void controlAndEtcdNodesTakeOnlyTheTemplateTheyHave() {
+    public void controlAndEtcdNodesTakeANewTemplateTheyAreReplacedFor() {
         mockClusterTemplateAndIso();
         mockTemplate(40L);
-        // a cluster with no nodes yet gets the template its nodes are created from
-        manager.validateKubernetesClusterUpdateParameters(templateCmd(false, Map.of(CONTROL.name(), 40L)), cluster);
-
         VMInstanceVO control = addVm(10L, CONTROL, CLUSTER_OFFERING, null);
         Mockito.when(control.getTemplateId()).thenReturn(4L);
-        Assert.assertThrows(InvalidParameterValueException.class,
-                () -> manager.validateKubernetesClusterUpdateParameters(templateCmd(false, Map.of(CONTROL.name(), 40L)), cluster));
-        manager.validateKubernetesClusterUpdateParameters(templateCmd(true, Map.of(CONTROL.name(), 4L)), cluster);
+        manager.validateKubernetesClusterUpdateParameters(templateCmd(true, Map.of(CONTROL.name(), 40L)), cluster);
 
-        // control nodes are not compared with the template of their type
         cluster.setControlNodeTemplateId(40L);
-        Assert.assertNull(manager.getNodeOutOfDateReason(cluster, vmMaps.get(0), control));
+        Assert.assertEquals("its template differs", manager.getNodeOutOfDateReason(cluster, vmMaps.get(0), control));
+    }
+
+    @Test
+    public void surgeIsOnlyTakenWithARollout() {
+        UpdateKubernetesClusterCmd withoutRollout = cmd(false, null, null, Map.of(WORKER.name(), 30L), null);
+        Mockito.when(withoutRollout.isSurge()).thenReturn(true);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> manager.validateKubernetesClusterUpdateParameters(withoutRollout, cluster));
+
+        cluster.setState(KubernetesCluster.State.Updating);
+        UpdateKubernetesClusterCmd cancel = cancelCmd();
+        Mockito.when(cancel.isSurge()).thenReturn(true);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> manager.updateKubernetesCluster(cancel));
+    }
+
+    @Test
+    public void withSurgeARolloutTakesARootDiskSizeSmallerThanANode() {
+        addVm(10L, WORKER, CLUSTER_OFFERING, 20L);
+        addVm(11L, WORKER, CLUSTER_OFFERING, 20L);
+        UpdateKubernetesClusterCmd cmd = cmd(true, null, null, Map.of(WORKER.name(), 10L), null);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> manager.validateKubernetesClusterUpdateParameters(cmd, cluster));
+
+        Mockito.when(cmd.isSurge()).thenReturn(true);
+        manager.validateKubernetesClusterUpdateParameters(cmd, cluster);
+    }
+
+    @Test
+    public void aRolloutTakesANewTemplateForEtcdNodesTooFewToRestartAsTheyAreReplaced() {
+        mockClusterTemplateAndIso();
+        mockTemplate(40L);
+        cluster.setEtcdNodeCount(2L);
+        addVm(10L, CONTROL, CLUSTER_OFFERING, null);
+        addVm(11L, CONTROL, CLUSTER_OFFERING, null);
+        Mockito.when(addVm(12L, ETCD, CLUSTER_OFFERING, null).getTemplateId()).thenReturn(4L);
+        Mockito.when(addVm(13L, ETCD, CLUSTER_OFFERING, null).getTemplateId()).thenReturn(4L);
+        KubernetesClusterRollingUpdateWorker worker = mockWorker();
+
+        Assert.assertTrue(manager.updateKubernetesCluster(templateCmd(true, Map.of(ETCD.name(), 40L))));
+        Mockito.verify(worker).rollout();
+
+        // behind an external load balancer they can not be reached to be replaced
+        cluster.setEtcdNodeTemplateId(4L);
+        Mockito.when(kubernetesClusterDetailsDao.findDetail(CLUSTER_ID, ApiConstants.EXTERNAL_LOAD_BALANCER_IP_ADDRESS))
+                .thenReturn(new KubernetesClusterDetailsVO(CLUSTER_ID, ApiConstants.EXTERNAL_LOAD_BALANCER_IP_ADDRESS, "198.51.100.7", true));
+        Assert.assertThrows(InvalidParameterValueException.class, () -> manager.updateKubernetesCluster(templateCmd(true, Map.of(ETCD.name(), 40L))));
+    }
+
+    @Test
+    public void aRolloutRefusesANewTemplateForControlNodesThatCanNotBeReplaced() {
+        mockClusterTemplateAndIso();
+        mockTemplate(40L);
+        Mockito.when(addVm(10L, CONTROL, CLUSTER_OFFERING, null).getTemplateId()).thenReturn(4L);
+        mockWorker();
+
+        InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
+                () -> manager.updateKubernetesCluster(templateCmd(true, Map.of(CONTROL.name(), 40L))));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("can not be replaced with new ones"));
+
+        cluster.setControlNodeTemplateId(null);
+        Mockito.when(addVm(11L, CONTROL, CLUSTER_OFFERING, null).getTemplateId()).thenReturn(4L);
+        Mockito.when(addVm(12L, CONTROL, CLUSTER_OFFERING, null).getTemplateId()).thenReturn(4L);
+        Mockito.when(kubernetesClusterDetailsDao.findDetail(CLUSTER_ID, ApiConstants.EXTERNAL_LOAD_BALANCER_IP_ADDRESS))
+                .thenReturn(new KubernetesClusterDetailsVO(CLUSTER_ID, ApiConstants.EXTERNAL_LOAD_BALANCER_IP_ADDRESS, "198.51.100.7", true));
+        e = Assert.assertThrows(InvalidParameterValueException.class, () -> manager.updateKubernetesCluster(templateCmd(true, Map.of(CONTROL.name(), 40L))));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("external load balancer"));
+    }
+
+    @Test
+    public void onlyWithSurgeIsAWorkerTemplateReplacedRatherThanRecreated() {
+        VMInstanceVO vm = Mockito.mock(VMInstanceVO.class);
+        Mockito.when(vm.getTemplateId()).thenReturn(4L);
+        cluster.setWorkerNodeTemplateId(40L);
+        cluster.setControlNodeTemplateId(40L);
+        Assert.assertFalse(manager.isReplacedInRollout(cluster, WORKER, vm, false));
+        Assert.assertTrue(manager.isReplacedInRollout(cluster, WORKER, vm, true));
+        Assert.assertTrue(manager.isReplacedInRollout(cluster, CONTROL, vm, false));
+        Mockito.when(vm.getTemplateId()).thenReturn(40L);
+        Assert.assertFalse(manager.isReplacedInRollout(cluster, CONTROL, vm, true));
+    }
+
+    @Test
+    public void withSurgeANodeWhoseRootDiskIsToShrinkIsReplaced() {
+        VMInstanceVO vm = Mockito.mock(VMInstanceVO.class);
+        Mockito.when(vm.getId()).thenReturn(10L);
+        Mockito.when(vm.getTemplateId()).thenReturn(4L);
+        cluster.setControlNodeRootDiskSize(50L);
+        VolumeVO root = Mockito.mock(VolumeVO.class);
+        Mockito.when(root.getSize()).thenReturn(100L << 30);
+        Mockito.when(volumeDao.findByInstanceAndType(10L, Volume.Type.ROOT)).thenReturn(List.of(root));
+        Assert.assertTrue(manager.isReplacedInRollout(cluster, CONTROL, vm, true));
+        Assert.assertFalse(manager.isReplacedInRollout(cluster, CONTROL, vm, false));
+        cluster.setControlNodeRootDiskSize(100L);
+        Assert.assertFalse(manager.isReplacedInRollout(cluster, CONTROL, vm, true));
     }
 
     @Test
