@@ -4943,8 +4943,33 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             return;
         }
         final KubernetesCluster.State state = cluster.getState();
+        KubernetesClusterScaleWorker.InterruptedScaleUpCleanup cleanup = KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.DONE;
+        // a scale-up removes the workers it added when it fails, but a management server that stopped did not
+        if (KubernetesCluster.State.Scaling.equals(state)) {
+            // read the cluster again before changing its VMs: an operation that ended between the reads above has
+            // moved it on, and none can start in Scaling, so a cluster still in Scaling with no job is orphaned
+            KubernetesClusterVO current = kubernetesClusterDao.findById(clusterId);
+            if (current == null || !state.equals(current.getState())
+                    || asyncJobDao.findInstancePendingAsyncJob(ApiCommandResourceType.KubernetesCluster.toString(), clusterId) != null) {
+                return;
+            }
+            try {
+                cleanup = createScaleWorker(current).removeWorkersOfInterruptedScaleUp();
+            } catch (Exception e) {
+                logger.warn("Unable to remove the workers of an interrupted scale-up of Kubernetes cluster {}", cluster, e);
+                cleanup = KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER;
+            }
+            if (cleanup == KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.WAIT) {
+                return;
+            }
+        }
         if (_stateMachine.transitTo(cluster, KubernetesCluster.Event.OperationFailed, null, kubernetesClusterDao)) {
             logger.warn("Kubernetes cluster {} was in state {} with no operation in progress, as its operation ended without moving it on, for example because the management server running it stopped; marked the operation as failed", cluster, state);
+            // where a failed scaling returns the cluster to Running, workers left over still need attention
+            if (cleanup == KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER
+                    && KubernetesCluster.State.Running.equals(_stateMachine.getNextState(state, KubernetesCluster.Event.OperationFailed))) {
+                _stateMachine.transitTo(cluster, KubernetesCluster.Event.FaultsDetected, null, kubernetesClusterDao);
+            }
             if (KubernetesCluster.State.Updating.equals(state)) {
                 // a rollout may have changed the offering of some nodes. Its nodes are left as they are: the next
                 // rollout takes up the ones it stopped or cordoned first
@@ -5272,6 +5297,10 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         } catch (Exception e) {
             logger.warn("Failed to sync out-of-service node taints on Kubernetes cluster: {}", kubernetesCluster, e);
         }
+    }
+
+    protected KubernetesClusterScaleWorker createScaleWorker(KubernetesCluster cluster) {
+        return ComponentContext.inject(new KubernetesClusterScaleWorker(cluster, this));
     }
 
     // checks if Kubernetes cluster is in desired state
