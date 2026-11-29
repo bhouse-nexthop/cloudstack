@@ -24,10 +24,10 @@
       @change="handleChangeTab">
       <a-tab-pane :tab="$t('label.details')" key="details">
         <a-alert v-if="nodesOutOfDate > 0 && canRollout" type="warning" show-icon style="margin-bottom: 12px">
-          <template #message>{{ $t('message.kubernetes.cluster.nodes.out.of.date', { count: nodesOutOfDate }) }}</template>
-          <template #action v-if="rollableOutOfDate > 0">
-            <a-popconfirm :title="$t('message.kubernetes.cluster.rollout')" @confirm="rollout">
-              <a-button size="small" type="primary" :loading="rolloutLoading">{{ $t('label.kubernetes.cluster.rollout') }}</a-button>
+          <template #message>
+            {{ $t('message.kubernetes.cluster.nodes.out.of.date', { count: nodesOutOfDate }) }}
+            <a-popconfirm v-if="rollableOutOfDate > 0" :title="$t('message.kubernetes.cluster.rollout')" @confirm="rollout">
+              <a-button size="small" type="primary" style="margin-left: 8px" :loading="rolloutLoading">{{ $t('label.kubernetes.cluster.rollout') }}</a-button>
             </a-popconfirm>
           </template>
         </a-alert>
