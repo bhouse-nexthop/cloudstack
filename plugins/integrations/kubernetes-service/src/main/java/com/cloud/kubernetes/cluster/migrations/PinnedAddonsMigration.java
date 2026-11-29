@@ -50,7 +50,9 @@ public class PinnedAddonsMigration extends KubernetesClusterMigration {
     /**
      * Mounts the binaries ISO, found as the node scripts find it, and copies its add-on manifests to where the node
      * scripts take them from, so that autoscaling enabled again later gets the same version. blkid is called by its
-     * path: sudo on the node keeps the PATH of the user, which has no sbin directory.
+     * path: sudo on the node keeps the PATH of the user, which has no sbin directory. The CSI driver's manifest of
+     * release v3.0.0 has a document separator at the end of a line, which merges a ClusterRoleBinding into the
+     * CSIDriver; server-side apply refuses the result, so the separator is put on a line of its own.
      */
     protected static final String COPY_MANIFESTS_COMMAND = "sudo sh -c 'm=$(mktemp -d); trap \"umount $m 2>/dev/null; rmdir $m\" EXIT; "
             + "for i in 1 2 3 4 5 6 7 8; do for d in $(/sbin/blkid -c /dev/null -o device -t LABEL=CDROM); do "
@@ -59,7 +61,8 @@ public class PinnedAddonsMigration extends KubernetesClusterMigration {
             + "if ! grep -q ^AUTOSCALER_IMAGE= $m/versions.txt 2>/dev/null || ! grep -q ^CCM_IMAGE= $m/versions.txt; then echo " + UNPINNED + "; exit 0; fi; "
             + "grep -E \"^(KUBERNETES_VERSION|AUTOSCALER_IMAGE|CCM_IMAGE|CSI_DRIVER_VERSION)=\" $m/versions.txt; "
             + "mkdir -p /opt/autoscaler /opt/provider /opt/csi && cp $m/autoscaler.yaml /opt/autoscaler/autoscaler_tmpl.yaml && "
-            + "cp $m/provider.yaml /opt/provider/provider.yaml && cp $m/snapshot-crds.yaml $m/manifest.yaml /opt/csi/ && echo " + PINNED + "'";
+            + "cp $m/provider.yaml /opt/provider/provider.yaml && cp $m/snapshot-crds.yaml $m/manifest.yaml /opt/csi/ && "
+            + "sed -i \"/^[[:space:]]*#/!s/^\\(.*[^-[:space:]]\\)---$/\\1\\n---/\" /opt/csi/manifest.yaml && echo " + PINNED + "'";
     /** As autoscale-kube-cluster fills in the template */
     protected static final String APPLY_AUTOSCALER_COMMAND = "sudo sed -e 's/<cluster-id>/%s/g' -e 's/<min>/%d/g' -e 's/<max>/%d/g' "
             + "/opt/autoscaler/autoscaler_tmpl.yaml | " + KUBECTL + "apply --server-side --force-conflicts -f -";
