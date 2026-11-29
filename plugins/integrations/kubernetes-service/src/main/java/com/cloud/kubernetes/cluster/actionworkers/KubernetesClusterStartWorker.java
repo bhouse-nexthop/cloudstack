@@ -99,7 +99,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
     private KubernetesSupportedVersion kubernetesClusterVersion;
     private KeyPair clusterCaKeyPair;
     private X509Certificate clusterCaCert;
-    private String certificateKey;
+    protected String certificateKey;
 
     public KubernetesClusterStartWorker(final KubernetesCluster kubernetesCluster, final KubernetesClusterManagerImpl clusterManager) {
         super(kubernetesCluster, clusterManager);
@@ -457,7 +457,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         return k8sEtcdNodeConfig;
     }
 
-    private UserVm createKubernetesAdditionalControlNode(final String joinIp, final int additionalControlNodeInstance,
+    protected UserVm createKubernetesAdditionalControlNode(final String joinIp, final int additionalControlNodeInstance,
             final Long domainId, final Long accountId) throws ManagementServerException,
             ResourceUnavailableException, InsufficientCapacityException {
         UserVm additionalControlVm = null;
@@ -515,7 +515,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         return additionalControlVm;
     }
 
-    private UserVm createEtcdNode(List<Network.IpAddresses> requestedIps, List<String> etcdNodeHostnames, int etcdNodeIndex, Long domainId, Long accountId) throws ResourceUnavailableException, InsufficientCapacityException, ResourceAllocationException {
+    protected UserVm createEtcdNode(List<Network.IpAddresses> requestedIps, List<String> etcdNodeHostnames, int etcdNodeIndex, Long domainId, Long accountId) throws ResourceUnavailableException, InsufficientCapacityException, ResourceAllocationException {
         UserVm etcdNode = null;
         DataCenter zone = dataCenterDao.findById(kubernetesCluster.getZoneId());
         ServiceOffering serviceOffering = getServiceOfferingForNodeTypeOnCluster(ETCD, kubernetesCluster);

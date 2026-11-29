@@ -42,6 +42,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterDetailsVO;
@@ -56,10 +57,22 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
 import com.cloud.kubernetes.version.KubernetesSupportedVersionVO;
 import com.cloud.kubernetes.version.dao.KubernetesSupportedVersionDao;
+import com.cloud.dc.dao.DataCenterDao;
+import com.cloud.exception.InsufficientServerCapacityException;
+import com.cloud.network.IpAddressManager;
 import com.cloud.network.dao.IPAddressDao;
 import com.cloud.network.dao.IPAddressVO;
+import com.cloud.network.dao.LoadBalancerDao;
+import com.cloud.network.dao.FirewallRulesCidrsDao;
+import com.cloud.network.dao.LoadBalancerVMMapDao;
+import com.cloud.network.dao.LoadBalancerVMMapVO;
+import com.cloud.network.dao.NetworkDao;
+import com.cloud.network.dao.LoadBalancerVO;
+import com.cloud.network.lb.LoadBalancingRulesService;
+import com.cloud.network.rules.FirewallManager;
 import com.cloud.network.rules.FirewallRule;
 import com.cloud.network.rules.PortForwardingRuleVO;
+import com.cloud.network.rules.RulesService;
 import com.cloud.network.rules.dao.PortForwardingRulesDao;
 import com.cloud.storage.LaunchPermissionVO;
 import com.cloud.storage.SnapshotVO;
@@ -154,6 +167,18 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     IPAddressDao ipAddressDao;
     @Mock
     PortForwardingRulesDao portForwardingRulesDao;
+    @Mock
+    LoadBalancerVMMapDao loadBalancerVMMapDao;
+    @Mock
+    LoadBalancerDao loadBalancerDao;
+    @Mock
+    LoadBalancingRulesService lbService;
+    @Mock
+    FirewallManager firewallManager;
+    @Mock
+    FirewallRulesCidrsDao firewallRulesCidrsDao;
+    @Mock
+    RulesService rulesService;
 
     /** A Kubernetes node as the simulated kubectl reports it */
     static class Kube {
@@ -177,6 +202,7 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     final Set<String> failingStarts = new HashSet<>();
     final Set<String> details = new HashSet<>();
     static final String JOIN_HASH = "sha256:" + "ab".repeat(32);
+    static final String CERTIFICATE_KEY = "ab".repeat(32);
     static final String OLD_JOIN = "kubeadm join 10.1.1.1:6443 --token abcdef.0123456789abcdef --discovery-token-unsafe-skip-ca-verification";
     /** The user data of the VMs, decoded */
     final Map<Long, String> vmUserData = new HashMap<>();
@@ -184,6 +210,15 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     final Map<Long, String> recreating = new HashMap<>();
     KubernetesCluster.State clusterState;
     long nextVmId = 100;
+    /** The new VMs that replace nodes, with the VM each replaces */
+    final Map<Long, Long> replaces = new HashMap<>();
+    /** The new VMs marked as joined */
+    final Set<Long> joined = new HashSet<>();
+    /** The etcd members by address, with whether each is a learner */
+    final Map<String, Boolean> etcd = new LinkedHashMap<>();
+    final Set<String> unhealthyEtcd = new HashSet<>();
+    /** Whether the new nodes that replace others join once started */
+    boolean newNodesJoin = true;
 
     @Before
     public void setUp() throws Exception {
@@ -198,7 +233,7 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Mockito.when(clusterVO.getName()).thenReturn("cluster");
         Mockito.when(kubernetesClusterDao.findById(CLUSTER_ID)).thenReturn(clusterVO);
         Mockito.when(clusterVO.getState()).thenAnswer(i -> clusterState);
-        Mockito.when(vmMapDao.listByClusterId(CLUSTER_ID)).thenReturn(maps);
+        Mockito.when(vmMapDao.listByClusterId(CLUSTER_ID)).thenAnswer(i -> new ArrayList<>(maps));
         Mockito.when(userVmDao.findById(Mockito.anyLong())).thenAnswer(i -> vms.get((Long) i.getArgument(0)));
         desiredOfferings.put(CONTROL, OLD_OFFERING);
         desiredOfferings.put(WORKER, NEW_OFFERING);
@@ -241,7 +276,7 @@ public class KubernetesClusterRollingUpdateWorkerTest {
                 throw new CloudRuntimeException("insufficient capacity");
             }
             vmStates.put(vm.getId(), VirtualMachine.State.Running);
-            if (!staleAfterStart.contains(name) && kube.containsKey(name)) {
+            if (!staleAfterStart.contains(name) && kube.containsKey(name) && (newNodesJoin || !replaces.containsKey(vm.getId()))) {
                 kube.get(name).bootId = UUID.randomUUID().toString();
                 kube.get(name).ready = true;
             }
@@ -262,7 +297,19 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         long id = nextVmId++;
         KubernetesClusterVmMapVO vmMap = new KubernetesClusterVmMapVO(CLUSTER_ID, id, type == CONTROL);
         vmMap.setEtcdNode(type == ETCD);
+        ReflectionTestUtils.setField(vmMap, "id", id);
         maps.add(vmMap);
+        UserVmVO vm = newVm(id, name, offeringId);
+        if (type != ETCD) {
+            kube.put(name, new Kube());
+        }
+        if (type == ETCD || type == CONTROL && maps.stream().noneMatch(KubernetesClusterVmMapVO::isEtcdNode)) {
+            etcd.put(ip(id), false);
+        }
+        return vm;
+    }
+
+    private UserVmVO newVm(long id, String name, long offeringId) {
         UserVmVO vm = Mockito.mock(UserVmVO.class);
         Mockito.when(vm.getId()).thenReturn(id);
         Mockito.when(vm.getHostName()).thenReturn(name);
@@ -279,10 +326,49 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         vms.put(id, vm);
         vmStates.put(id, VirtualMachine.State.Running);
         vmOfferings.put(id, offeringId);
-        if (type != ETCD) {
-            kube.put(name, new Kube());
-        }
         return vm;
+    }
+
+    private static String ip(long vmId) {
+        return "10.1.0." + vmId;
+    }
+
+    private static String etcdMemberId(String ip) {
+        return Integer.toHexString(ip.hashCode() & 0xfffffff);
+    }
+
+    /** The simulated etcdctl, against the members in etcd */
+    private String etcdctl(String endpoints, String args) {
+        if (args.equals("member list")) {
+            return etcd.entrySet().stream().map(e -> String.join(", ", etcdMemberId(e.getKey()), "started", "m", "http://" + e.getKey() + ":2380",
+                    "http://" + e.getKey() + ":2379", String.valueOf(e.getValue()))).collect(Collectors.joining("\n"));
+        }
+        if (args.startsWith("member add ")) {
+            String memberIp = args.replaceAll(".*--peer-urls=http://([0-9.]+):2380.*", "$1");
+            etcd.put(memberIp, true);
+            calls.add("etcdAdd:" + memberIp);
+            return "Member 1 added\nETCD_INITIAL_CLUSTER=\"" + etcd.keySet().stream().map(member -> "m=http://" + member + ":2380").collect(Collectors.joining(",")) + "\"\n";
+        }
+        String memberIp = etcd.keySet().stream().filter(member -> args.endsWith(" " + etcdMemberId(member))).findFirst().orElse(null);
+        if (args.startsWith("member promote ")) {
+            etcd.put(memberIp, false);
+            calls.add("etcdPromote:" + memberIp);
+            return "promoted";
+        }
+        if (args.startsWith("member remove ")) {
+            etcd.remove(memberIp);
+            calls.add("etcdRemove:" + memberIp);
+            return "removed";
+        }
+        if (args.startsWith("endpoint health")) {
+            return List.of(endpoints.split(",")).stream().map(endpoint -> endpoint + (unhealthyEtcd.stream().anyMatch(endpoint::contains) ? " is unhealthy" : " is healthy: committed"))
+                    .collect(Collectors.joining("\n"));
+        }
+        return null;
+    }
+
+    private List<String> nodeNames() {
+        return maps.stream().map(vmMap -> name(vmMap.getVmId())).collect(Collectors.toList());
     }
 
     private String kubectl(String command) {
@@ -302,9 +388,32 @@ public class KubernetesClusterRollingUpdateWorkerTest {
             calls.add("tokenDelete:" + command.substring(command.lastIndexOf(' ') + 1));
             return "";
         }
+        if (command.startsWith("f=$(mktemp)")) {
+            calls.add("uploadCertificates");
+            return CERTIFICATE_KEY + "\n";
+        }
+        if (command.equals(KubernetesClusterRollingUpdateWorker.DELETE_CERTIFICATES_COMMAND)) {
+            calls.add("deleteCertificates");
+            return "";
+        }
+        if (command.contains("get cm kubeadm-config -o yaml")) {
+            calls.add("kubeadmConfigEtcd:" + command.replaceAll(".*s#([^#]+)#([^#]+)#g.*", "$1>$2").replace("\\.", "."));
+            return "";
+        }
+        if (command.contains("get pod kube-apiserver-")) {
+            return "True";
+        }
+        if (command.contains("scale-down-disabled")) {
+            calls.add("scaleDownDisabled:" + command.split(" ")[4]);
+            return "";
+        }
         String[] tokens = command.split(" ");
         String name = tokens[3].equals("node") ? tokens[4] : tokens[3];
         switch (tokens[2]) {
+            case "delete":
+                kube.remove(name);
+                calls.add("deleteNode:" + name);
+                break;
             case "annotate":
                 kube.get(name).annotation = tokens[6].split("=")[1];
                 calls.add("annotate:" + name);
@@ -363,6 +472,14 @@ public class KubernetesClusterRollingUpdateWorkerTest {
                 .addDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.RECREATE_DETAIL), Mockito.anyString(), Mockito.anyBoolean());
         Mockito.doAnswer(i -> recreating.remove((Long) i.getArgument(0))).when(vmDetailsDao)
                 .removeDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.RECREATE_DETAIL));
+        worker.portForwardingRulesDao = portForwardingRulesDao;
+        worker.loadBalancerVMMapDao = loadBalancerVMMapDao;
+        worker.loadBalancerDao = loadBalancerDao;
+        worker.lbService = lbService;
+        worker.firewallManager = firewallManager;
+        worker.firewallRulesCidrsDao = firewallRulesCidrsDao;
+        worker.rulesService = rulesService;
+        stubReplacement(worker);
         worker.kubectlAddress = new Pair<>("10.0.0.1", 2222);
         Mockito.doNothing().when(worker).init();
         Mockito.doReturn(true).when(worker).transitToOperationState(KubernetesCluster.Event.UpdateRequested);
@@ -388,6 +505,96 @@ public class KubernetesClusterRollingUpdateWorkerTest {
             return true;
         }).when(worker).stateTransitTo(Mockito.eq(CLUSTER_ID), Mockito.any());
         return worker;
+    }
+
+    /** Simulates what replacing nodes does to the cluster: the new VMs, their place in it, etcd and the commands run on the nodes */
+    private void stubReplacement(KubernetesClusterRollingUpdateWorker worker) {
+        Mockito.when(vmDetailsDao.findDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.REPLACES_DETAIL))).thenAnswer(i -> {
+            Long replaced = replaces.get((Long) i.getArgument(0));
+            if (replaced == null) {
+                return null;
+            }
+            VMInstanceDetailVO detail = Mockito.mock(VMInstanceDetailVO.class);
+            Mockito.when(detail.getValue()).thenReturn(String.valueOf(replaced));
+            return detail;
+        });
+        Mockito.doAnswer(i -> replaces.put(i.getArgument(0), Long.parseLong(i.getArgument(2)))).when(vmDetailsDao)
+                .addDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.REPLACES_DETAIL), Mockito.anyString(), Mockito.anyBoolean());
+        Mockito.doAnswer(i -> replaces.remove((Long) i.getArgument(0))).when(vmDetailsDao)
+                .removeDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.REPLACES_DETAIL));
+        Mockito.when(vmDetailsDao.findDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.JOINED_DETAIL)))
+                .thenAnswer(i -> joined.contains((Long) i.getArgument(0)) ? Mockito.mock(VMInstanceDetailVO.class) : null);
+        Mockito.doAnswer(i -> joined.add(i.getArgument(0))).when(vmDetailsDao)
+                .addDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.JOINED_DETAIL), Mockito.anyString(), Mockito.anyBoolean());
+        Mockito.doAnswer(i -> joined.remove((Long) i.getArgument(0))).when(vmDetailsDao)
+                .removeDetail(Mockito.anyLong(), Mockito.eq(KubernetesClusterRollingUpdateWorker.JOINED_DETAIL));
+        Mockito.when(vmMapDao.expunge(Mockito.anyLong())).thenAnswer(i -> maps.removeIf(vmMap -> vmMap.getId() == (long) i.getArgument(0)));
+        Mockito.when(vmMapDao.findByVmId(Mockito.anyLong())).thenAnswer(i -> maps.stream().filter(vmMap -> vmMap.getVmId() == (long) i.getArgument(0)).findFirst().orElse(null));
+        Mockito.doAnswer(i -> ip(((UserVm) i.getArgument(0)).getId())).when(worker).getNodeIp(Mockito.any());
+        worker.dataCenterDao = Mockito.mock(DataCenterDao.class);
+        worker.networkDao = Mockito.mock(NetworkDao.class);
+        worker.ipAddressManager = Mockito.mock(IpAddressManager.class);
+        Mockito.when(worker.ipAddressManager.acquireGuestIpAddress(Mockito.any(), Mockito.isNull())).thenAnswer(i -> ip(nextVmId));
+        Mockito.doReturn(null).when(worker).getServiceOfferingForNodeTypeOnCluster(Mockito.any(), Mockito.any());
+        try {
+            Mockito.when(firewallManager.applyRules(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean())).thenReturn(true);
+            Mockito.doReturn(null).when(worker).plan(Mockito.anyLong(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+            Mockito.doAnswer(i -> {
+                KubernetesClusterNodeType type = i.getArgument(0);
+                VMTemplateVO template = i.getArgument(1);
+                long id = nextVmId++;
+                String name = "new" + id;
+                UserVmVO vm = newVm(id, name, desiredOfferings.get(type));
+                vmStates.put(id, VirtualMachine.State.Stopped);
+                vmTemplates.put(id, template.getId());
+                vmUserData.put(id, type == ETCD ? "--initial-cluster m=http://0.0.0.0:2380 \\\n --initial-cluster-state new\n"
+                        : "kubeadm join " + i.getArgument(2) + ":6443 --token abcdef.0123456789abcdef" + (type == CONTROL ? " --control-plane --certificate-key 00" : "")
+                        + " --discovery-token-unsafe-skip-ca-verification\n");
+                if (type != ETCD) {
+                    Kube node = new Kube();
+                    node.ready = false;
+                    kube.put(name, node);
+                }
+                if (type == CONTROL && maps.stream().noneMatch(KubernetesClusterVmMapVO::isEtcdNode)) {
+                    // kubeadm join adds the etcd member of a control node
+                    etcd.put(ip(id), false);
+                }
+                calls.add("create:" + type + ":" + name);
+                return vm;
+            }).when(worker).createNodeVm(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        Mockito.doAnswer(i -> {
+            KubernetesClusterVmMapVO vmMap = new KubernetesClusterVmMapVO(CLUSTER_ID, i.getArgument(1), i.getArgument(2));
+            vmMap.setEtcdNode(i.getArgument(4));
+            ReflectionTestUtils.setField(vmMap, "id", i.getArgument(1));
+            maps.add(vmMap);
+            return vmMap;
+        }).when(worker).addKubernetesClusterVm(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Mockito.doNothing().when(worker).updateLoginUserDetails(Mockito.anyList());
+        Mockito.doAnswer(i -> {
+            UserVmVO vm = i.getArgument(0);
+            calls.add("destroy:" + name(vm.getId()));
+            vms.remove(vm.getId());
+            return null;
+        }).when(worker).destroyNodeVm(Mockito.any());
+        Mockito.doAnswer(i -> {
+            KubernetesClusterVmMapVO vmMap = i.getArgument(0);
+            long replacementId = i.getArgument(1);
+            maps.removeIf(own -> own.getVmId() == replacementId);
+            vmMap.setVmId(replacementId);
+            return null;
+        }).when(worker).takePlace(Mockito.any(), Mockito.anyLong());
+        Mockito.doAnswer(i -> etcdctl(i.getArgument(0), i.getArgument(1))).when(worker).runEtcdctl(Mockito.any(), Mockito.anyString(), Mockito.any());
+        Mockito.doAnswer(i -> {
+            String command = i.getArgument(1);
+            if (command.startsWith("pgrep ")) {
+                return "ok";
+            }
+            calls.add("apiServerEtcd:" + command.replaceAll(".*s#([^#]+)#([^#]+)#g.*", "$1>$2").replace("\\.", "."));
+            return "";
+        }).when(worker).runSshCommand(Mockito.any(), Mockito.anyString());
     }
 
     private void addStackedControlPlane(int controls) {
@@ -1028,20 +1235,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(worker.rollout());
 
         Assert.assertEquals(List.of("tokenCreate", "cordon:w1", "userData:w1", "restore:w1:20", "attachIso:w1", "start:w1", "release:w1", "tokenDelete:fresh1", "detachIso:w1", "event:OperationSucceeded"), calls);
-    }
-
-    @Test
-    public void controlNodesAreNotRecreated() {
-        setUpNewWorkerTemplate(Storage.TemplateType.USER);
-        Mockito.doReturn(NEW_TEMPLATE).when(manager).getNodeTypeTemplateId(Mockito.any(), Mockito.eq(CONTROL));
-        addStackedControlPlane(3);
-        desiredOfferings.put(CONTROL, NEW_OFFERING);
-        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
-
-        Assert.assertTrue(worker.rollout());
-
-        Assert.assertTrue(calls.contains("upgrade:c1"));
-        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("restore:") || call.startsWith("attachIso:")));
     }
 
     @Test
@@ -2021,5 +2214,463 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertFalse(calls.contains("stop:e1"));
         Mockito.verify(detailsDao).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL),
                 Mockito.contains("the 3 etcd node(s) were not restarted"), Mockito.anyBoolean());
+    }
+
+    // replacement
+
+    private void setUpNewTemplate(KubernetesClusterNodeType type) {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        Mockito.doReturn(NEW_TEMPLATE).when(manager).getNodeTypeTemplateId(Mockito.any(), Mockito.eq(type));
+        Mockito.doAnswer(i -> {
+            KubernetesClusterVmMapVO vmMap = i.getArgument(1);
+            UserVmVO vm = i.getArgument(2);
+            KubernetesClusterNodeType nodeType = KubernetesClusterUtil.getNodeType(vmMap);
+            if ((nodeType == type || nodeType == WORKER) && vm.getTemplateId() != NEW_TEMPLATE) {
+                return "its template differs";
+            }
+            return desiredOfferings.get(nodeType).equals(vmOfferings.get(vm.getId())) ? null : "its service offering differs";
+        }).when(manager).getNodeOutOfDateReason(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    private KubernetesClusterRollingUpdateWorker newSurgeWorker() {
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        worker.setSurge(true);
+        return worker;
+    }
+
+    @Test
+    public void replacementIsRefusedForTheOnlyControlNodeAndBehindAnExternalLoadBalancer() {
+        Assert.assertNotNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(CONTROL, 1, false));
+        Assert.assertNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(CONTROL, 2, false));
+        Assert.assertNotNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(CONTROL, 3, true));
+        Assert.assertNotNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(ETCD, 3, true));
+        Assert.assertNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(ETCD, 2, false));
+        Assert.assertNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(WORKER, 1, false));
+    }
+
+    @Test
+    public void parseEtcdMembersReadsLearnersAndMembersThatHaveNotStarted() {
+        List<KubernetesClusterRollingUpdateWorker.EtcdMember> members = KubernetesClusterRollingUpdateWorker.parseEtcdMembers(
+                "sudo: unable to resolve host x\n8e9e05c52164694d, started, e1, http://10.0.0.1:2380, http://10.0.0.1:2379,http://127.0.0.1:2379, false\n"
+                        + "91bc3c398fb3c146, unstarted, , http://10.0.0.2:2380, , true\n");
+        Assert.assertEquals(2, members.size());
+        Assert.assertEquals("8e9e05c52164694d", members.get(0).id);
+        Assert.assertEquals("http://10.0.0.1:2379,http://127.0.0.1:2379", members.get(0).clientUrls);
+        Assert.assertFalse(members.get(0).learner);
+        Assert.assertEquals("", members.get(1).clientUrls);
+        Assert.assertTrue(members.get(1).learner);
+        Assert.assertEquals(members.get(1), KubernetesClusterRollingUpdateWorker.findEtcdMember(members, "10.0.0.2"));
+        Assert.assertNull(KubernetesClusterRollingUpdateWorker.findEtcdMember(members, "10.0.0.20"));
+    }
+
+    @Test
+    public void replacementUserDataJoinsWithTheTokenTheCaHashAndTheCertificateKey() {
+        UserVmVO vm = Mockito.mock(UserVmVO.class);
+        Mockito.when(vm.getUserData()).thenReturn(org.apache.commons.codec.binary.Base64.encodeBase64String(("      kubeadm join 10.1.1.1:6443 --token abcdef.0123456789abcdef"
+                + " --control-plane --certificate-key 00ff --discovery-token-unsafe-skip-ca-verification\n").getBytes()));
+
+        String userData = new String(org.apache.commons.codec.binary.Base64.decodeBase64(
+                KubernetesClusterRollingUpdateWorker.getReplacementUserData(vm, "fresh1.0123456789abcdef", JOIN_HASH, "beef")));
+
+        Assert.assertEquals("      kubeadm join 10.1.1.1:6443 --token fresh1.0123456789abcdef --control-plane --certificate-key beef --discovery-token-ca-cert-hash "
+                + JOIN_HASH + "\n", userData);
+    }
+
+    @Test
+    public void replacementEtcdUserDataStartsTheMemberInTheExistingCluster() {
+        UserVmVO vm = Mockito.mock(UserVmVO.class);
+        Mockito.when(vm.getUserData()).thenReturn(org.apache.commons.codec.binary.Base64.encodeBase64String(("        --initial-cluster-token etcd-cluster-1 \\\n"
+                + "        --initial-cluster e9=http://10.0.0.9:2380 \\\n        --initial-cluster-state new\n").getBytes()));
+
+        String userData = new String(org.apache.commons.codec.binary.Base64.decodeBase64(
+                KubernetesClusterRollingUpdateWorker.getReplacementEtcdUserData(vm, "e1=http://10.0.0.1:2380,e9=http://10.0.0.9:2380")));
+
+        Assert.assertEquals("        --initial-cluster-token etcd-cluster-1 \\\n        --initial-cluster e1=http://10.0.0.1:2380,e9=http://10.0.0.9:2380 \\\n"
+                + "        --initial-cluster-state existing\n", userData);
+    }
+
+    @Test
+    public void withSurgeAWorkerWithAnotherTemplateIsReplacedByANewNodeThatTakesItsPlace() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        UserVmVO w2 = addNode("w2", WORKER, NEW_OFFERING);
+        vmTemplates.put(w2.getId(), NEW_TEMPLATE);
+        PortForwardingRuleVO rule = Mockito.mock(PortForwardingRuleVO.class);
+        Mockito.when(rule.getState()).thenReturn(FirewallRule.State.Active);
+        Mockito.when(rule.getSourceIpAddressId()).thenReturn(9L);
+        Mockito.when(portForwardingRulesDao.listByVm(w1.getId())).thenReturn(List.of(rule));
+        KubernetesClusterRollingUpdateWorker worker = newSurgeWorker();
+
+        Assert.assertTrue(worker.rollout());
+
+        Assert.assertEquals(List.of("tokenCreate", "create:WORKER:new103", "userData:new103", "attachIso:new103", "start:new103", "tokenDelete:fresh1",
+                "drain:w1", "stop:w1", "deleteNode:w1", "destroy:w1", "detachIso:new103", "event:OperationSucceeded"), calls);
+        Assert.assertEquals(List.of("c1", "new103", "w2"), nodeNames());
+        Assert.assertTrue(replaces.isEmpty());
+        Assert.assertTrue(vmUserData.get(vmNamed("new103").getId()).contains("--token fresh1.0123456789abcdef --discovery-token-ca-cert-hash " + JOIN_HASH));
+        // the SSH rule of the node goes to the new one
+        Mockito.verify(rule).setVirtualMachineId(vmNamed("new103").getId());
+        Mockito.verify(rule).setDestinationIpAddress(new Ip(ip(vmNamed("new103").getId())));
+        Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
+    }
+
+    @Test
+    public void withSurgeANodeWhoseRootDiskIsLargerThanTheSizeOfItsTypeIsReplaced() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        vmTemplates.put(w1.getId(), NEW_TEMPLATE);
+        // the root disk is 20 GB, the template 5 GB
+        Mockito.when(clusterVO.getWorkerNodeRootDiskSize()).thenReturn(10L);
+
+        Assert.assertTrue(newWorker(1).rollout());
+        Assert.assertEquals(List.of("event:OperationSucceeded"), calls);
+        calls.clear();
+
+        Assert.assertTrue(newSurgeWorker().rollout());
+        Assert.assertTrue(calls.contains("destroy:w1"));
+        Assert.assertEquals(List.of("c1", "new102"), nodeNames());
+    }
+
+    @Test
+    public void aControlNodeWithAnotherTemplateIsReplacedOneAtATimeWithTheApiAndEtcdMovedToTheNewOne() {
+        setUpNewTemplate(CONTROL);
+        addStackedControlPlane(3);
+        UserVmVO c1 = vmNamed("c1");
+        LoadBalancerVMMapVO lbMember = Mockito.mock(LoadBalancerVMMapVO.class);
+        Mockito.when(lbMember.getLoadBalancerId()).thenReturn(5L);
+        Mockito.when(loadBalancerVMMapDao.listByInstanceId(c1.getId())).thenReturn(List.of(lbMember));
+        LoadBalancerVO apiRule = Mockito.mock(LoadBalancerVO.class);
+        Mockito.when(apiRule.getId()).thenReturn(5L);
+        Mockito.when(loadBalancerDao.findById(5L)).thenReturn(apiRule);
+        Mockito.when(lbService.assignToLoadBalancer(Mockito.eq(5L), Mockito.isNull(), Mockito.anyMap(), Mockito.isNull(), Mockito.eq(false))).thenReturn(true);
+        Mockito.when(lbService.removeFromLoadBalancer(Mockito.eq(5L), Mockito.anyList(), Mockito.anyMap(), Mockito.eq(false))).thenReturn(true);
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+
+        Assert.assertTrue(worker.rollout());
+
+        Assert.assertEquals(List.of("tokenCreate", "uploadCertificates", "create:CONTROL:new103", "userData:new103", "attachIso:new103", "start:new103",
+                "scaleDownDisabled:new103", "tokenDelete:fresh1", "deleteCertificates",
+                "drain:c1", "etcdRemove:" + ip(c1.getId()), "stop:c1", "deleteNode:c1", "destroy:c1", "detachIso:new103"), calls.subList(0, 15));
+        Assert.assertEquals(List.of("new103", "new104", "new105"), nodeNames());
+        Assert.assertEquals(Set.of(ip(103), ip(104), ip(105)), etcd.keySet());
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("restore:")));
+        Assert.assertTrue(vmUserData.get(103L).contains("--control-plane --certificate-key "));
+        Assert.assertTrue(vmUserData.get(103L).contains("--certificate-key " + CERTIFICATE_KEY));
+        Assert.assertTrue(vmUserData.get(103L).contains("--discovery-token-ca-cert-hash " + JOIN_HASH));
+        Mockito.verify(lbService).assignToLoadBalancer(5L, null, Map.of(103L, List.of(ip(103))), null, false);
+        Mockito.verify(lbService).removeFromLoadBalancer(5L, List.of(c1.getId()), Map.of(), false);
+    }
+
+    @Test
+    public void anEtcdNodeIsReplacedThroughALearnerAndTheApiServersAreMovedToItBeforeTheOldMemberIsRemoved() {
+        Mockito.when(clusterVO.getEtcdNodeCount()).thenReturn(3L);
+        Mockito.when(cluster.getEtcdNodeCount()).thenReturn(3L);
+        for (int i = 1; i <= 3; i++) {
+            addNode("e" + i, ETCD, OLD_OFFERING);
+        }
+        addStackedControlPlane(1);
+        setUpNewTemplate(ETCD);
+        UserVmVO e1 = vmNamed("e1");
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+
+        Assert.assertTrue(worker.rollout());
+
+        String oldEndpoint = "http://" + ip(e1.getId()) + ":2379";
+        Assert.assertEquals(List.of("etcdAdd:" + ip(104), "create:ETCD:new104", "userData:new104", "attachIso:new104", "start:new104", "etcdPromote:" + ip(104),
+                "kubeadmConfigEtcd:" + oldEndpoint + ">http://" + ip(104) + ":2379", "apiServerEtcd:" + oldEndpoint + ">http://" + ip(104) + ":2379",
+                "etcdRemove:" + ip(e1.getId()), "stop:e1", "destroy:e1", "detachIso:new104"), calls.subList(0, 12));
+        Assert.assertTrue(vmUserData.get(104L).contains("--initial-cluster-state existing"));
+        Assert.assertTrue(vmUserData.get(104L).contains("--initial-cluster m=http://" + ip(e1.getId()) + ":2380,"));
+        Assert.assertEquals(List.of("new104", "new105", "new106", "c1"), nodeNames());
+        Assert.assertFalse(etcd.containsValue(true));
+    }
+
+    @Test
+    public void anEtcdNodeIsNotReplacedWhileAnotherMemberIsUnhealthy() {
+        Mockito.when(clusterVO.getEtcdNodeCount()).thenReturn(3L);
+        Mockito.when(cluster.getEtcdNodeCount()).thenReturn(3L);
+        for (int i = 1; i <= 3; i++) {
+            addNode("e" + i, ETCD, OLD_OFFERING);
+        }
+        addStackedControlPlane(1);
+        setUpNewTemplate(ETCD);
+        unhealthyEtcd.add(ip(vmNamed("e3").getId()));
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, newWorker(1)::rollout);
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("etcd is not healthy"));
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("etcdAdd:") || call.startsWith("create:")));
+    }
+
+    @Test
+    public void anEtcdNodeWhoseOwnMemberIsUnhealthyIsStillReplaced() {
+        Mockito.when(clusterVO.getEtcdNodeCount()).thenReturn(3L);
+        Mockito.when(cluster.getEtcdNodeCount()).thenReturn(3L);
+        for (int i = 1; i <= 3; i++) {
+            addNode("e" + i, ETCD, OLD_OFFERING);
+        }
+        addStackedControlPlane(1);
+        setUpNewTemplate(ETCD);
+        unhealthyEtcd.add(ip(vmNamed("e1").getId()));
+
+        Assert.assertTrue(newWorker(1).rollout());
+
+        Assert.assertEquals(List.of("new104", "new105", "new106", "c1"), nodeNames());
+    }
+
+    @Test
+    public void aNodeWhoseTemplateIsLargerThanTheRootDiskSizeOfItsTypeIsNotReplacedButReported() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        Mockito.when(templateDao.findById(NEW_TEMPLATE).getSize()).thenReturn(30L << 30);
+        Mockito.when(clusterVO.getWorkerNodeRootDiskSize()).thenReturn(10L);
+        addStackedControlPlane(1);
+        addNode("w1", WORKER, NEW_OFFERING);
+
+        Assert.assertTrue(newSurgeWorker().rollout());
+
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("create:")));
+        Assert.assertEquals(List.of("c1", "w1"), nodeNames());
+        Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
+    }
+
+    @Test
+    public void aNewVmThatCanNotBeRecordedInTheClusterIsDestroyed() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        addNode("w1", WORKER, NEW_OFFERING);
+        KubernetesClusterRollingUpdateWorker worker = newSurgeWorker();
+        Mockito.doThrow(new CloudRuntimeException("database error")).when(worker)
+                .addKubernetesClusterVm(Mockito.anyLong(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean());
+
+        Assert.assertThrows(CloudRuntimeException.class, worker::rollout);
+
+        Assert.assertTrue(calls.containsAll(List.of("create:WORKER:new102", "destroy:new102")));
+        Assert.assertEquals(List.of("c1", "w1"), nodeNames());
+    }
+
+    @Test
+    public void aFailureAfterTheDrainOfTheOldNodeUncordonsIt() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        LoadBalancerVMMapVO lbMember = Mockito.mock(LoadBalancerVMMapVO.class);
+        Mockito.when(lbMember.getLoadBalancerId()).thenReturn(5L);
+        Mockito.when(loadBalancerVMMapDao.listByInstanceId(w1.getId())).thenReturn(List.of(lbMember));
+        Mockito.when(loadBalancerDao.findById(5L)).thenReturn(Mockito.mock(LoadBalancerVO.class));
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, newSurgeWorker()::rollout);
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("load balancing rule"));
+        Assert.assertTrue(calls.contains("drain:w1"));
+        Assert.assertFalse(calls.contains("stop:w1"));
+        Assert.assertFalse(kube.get("w1").unschedulable);
+    }
+
+    @Test
+    public void theStoppedOldNodeOfAReplacementThatDidNotFinishDoesNotHoldBackTheOtherNodes() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(3);
+        desiredOfferings.put(CONTROL, NEW_OFFERING);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        UserVmVO replacement = addNode("new105", WORKER, NEW_OFFERING);
+        vmTemplates.put(replacement.getId(), NEW_TEMPLATE);
+        replaces.put(replacement.getId(), w1.getId());
+        joined.add(replacement.getId());
+        vmStates.put(w1.getId(), VirtualMachine.State.Stopped);
+
+        Assert.assertTrue(newSurgeWorker().rollout());
+
+        Assert.assertTrue(calls.containsAll(List.of("stop:c1", "stop:c2", "stop:c3", "destroy:w1")));
+        Assert.assertEquals(List.of("c1", "c2", "c3", "new105"), nodeNames());
+    }
+
+    @Test
+    public void aNewNodeThatDoesNotJoinIsRemovedAndTheOldOneIsLeftAsItWas() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        addNode("w1", WORKER, NEW_OFFERING);
+        newNodesJoin = false;
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, newSurgeWorker()::rollout);
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("new node new102 did not join the cluster"));
+        Assert.assertTrue(calls.containsAll(List.of("deleteNode:new102", "destroy:new102", "tokenDelete:fresh1")));
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.endsWith(":w1")));
+        Assert.assertEquals(List.of("c1", "w1"), nodeNames());
+        Assert.assertTrue(replaces.isEmpty());
+    }
+
+    @Test
+    public void aDrainFailureUncordonsTheOldNodeAndKeepsTheNewOneForTheNextRolloutToFinish() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        addNode("w1", WORKER, NEW_OFFERING);
+        failingDrains.add("w1");
+
+        Assert.assertThrows(CloudRuntimeException.class, newSurgeWorker()::rollout);
+
+        Assert.assertTrue(calls.contains("release:w1"));
+        Assert.assertFalse(kube.get("w1").unschedulable);
+        Assert.assertEquals(List.of("c1", "w1", "new102"), nodeNames());
+        Assert.assertEquals(Map.of(102L, vmNamed("w1").getId()), replaces);
+        Assert.assertEquals(Set.of(102L), joined);
+        Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
+
+        failingDrains.clear();
+        calls.clear();
+        Assert.assertTrue(newSurgeWorker().rollout());
+
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("create:")));
+        Assert.assertTrue(calls.containsAll(List.of("drain:w1", "stop:w1", "deleteNode:w1", "destroy:w1")));
+        Assert.assertEquals(List.of("c1", "new102"), nodeNames());
+        Assert.assertTrue(replaces.isEmpty());
+        Assert.assertTrue(joined.isEmpty());
+    }
+
+    @Test
+    public void aNewNodeLeftByARolloutThatStoppedBeforeItJoinedIsAddedAgain() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        UserVmVO left = addNode("new102", WORKER, NEW_OFFERING);
+        vmTemplates.put(left.getId(), NEW_TEMPLATE);
+        kube.get("new102").ready = false;
+        replaces.put(left.getId(), w1.getId());
+
+        Assert.assertTrue(newSurgeWorker().rollout());
+
+        Assert.assertTrue(calls.containsAll(List.of("deleteNode:new102", "destroy:new102", "create:WORKER:new103", "destroy:w1")));
+        Assert.assertEquals(List.of("c1", "new103"), nodeNames());
+    }
+
+    @Test
+    public void theOnlyEtcdNodeIsNotReplaced() {
+        Assert.assertNotNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(ETCD, 1, false));
+        Assert.assertNotNull(KubernetesClusterRollingUpdateWorker.getReplaceRefusal(WORKER, 3, true));
+    }
+
+    @Test
+    public void aControlNodeWhoseAddressIsThatOfTheClusterIsNotReplacedButReported() {
+        setUpNewTemplate(CONTROL);
+        addStackedControlPlane(3);
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        worker.publicIpAddress = ip(vmNamed("c1").getId());
+        Mockito.doAnswer(i -> {
+            worker.nodeSshAddresses = vms.keySet().stream().collect(Collectors.toMap(id -> id, id -> new Pair<>("10.0.0.1", 2222)));
+            return null;
+        }).when(worker).resolveNodeSshAddresses();
+
+        Assert.assertTrue(worker.rollout());
+
+        Assert.assertFalse(calls.contains("drain:c1"));
+        Assert.assertTrue(calls.containsAll(List.of("destroy:c2", "destroy:c3")));
+        Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
+    }
+
+    @Test
+    public void aDeleteProtectedNodeIsNotReplaced() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        Mockito.when(addNode("w1", WORKER, NEW_OFFERING).isDeleteProtection()).thenReturn(true);
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, newSurgeWorker()::rollout);
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("delete protection"));
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("create:")));
+    }
+
+    @Test
+    public void aRolloutThatStoppedOnceTheNewNodeTookThePlaceDestroysTheOldVm() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        UserVmVO replacement = newVm(nextVmId++, "new102", NEW_OFFERING);
+        vmTemplates.put(replacement.getId(), NEW_TEMPLATE);
+        kube.put("new102", new Kube());
+        kube.remove("w1");
+        vmStates.put(w1.getId(), VirtualMachine.State.Stopped);
+        maps.get(1).setVmId(replacement.getId());
+        replaces.put(replacement.getId(), w1.getId());
+        joined.add(replacement.getId());
+
+        Assert.assertTrue(newSurgeWorker().rollout());
+
+        Assert.assertEquals(List.of("destroy:w1", "event:OperationSucceeded"), calls);
+        Assert.assertTrue(replaces.isEmpty());
+    }
+
+    @Test
+    public void aNewNodeThatHadNotJoinedWhenTheNodeItReplacesWasRemovedOtherwiseIsRemoved() {
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        UserVmVO left = addNode("new102", WORKER, NEW_OFFERING);
+        replaces.put(left.getId(), w1.getId());
+        maps.remove(maps.stream().filter(map -> map.getVmId() == w1.getId()).findFirst().orElseThrow());
+
+        Assert.assertTrue(newSurgeWorker().rollout());
+
+        Assert.assertTrue(calls.containsAll(List.of("deleteNode:new102", "destroy:new102")));
+        Assert.assertEquals(List.of("c1"), nodeNames());
+    }
+
+    @Test
+    public void aControlNodeThatIsTheControlPlaneEndpointIsNotReplacedButReported() {
+        setUpNewTemplate(CONTROL);
+        addStackedControlPlane(3);
+        long c2 = vmNamed("c2").getId();
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        Mockito.doAnswer(i -> {
+            long id = ((UserVm) i.getArgument(0)).getId();
+            return id == c2 ? "10.1.1.1" : ip(id);
+        }).when(worker).getNodeIp(Mockito.any());
+
+        Assert.assertTrue(worker.rollout());
+
+        Assert.assertFalse(calls.contains("drain:c2"));
+        Assert.assertTrue(calls.containsAll(List.of("destroy:c1", "destroy:c3")));
+        Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
+    }
+
+    @Test
+    public void noRoomForTheNewNodeStopsTheRolloutBeforeAnythingIsCreated() throws Exception {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        addNode("w1", WORKER, NEW_OFFERING);
+        KubernetesClusterRollingUpdateWorker worker = newSurgeWorker();
+        Mockito.doThrow(new InsufficientServerCapacityException("host anti-affinity requires 2 separate hosts", com.cloud.dc.DataCenter.class, 1L))
+                .when(worker).plan(Mockito.anyLong(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, worker::rollout);
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("there is no room for a new worker node to replace w1: host anti-affinity requires 2 separate hosts"));
+        Assert.assertEquals(List.of("event:OperationSucceeded"), calls);
+    }
+
+    @Test
+    public void theControlNodeOfASingleControlNodeClusterIsNotReplacedButReported() {
+        setUpNewTemplate(CONTROL);
+        addStackedControlPlane(1);
+        addNode("w1", WORKER, NEW_OFFERING);
+        vmTemplates.put(vmNamed("w1").getId(), NEW_TEMPLATE);
+
+        Assert.assertTrue(newWorker(1).rollout());
+
+        Assert.assertEquals(List.of("event:OperationSucceeded"), calls);
+        Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
+    }
+
+    @Test
+    public void controlNodesBehindAnExternalLoadBalancerAreNotReplacedButReported() {
+        setUpNewTemplate(CONTROL);
+        addStackedControlPlane(3);
+        Mockito.when(manager.hasExternalLoadBalancer(CLUSTER_ID)).thenReturn(true);
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+
+        Assert.assertTrue(worker.rollout());
+
+        Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("create:") || call.startsWith("drain:")));
+        Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
     }
 }
