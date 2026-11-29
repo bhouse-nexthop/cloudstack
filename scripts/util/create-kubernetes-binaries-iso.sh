@@ -45,6 +45,7 @@ if [ $# -lt 6 ]; then
     echo "Optional environment variables:"
     echo "  AUTOSCALER_VERSION  cluster-autoscaler release, e.g. 1.33.6 (default: the newest release for the Kubernetes minor version)"
     echo "  CCM_VERSION         cloudstack-kubernetes-provider release, e.g. v1.2.0 (default: ${DEFAULT_CCM_VERSION})"
+    echo "  CEPH_CSI_VERSION    include this ceph-csi release (RBD driver), e.g. 3.18.2, for clusters created with cephcsimonitors"
     exit 1
 fi
 
@@ -214,6 +215,18 @@ CSI_MANIFEST_URL="https://github.com/cloudstack/cloudstack-csi-driver/releases/d
 download "${CSI_SNAPSHOT_CRDS_URL}" "${working_dir}/snapshot-crds.yaml"
 download "${CSI_MANIFEST_URL}" "${csi_conf_file}"
 
+if [ -n "${CEPH_CSI_VERSION}" ]; then
+  CEPH_CSI_VERSION="v${CEPH_CSI_VERSION#v}"
+  echo "Including ceph-csi ${CEPH_CSI_VERSION} RBD driver manifests"
+  ceph_csi_dir="${working_dir}/ceph-csi"
+  mkdir -p "${ceph_csi_dir}"
+  for manifest in csidriver.yaml csi-provisioner-rbac.yaml csi-nodeplugin-rbac.yaml csi-rbdplugin-provisioner.yaml csi-rbdplugin.yaml; do
+    curl -fsSL "https://raw.githubusercontent.com/ceph/ceph-csi/${CEPH_CSI_VERSION}/deploy/rbd/kubernetes/${manifest}" -o "${ceph_csi_dir}/${manifest}"
+  done
+  # The upstream manifests use the default namespace
+  sed -i "s/namespace: default/namespace: ceph-csi-rbd/" "${ceph_csi_dir}"/*.yaml
+fi
+
 echo "Fetching k8s docker images..."
 ctr -v
 if [ $? -ne 0 ]; then
@@ -244,6 +257,11 @@ output=`printf "%s\n" ${output} ${AUTOSCALER_IMAGE} ${CCM_IMAGE}`
 # Extract images from manifest.yaml and add to output
 csi_images=`grep "image:" "${csi_conf_file}" | cut -d ':' -f2- | tr -d ' ' | tr -d "'"`
 output=`printf "%s\n%s" "${output}" "${csi_images}" | awk 'NF && !seen[$0]++'`
+
+if [ -n "${CEPH_CSI_VERSION}" ]; then
+  ceph_csi_images=`grep -h "image:" "${ceph_csi_dir}"/*.yaml | cut -d ':' -f2- | tr -d ' ' | tr -d "'" | sort -u`
+  output=`printf "%s\n%s" "${output}" "${ceph_csi_images}" | awk 'NF && !seen[$0]++'`
+fi
 
 image_list=""
 while read -r line; do
