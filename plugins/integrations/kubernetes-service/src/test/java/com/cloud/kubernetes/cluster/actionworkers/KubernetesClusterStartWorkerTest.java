@@ -19,11 +19,19 @@ package com.cloud.kubernetes.cluster.actionworkers;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import org.apache.cloudstack.api.ApiConstants;
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.Mockito;
+
+import com.cloud.kubernetes.cluster.KubernetesCluster;
+import com.cloud.kubernetes.cluster.KubernetesClusterDetailsVO;
+import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
+import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 
 public class KubernetesClusterStartWorkerTest {
 
@@ -31,11 +39,15 @@ public class KubernetesClusterStartWorkerTest {
     private static final String SERVER_IP = "203.0.113.5";
 
     private static String kubeadmConfig(String controlNodeIp, String serverIp) throws IOException {
+        return kubeadmConfig(controlNodeIp, serverIp, Collections.emptyList());
+    }
+
+    private static String kubeadmConfig(String controlNodeIp, String serverIp, List<String> extraCertSans) throws IOException {
         String template;
         try (InputStream in = Objects.requireNonNull(KubernetesClusterStartWorkerTest.class.getResourceAsStream("/conf/k8s-control-node.yml"))) {
             template = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
-        String config = KubernetesClusterStartWorker.setKubeadmApiServerAddresses(template, controlNodeIp, serverIp)
+        String config = KubernetesClusterStartWorker.setKubeadmApiServerAddresses(template, controlNodeIp, serverIp, extraCertSans)
                 .replace("{{ k8s.api_server_port }}", "6443");
         int start = config.indexOf("path: /etc/kubernetes/kubeadm-config.yaml");
         Assert.assertTrue(start >= 0);
@@ -71,5 +83,31 @@ public class KubernetesClusterStartWorkerTest {
         Assert.assertEquals("kubeadm.k8s.io/v1beta3", KubernetesClusterStartWorker.getKubeadmApiVersion("1.30.14"));
         Assert.assertEquals("kubeadm.k8s.io/v1beta4", KubernetesClusterStartWorker.getKubeadmApiVersion("1.31.0"));
         Assert.assertEquals("kubeadm.k8s.io/v1beta4", KubernetesClusterStartWorker.getKubeadmApiVersion("1.35.2"));
+    }
+
+    @Test
+    public void testExternalEtcdKubeadmConfigHasExtraCertSans() throws IOException {
+        String config = kubeadmConfig(CONTROL_NODE_IP, SERVER_IP, List.of("k8s.example.com", "198.51.100.7"));
+        Assert.assertTrue(config.contains("        certSANs: [\"" + CONTROL_NODE_IP + "\", \"" + SERVER_IP + "\", \"k8s.example.com\", \"198.51.100.7\"]\n"));
+    }
+
+    private KubernetesClusterStartWorker workerWithExtraSans(KubernetesClusterDetailsVO detail) {
+        KubernetesCluster cluster = Mockito.mock(KubernetesCluster.class);
+        Mockito.when(cluster.getId()).thenReturn(1L);
+        KubernetesClusterStartWorker worker = new KubernetesClusterStartWorker(cluster, Mockito.mock(KubernetesClusterManagerImpl.class));
+        worker.kubernetesClusterDetailsDao = Mockito.mock(KubernetesClusterDetailsDao.class);
+        Mockito.when(worker.kubernetesClusterDetailsDao.findDetail(1L, ApiConstants.API_SERVER_SANS)).thenReturn(detail);
+        return worker;
+    }
+
+    @Test
+    public void testGetExtraApiServerCertSansIsEmptyWithoutDetail() {
+        Assert.assertTrue(workerWithExtraSans(null).getExtraApiServerCertSans().isEmpty());
+    }
+
+    @Test
+    public void testGetExtraApiServerCertSansReadsDetail() {
+        KubernetesClusterDetailsVO detail = new KubernetesClusterDetailsVO(1L, ApiConstants.API_SERVER_SANS, "k8s.example.com,198.51.100.7", true);
+        Assert.assertEquals(List.of("k8s.example.com", "198.51.100.7"), workerWithExtraSans(detail).getExtraApiServerCertSans());
     }
 }

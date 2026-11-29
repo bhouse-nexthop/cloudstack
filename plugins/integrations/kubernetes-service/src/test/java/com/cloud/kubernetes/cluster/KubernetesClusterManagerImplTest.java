@@ -68,6 +68,7 @@ import com.cloud.vm.dao.NicDao;
 import com.cloud.vm.dao.VMInstanceDao;
 import org.apache.cloudstack.acl.SecurityChecker;
 import org.apache.cloudstack.api.ApiCommandResourceType;
+import org.apache.cloudstack.api.command.user.kubernetes.cluster.CreateKubernetesClusterCmd;
 import org.apache.cloudstack.api.BaseCmd;
 import org.apache.cloudstack.api.command.user.kubernetes.cluster.AddVirtualMachinesToKubernetesClusterCmd;
 import org.apache.cloudstack.api.command.user.kubernetes.cluster.RemoveNodesFromKubernetesClusterCmd;
@@ -1558,5 +1559,12 @@ public class KubernetesClusterManagerImplTest {
         Map<String, String> etcdIps = kubernetesClusterManager.getEtcdIps(List.of(clusterVmMap(101L, true), clusterVmMap(102L, true)));
 
         Assert.assertEquals(Map.of("ip-11", "203.0.113.11"), etcdIps);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void testValidateUnmanagedClusterCreateRefusesApiServerSans() {
+        CreateKubernetesClusterCmd cmd = Mockito.mock(CreateKubernetesClusterCmd.class);
+        Mockito.when(cmd.getApiServerSans()).thenReturn(List.of("k8s.example.com"));
+        kubernetesClusterManager.validateUnmanagedKubernetesClusterCreateParameters(cmd);
     }
 }
