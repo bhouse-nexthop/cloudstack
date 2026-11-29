@@ -2501,17 +2501,20 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
-    protected long getServiceUserId(Account owner) {
-        String username = owner.getAccountName();
-        if (!username.startsWith(KUBEADMIN_ACCOUNT_NAME + "-")) {
-            username += "-" + KUBEADMIN_ACCOUNT_NAME;
+    protected long getServiceUserId(Account serviceAccount, boolean project) {
+        // A project's service account has a single user of the same name. An account whose name starts as the
+        // project service accounts' do is not one.
+        String username = project ? serviceAccount.getAccountName() : serviceAccount.getAccountName() + "-" + KUBEADMIN_ACCOUNT_NAME;
+        UserAccount kubeadmin = accountService.getActiveUserAccount(username, serviceAccount.getDomainId());
+        if (kubeadmin == null) {
+            return userDao.persist(new UserVO(serviceAccount.getAccountId(), username, UUID.randomUUID().toString(), serviceAccount.getAccountName(),
+                    KUBEADMIN_ACCOUNT_NAME, "kubeadmin", null, UUID.randomUUID().toString(), User.Source.UNKNOWN)).getId();
         }
-        UserAccount kubeadmin = accountService.getActiveUserAccount(username, owner.getDomainId());
-        if (kubeadmin != null) {
-            return kubeadmin.getId();
+        if (kubeadmin.getAccountId() != serviceAccount.getId()) {
+            throw new CloudRuntimeException(String.format("User %s of the Kubernetes service account %s belongs to another account",
+                    username, serviceAccount.getAccountName()));
         }
-        return userDao.persist(new UserVO(owner.getAccountId(), username, UUID.randomUUID().toString(), owner.getAccountName(),
-                KUBEADMIN_ACCOUNT_NAME, "kubeadmin", null, UUID.randomUUID().toString(), User.Source.UNKNOWN)).getId();
+        return kubeadmin.getId();
     }
 
     /**
@@ -2519,7 +2522,12 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      * components in the cluster call, and that the service account's role grants.
      */
     protected ApiKeyPair createKubernetesClusterKeyPair(KubernetesCluster kubernetesCluster) {
-        Account serviceAccount = getServiceAccount(kubernetesCluster);
+        Account owner = accountService.getActiveAccountById(kubernetesCluster.getAccountId());
+        if (owner == null) {
+            owner = CallContext.current().getCallingAccount();
+        }
+        boolean project = owner.getType() == Account.Type.PROJECT;
+        Account serviceAccount = project ? getProjectKubernetesAccount(owner) : owner;
         Map<String, Map<String, String>> rules = new HashMap<>();
         for (String api : getKeyPairAllowedApis(kubernetesCluster, serviceAccount)) {
             rules.put(String.valueOf(rules.size()), new HashMap<>(Map.of(ApiConstants.RULE, api,
@@ -2527,7 +2535,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
         RegisterUserKeysCmd cmd = new RegisterUserKeysCmd();
         cmd.roleService = roleService;
-        cmd.setUserId(getServiceUserId(serviceAccount));
+        cmd.setUserId(getServiceUserId(serviceAccount, project));
         cmd.setName(getKeyPairName(kubernetesCluster));
         cmd.setDescription(String.format("CloudStack components of Kubernetes cluster %s", kubernetesCluster.getName()));
         cmd.setRules(rules);
@@ -2651,6 +2659,18 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             }
             try {
                 ApiKeyPair newKeyPair = createKubernetesClusterKeyPair(kubernetesCluster);
+                // A deletion of the cluster deletes its key pairs once it is Destroyed, so one that started before the new
+                // key pair was created may have missed it
+                KubernetesClusterVO current = kubernetesClusterDao.findById(kubernetesCluster.getId());
+                if (current == null || current.getState() == KubernetesCluster.State.Destroying || current.getState() == KubernetesCluster.State.Destroyed) {
+                    try {
+                        accountService.deleteApiKey(newKeyPair);
+                    } catch (RuntimeException e) {
+                        logger.warn("Failed to delete the new API key pair {} of Kubernetes cluster {}, delete it with deleteUserKeys",
+                                newKeyPair.getUuid(), kubernetesCluster, e);
+                    }
+                    throw new CloudRuntimeException(String.format("Kubernetes cluster %s is being deleted", kubernetesCluster.getName()));
+                }
                 String output = updateCloudStackSecret(kubernetesCluster, newKeyPair);
                 // The current key pairs stay until a rotation completes or the cluster is deleted. The new one stays too,
                 // as the script may have stored it before it failed.
@@ -2867,17 +2887,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
 
     protected Account getProjectKubernetesAccount(final Account callerAccount) {
         return getProjectKubernetesAccount(callerAccount, true);
-    }
-
-    private Account getServiceAccount(KubernetesCluster kubernetesCluster) {
-        Account owner = accountService.getActiveAccountById(kubernetesCluster.getAccountId());
-        if (owner == null) {
-            owner = CallContext.current().getCallingAccount();
-        }
-        if (owner.getType() == Account.Type.PROJECT) {
-            return getProjectKubernetesAccount(owner);
-        }
-        return owner;
     }
 
     @Override
