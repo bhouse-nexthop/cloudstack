@@ -1777,4 +1777,28 @@ public class AccountManagerImplTest extends AccountManagentImplTestBase {
         Mockito.when(_userVmDao.findById(7L)).thenReturn(null);
         Assert.assertFalse(accountManagerImpl.isStillOnItsHost(7L));
     }
+
+    @Test
+    public void testCheckApiAccessForUserPassesTheUserToTheCheckers() {
+        APIChecker checker = Mockito.mock(APIChecker.class);
+        Mockito.when(checker.isEnabled()).thenReturn(true);
+        accountManagerImpl.setApiAccessCheckers(Arrays.asList(checker));
+        User user = Mockito.mock(User.class);
+
+        accountManagerImpl.checkApiAccess(user, "scaleKubernetesCluster");
+
+        Mockito.verify(checker).checkAccess(user, "scaleKubernetesCluster");
+        Mockito.verify(checker, Mockito.never()).checkAccess(Mockito.any(Account.class), Mockito.anyString());
+    }
+
+    @Test(expected = PermissionDeniedException.class)
+    public void testCheckApiAccessForUserThrowsWhenACheckerDenies() {
+        APIChecker checker = Mockito.mock(APIChecker.class);
+        Mockito.when(checker.isEnabled()).thenReturn(true);
+        accountManagerImpl.setApiAccessCheckers(Arrays.asList(checker));
+        User user = Mockito.mock(User.class);
+        Mockito.when(checker.checkAccess(user, "scaleKubernetesCluster")).thenThrow(PermissionDeniedException.class);
+
+        accountManagerImpl.checkApiAccess(user, "scaleKubernetesCluster");
+    }
 }
