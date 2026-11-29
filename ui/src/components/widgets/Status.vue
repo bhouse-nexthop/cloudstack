@@ -185,6 +185,7 @@ export default {
         case 'stopping':
         case 'upgrading':
         case 'rotatingcertificates':
+        case 'updating':
         case 'inprogress':
         case 'validating':
         case 'compressing':
