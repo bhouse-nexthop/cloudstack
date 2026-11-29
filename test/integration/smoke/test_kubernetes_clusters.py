@@ -421,7 +421,7 @@ class TestKubernetesCluster(cloudstackTestCase):
             if forced:
                 cluster = self.listKubernetesCluster(cluster_id)
                 if cluster != None:
-                    if cluster.state in ['Starting', 'Running', 'Upgrading', 'Scaling']:
+                    if cluster.state in ['Starting', 'Running', 'Upgrading', 'Updating', 'Scaling']:
                         self.stopKubernetesCluster(cluster_id)
                         self.deleteKubernetesCluster(cluster_id)
                     else:

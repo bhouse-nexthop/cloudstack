@@ -64,7 +64,7 @@ public interface KubernetesCluster extends ControlledEntity, com.cloud.utils.fsm
         Scaling("Transient state in which resources are either getting scaled up/down"),
         ScalingStoppedCluster("Transient state in which the service offerings of stopped clusters are getting scaled"),
         Upgrading("Transient state in which cluster is getting upgraded"),
-        Updating("Transient state in which the nodes of the cluster are restarted with their stored settings, a few at a time"),
+        Updating("Transient state in which the nodes of the cluster are restarted with their stored settings, or upgraded to another Kubernetes version, a few at a time"),
         RotatingCertificates("Transient state in which the control plane certificates of the cluster are getting renewed"),
         Importing("Transient state in which additional nodes are added as worker nodes to a cluster"),
         RemovingNodes("Transient state in which additional nodes are removed from a cluster"),

@@ -38,7 +38,9 @@ import com.cloud.kubernetes.cluster.KubernetesClusterEventTypes;
 import com.cloud.kubernetes.cluster.KubernetesClusterService;
 import com.cloud.utils.exception.CloudRuntimeException;
 
-@APICommand(name = "upgradeKubernetesCluster", description = "Upgrades a running CloudManaged Kubernetes cluster",
+@APICommand(name = "upgradeKubernetesCluster", description = "Upgrades a running CloudManaged Kubernetes cluster, one node at a time: the control nodes, then the worker nodes. " +
+        "Each node is drained, upgraded and uncordoned once it is Ready at the new version. An upgrade stops at a node that fails, which is uncordoned if it is Ready, " +
+        "or after the node it is working on when cancelled with updateKubernetesCluster cancelrollout=true. It is resumed by calling this API again with the same version",
         responseObject = KubernetesClusterResponse.class,
         responseView = ResponseObject.ResponseView.Restricted,
         entityType = {KubernetesCluster.class},

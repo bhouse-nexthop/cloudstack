@@ -17,24 +17,27 @@
 
 package com.cloud.kubernetes.cluster.actionworkers;
 
+import static com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType.CONTROL;
+import static com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType.WORKER;
+
 import java.io.File;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.Set;
 
-import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
-import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.logging.log4j.Level;
 
 import com.cloud.hypervisor.Hypervisor;
 import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
 import com.cloud.kubernetes.cluster.KubernetesClusterService;
 import com.cloud.kubernetes.cluster.KubernetesClusterVO;
+import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
+import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.kubernetes.version.KubernetesVersionManagerImpl;
@@ -42,157 +45,90 @@ import com.cloud.uservm.UserVm;
 import com.cloud.utils.Pair;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.utils.ssh.SshHelper;
+import com.cloud.vm.UserVmVO;
+import com.cloud.vm.VirtualMachine;
 
-public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorker {
+/**
+ * Upgrades the Kubernetes version of a cluster one node at a time, as a rollout does: the control nodes, the first
+ * one with kubeadm upgrade apply and the others with kubeadm upgrade node, then the worker nodes. Each node is
+ * cordoned and drained, gets the binaries ISO of the version attached and the upgrade script run, and is uncordoned
+ * once it is Ready at the version. A node that fails is uncordoned if it is Ready, and the upgrade stops.
+ * <p>
+ * External etcd nodes are left as they are, as kubeadm does not upgrade an external etcd, and so are the nodes marked
+ * for manual upgrade. The nodes not yet Ready at the version are the work left, so an upgrade that stopped is resumed
+ * by running it again. The cluster gets the version once all its nodes have it.
+ */
+public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpdateWorker {
 
     /** Cluster detail holding the id of the Kubernetes version that an upgrade, not finished yet, is upgrading to. */
     public static final String UPGRADE_VERSION_DETAIL = "upgradeKubernetesVersionId";
-    /** Prints the STATUS of a node, such as Ready, NotReady or Ready,SchedulingDisabled. */
-    protected static final String NODE_STATUS_COMMAND = "sudo /opt/bin/kubectl get nodes | awk '{if ($1 == \"%s\") print $2}'";
+    /**
+     * Cluster detail holding the Kubernetes version of an upgrade that ran the upgrade script on a node and has not
+     * finished. Unlike {@link #UPGRADE_VERSION_DETAIL} it stays once the cluster is Running again, as a stopped upgrade
+     * may have upgraded the control plane before it recorded the version of any node.
+     */
+    public static final String UPGRADE_UNFINISHED_DETAIL = "upgradeKubernetesVersionUnfinished";
+    protected static final int UPGRADE_SCRIPT_TIMEOUT = 10 * 60 * 1000;
 
-    protected List<UserVm> clusterVMs = new ArrayList<>();
-    private KubernetesSupportedVersion upgradeVersion;
+    private final KubernetesSupportedVersion upgradeVersion;
     private final String upgradeScriptFilename = "upgrade-kubernetes.sh";
-    private File upgradeScriptFile;
-    private long upgradeTimeoutTime;
+    protected File upgradeScriptFile;
+    protected long upgradeTimeoutTime;
 
     public KubernetesClusterUpgradeWorker(final KubernetesCluster kubernetesCluster,
                                           final KubernetesSupportedVersion upgradeVersion,
                                           final KubernetesClusterManagerImpl clusterManager,
                                           final String[] keys) {
-        super(kubernetesCluster, clusterManager);
+        super(kubernetesCluster, 1, clusterManager);
         this.upgradeVersion = upgradeVersion;
         this.keys = keys;
     }
 
+    @Override
     protected void retrieveScriptFiles() {
         super.retrieveScriptFiles();
         upgradeScriptFile = retrieveScriptFile(upgradeScriptFilename);
     }
 
-    private Pair<Boolean, String> runInstallScriptOnVM(final UserVm vm, final int index, final Pair<String, Integer> nodeSshIpPort) throws Exception {
-        String nodeAddress = nodeSshIpPort.first();
-        int nodeSshPort = nodeSshIpPort.second();
-        SshHelper.scpTo(nodeAddress, nodeSshPort, getControlNodeLoginUser(), sshKeyFile, null,
-                "~/", upgradeScriptFile.getAbsolutePath(), "0755");
-        String cmdStr = String.format("sudo ./%s %s %s %s %s %s",
-                upgradeScriptFile.getName(),
-                upgradeVersion.getSemanticVersion(),
-                index == 0 ? "true" : "false",
-                KubernetesVersionManagerImpl.compareSemanticVersions(upgradeVersion.getSemanticVersion(), "1.15.0") < 0 ? "true" : "false",
-                Hypervisor.HypervisorType.VMware.equals(vm.getHypervisorType()), Objects.isNull(kubernetesCluster.getCniConfigId()));
-        return SshHelper.sshExecute(nodeAddress, nodeSshPort, getControlNodeLoginUser(), sshKeyFile, null,
-                cmdStr,
-                10000, 10000, 10 * 60 * 1000);
-    }
-
-    protected void upgradeKubernetesClusterNodes(Map<Long, Pair<String, Integer>> nodeSshIpPorts) {
-        for (int i = 0; i < clusterVMs.size(); ++i) {
-            UserVm vm = clusterVMs.get(i);
-            String hostName = getNodeName(vm);
-            Pair<Boolean, String> result;
-            if (isNodeUpgraded(vm, hostName)) {
-                // A previous, failed, upgrade to this version got this far. On the first control node this also
-                // means that kubeadm upgrade apply has run, so the other nodes only need kubeadm upgrade node.
-                logger.info("Skipping node {} on VM {} in Kubernetes cluster {}, it is already at Kubernetes version {}", hostName, vm, kubernetesCluster, upgradeVersion);
-                continue;
-            }
-            if (logger.isInfoEnabled()) {
-                logger.info("Upgrading node {} on VM {} in Kubernetes cluster {} with Kubernetes version {}", hostName, vm, kubernetesCluster, upgradeVersion);
-            }
-            if (System.currentTimeMillis() > upgradeTimeoutTime) {
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, upgrade action timed out on Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            // A node cordoned by someone else stays cordoned if the upgrade stops before upgrading it
-            final List<UserVm> toUncordon = isNodeCordoned(vm) ? List.of() : List.of(vm);
-            Pair<Boolean, String> drained = drainKubernetesClusterNode(publicIpAddress, sshPort, vm,
-                    KubernetesClusterService.KubernetesClusterUpgradeRetries.value() + 1, DRAIN_RETRY_WAIT, upgradeTimeoutTime);
-            if (!drained.first()) {
-                uncordonNodes(toUncordon);
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, unable to drain Kubernetes node : %s on VM : %s: %s",
-                        kubernetesCluster.getName(), hostName, vm.getDisplayName(), drained.second()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            if (System.currentTimeMillis() > upgradeTimeoutTime) {
-                // Nothing has been changed on the node, so don't leave it unschedulable
-                uncordonNodes(toUncordon);
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, upgrade action timed out on Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            String errorMessage = String.format("Failed to upgrade Kubernetes cluster : %s, unable to upgrade Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName());
-            for (int retry = KubernetesClusterService.KubernetesClusterUpgradeRetries.value(); retry >= 0; retry--) {
-                try {
-                    deployProvider();
-                    result = runInstallScriptOnVM(vm, i, nodeSshIpPorts.get(vm.getId()));
-                    if (result.first()) {
-                        break;
-                    }
-                    if (retry > 0) {
-                        logger.error(String.format("%s, retries left: %s", errorMessage, retry));
-                    } else {
-                        logTransitStateDetachIsoAndThrow(Level.ERROR, errorMessage, kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-                    }
-                } catch (Exception e) {
-                    if (retry > 0) {
-                        logger.error(String.format("%s due to %s, retries left: %s", errorMessage, e, retry));
-                    } else {
-                        logTransitStateDetachIsoAndThrow(Level.ERROR, errorMessage, kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, e);
-                    }
+    /**
+     * Runs the upgrade. Throws if it does not complete, after {@link #release} has put back in service what it could;
+     * {@link KubernetesClusterManagerImpl#ROLLOUT_CANCEL_DETAIL} stops it once the node it is working on is done.
+     */
+    public boolean upgradeCluster() throws CloudRuntimeException {
+        begin();
+        String error;
+        try {
+            // Kept until the cluster is Running again (see stateTransitTo), so that a failed upgrade can be told apart
+            // from other causes of Alert
+            kubernetesClusterDetailsDao.addDetail(kubernetesCluster.getId(), UPGRADE_VERSION_DETAIL, String.valueOf(upgradeVersion.getId()), false);
+            upgradeTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterUpgradeTimeout.value() * 1000;
+            retrieveScriptFiles();
+            kubernetesCluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
+            releaseNodesThatAreBack();
+            error = upgradeNodes();
+            if (error == null) {
+                KubernetesClusterVO cluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
+                cluster.setKubernetesVersionId(upgradeVersion.getId());
+                if (!kubernetesClusterDao.update(cluster.getId(), cluster)) {
+                    error = "unable to record the Kubernetes version of the cluster";
+                } else {
+                    kubernetesClusterDetailsDao.removeDetail(kubernetesCluster.getId(), UPGRADE_UNFINISHED_DETAIL);
+                    // While the cluster is still Updating, so autoscaling can't be changed meanwhile
+                    updateAutoscaler();
+                    refreshKubeConfigDataAfterUpgrade();
                 }
             }
-            if (System.currentTimeMillis() > upgradeTimeoutTime) {
-                // The node has been upgraded, so don't leave it unschedulable, unless someone else cordoned it
-                uncordonNodes(toUncordon);
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, upgrade action timed out on Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            if (!KubernetesClusterUtil.uncordonKubernetesClusterNode(kubernetesCluster, publicIpAddress, sshPort, getControlNodeLoginUser(), getManagementServerSshPublicKeyFile(), vm, upgradeTimeoutTime, 15000)) {
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, unable to uncordon Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            // Wait for every node, not only the first control node, to be Ready before the next one is drained
-            if (!KubernetesClusterUtil.isKubernetesClusterNodeReady(kubernetesCluster, publicIpAddress, sshPort, getControlNodeLoginUser(), getManagementServerSshPublicKeyFile(), hostName, upgradeTimeoutTime, 15000)) {
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, unable to get Kubernetes node : %s on VM : %s in ready state", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            if (!KubernetesClusterUtil.clusterNodeVersionMatches(upgradeVersion.getSemanticVersion(), publicIpAddress, sshPort, getControlNodeLoginUser(), getManagementServerSshPublicKeyFile(), hostName, upgradeTimeoutTime, 15000, vm.getId(), kubernetesClusterVmMapDao)) {
-                logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, unable to get Kubernetes node : %s on VM : %s upgraded to version %s", kubernetesCluster.getName(), hostName, vm.getDisplayName(), upgradeVersion.getSemanticVersion()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
-            }
-            if (logger.isInfoEnabled()) {
-                logger.info("Successfully upgraded node on VM {} in Kubernetes cluster {} with Kubernetes version {}", vm, kubernetesCluster, upgradeVersion);
-            }
-        }
-    }
-
-    /**
-     * Tells whether a node was upgraded to the target version by an earlier upgrade of the cluster that failed on a
-     * later node, so that a retry can carry on from where that one stopped. The version recorded for the node is
-     * only updated once the node has been upgraded, uncordoned and found Ready, but it is not trusted on its own:
-     * the node must also report the target version to Kubernetes, and still be Ready and schedulable.
-     */
-    protected boolean isNodeUpgraded(final UserVm vm, final String hostName) {
-        KubernetesClusterVmMapVO vmMapVO = kubernetesClusterVmMapDao.getClusterMapFromVmId(vm.getId());
-        String version = upgradeVersion.getSemanticVersion();
-        if (vmMapVO == null || !KubernetesClusterUtil.isSameNodeVersion(vmMapVO.getNodeVersion(), version)) {
-            return false;
-        }
-        try {
-            Pair<Boolean, String> result = executeSshCommand(publicIpAddress, sshPort,
-                    String.format(KubernetesClusterUtil.CLUSTER_NODE_VERSION_COMMAND, hostName), 10000, 10000, 20000);
-            if (!Boolean.TRUE.equals(KubernetesClusterUtil.clusterNodeVersionMatches(result, version).first())) {
-                logger.info("Node {} on VM {} in Kubernetes cluster {} is recorded at Kubernetes version {}, but reports: {}",
-                        hostName, vm, kubernetesCluster, version, result.second());
-                return false;
-            }
-            // Only a node that is also Ready is done; any other one is upgraded again. A node that is Ready but
-            // cordoned (Ready,SchedulingDisabled) was cordoned by someone else after its upgrade, and is left as it is.
-            result = executeSshCommand(publicIpAddress, sshPort,
-                    String.format(NODE_STATUS_COMMAND, hostName), 10000, 10000, 20000);
-            if (Boolean.TRUE.equals(result.first()) && result.second() != null &&
-                    result.second().lines().anyMatch(line -> Arrays.asList(line.trim().split(",")).contains("Ready"))) {
-                return true;
-            }
-            logger.info("Node {} on VM {} in Kubernetes cluster {} is at Kubernetes version {}, but is not Ready, so it is upgraded again",
-                    hostName, vm, kubernetesCluster, version);
         } catch (Exception e) {
-            logger.warn("Unable to get the Kubernetes version of node {} on VM {} in Kubernetes cluster {}", hostName, vm, kubernetesCluster, e);
+            logger.warn("Upgrade of Kubernetes cluster {} to Kubernetes version {} failed", kubernetesCluster, upgradeVersion, e);
+            error = StringUtils.defaultIfEmpty(e.getMessage(), e.getClass().getSimpleName());
         }
-        return false;
+        release(error);
+        if (error != null) {
+            throw new CloudRuntimeException(String.format("The upgrade of Kubernetes cluster %s to Kubernetes version %s stopped: %s. Call upgradeKubernetesCluster " +
+                    "with the same version to resume it", kubernetesCluster.getName(), upgradeVersion.getSemanticVersion(), error));
+        }
+        logger.info("Upgraded Kubernetes cluster {} to Kubernetes version {}", kubernetesCluster, upgradeVersion);
+        return true;
     }
 
     /**
@@ -221,46 +157,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
         }
     }
 
-    public boolean upgradeCluster() throws CloudRuntimeException {
-        init();
-        if (logger.isInfoEnabled()) {
-            logger.info("Upgrading Kubernetes cluster: {}", kubernetesCluster);
-        }
-        upgradeTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterUpgradeTimeout.value() * 1000;
-        Pair<String, Integer> publicIpSshPort = getKubernetesClusterServerIpSshPort(null);
-        publicIpAddress = publicIpSshPort.first();
-        sshPort = publicIpSshPort.second();
-        if (StringUtils.isEmpty(publicIpAddress)) {
-            logAndThrow(Level.ERROR, String.format("Upgrade failed for Kubernetes cluster: %s, unable to retrieve associated public IP", kubernetesCluster));
-        }
-        clusterVMs = getKubernetesClusterVMs();
-        if (CollectionUtils.isEmpty(clusterVMs)) {
-            logAndThrow(Level.ERROR, String.format("Upgrade failed for Kubernetes cluster: %s, unable to retrieve VMs for cluster", kubernetesCluster));
-        }
-        filterOutManualUpgradeNodesFromClusterUpgrade();
-        Map<Long, Pair<String, Integer>> nodeSshIpPorts = resolveNodeSshIpPorts();
-        retrieveScriptFiles();
-        transitToOperationState(KubernetesCluster.Event.UpgradeRequested);
-        // Kept until the cluster is Running again (see stateTransitTo), so that a failed upgrade can be told apart
-        // from other causes of Alert
-        kubernetesClusterDetailsDao.addDetail(kubernetesCluster.getId(), UPGRADE_VERSION_DETAIL, String.valueOf(upgradeVersion.getId()), false);
-        attachIsoKubernetesVMs(clusterVMs, upgradeVersion);
-        upgradeKubernetesClusterNodes(nodeSshIpPorts);
-        detachIsoKubernetesVMs(clusterVMs);
-        KubernetesClusterVO kubernetesClusterVO = kubernetesClusterDao.findById(kubernetesCluster.getId());
-        kubernetesClusterVO.setKubernetesVersionId(upgradeVersion.getId());
-        boolean updated = kubernetesClusterDao.update(kubernetesCluster.getId(), kubernetesClusterVO);
-        if (!updated) {
-            stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationFailed);
-        } else {
-            // While the cluster is still Upgrading, so autoscaling can't be changed meanwhile
-            updateAutoscaler();
-            refreshKubeConfigDataAfterUpgrade();
-            stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationSucceeded);
-        }
-        return updated;
-    }
-
     /**
      * kubeadm upgrade renews the control plane certificates, admin.conf included, so the stored kubeConfigData
      * has to be read again or getKubernetesClusterConfig keeps handing out the old admin certificate until it expires.
@@ -277,22 +173,213 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
         }
     }
 
-    protected Map<Long, Pair<String, Integer>> resolveNodeSshIpPorts() {
+    /** Upgrades the control nodes, then the worker nodes; returns why it stopped, or null once no node is left */
+    protected String upgradeNodes() {
+        for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
+            if (vmInstanceDetailsDao.findDetail(vmMap.getVmId(), REPLACES_DETAIL) != null) {
+                // the new node would join at the old version once the cluster has the new one
+                throw new CloudRuntimeException("a rollout of updateKubernetesCluster did not finish replacing a node. Call updateKubernetesCluster with rollout=true to finish it first");
+            }
+        }
+        if (isEtcdOnOwnNodes()) {
+            logger.info("The etcd nodes of Kubernetes cluster {} keep their etcd version, as kubeadm does not upgrade an external etcd", kubernetesCluster);
+        }
+        // kubeadm upgrade apply, and the add-ons the script applies with it, run on the first control node, so that a
+        // resumed upgrade runs them again until that node is done
+        final Long firstControlVmId = getKubernetesClusterVMMaps().stream().filter(vmMap -> vmMap.isControlNode() && !vmMap.isManualUpgrade())
+                .map(KubernetesClusterVmMapVO::getVmId).findFirst().orElse(null);
+        for (KubernetesClusterNodeType type : List.of(CONTROL, WORKER)) {
+            for (Node node : selectNodesToUpgrade(type, firstControlVmId)) {
+                if (isCancelRequested()) {
+                    return "it was cancelled";
+                }
+                upgradeNode(node, Objects.equals(firstControlVmId, node.vm.getId()));
+            }
+            if (type == CONTROL) {
+                // the upgrade script of the control nodes put the provider of the version in place
+                deployProvider();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The nodes of the type to upgrade: those not Ready at the version, the first control node first, as kubeadm upgrade
+     * node needs the control plane kubeadm upgrade apply upgrades, then the ones an operation that stopped left cordoned.
+     * Etcd nodes and the nodes marked for manual upgrade are left out.
+     */
+    protected List<Node> selectNodesToUpgrade(final KubernetesClusterNodeType type, final Long firstControlVmId) {
+        resolveKubectlAddress(Set.of());
+        Map<String, NodeStatus> statuses = getNodeStatuses();
+        List<Node> nodes = new ArrayList<>();
+        Set<Long> unfinished = new HashSet<>();
+        for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
+            if (vmMap.isEtcdNode() || vmMap.isManualUpgrade() || KubernetesClusterUtil.getNodeType(vmMap) != type) {
+                continue;
+            }
+            UserVmVO vm = userVmDao.findById(vmMap.getVmId());
+            if (vm == null) {
+                continue;
+            }
+            NodeStatus status = statuses.get(getNodeName(vm));
+            if (status != null && status.annotation != null) {
+                unfinished.add(vm.getId());
+            } else if (isNodeUpgraded(vm, status)) {
+                logger.info("Node {} of Kubernetes cluster {} is at Kubernetes version {} already", getNodeName(vm), kubernetesCluster, upgradeVersion);
+                continue;
+            }
+            nodes.add(new Node(vmMap, vm));
+        }
+        nodes.sort(Comparator.comparing((Node node) -> !Objects.equals(node.vm.getId(), firstControlVmId))
+                .thenComparing(node -> !unfinished.contains(node.vm.getId())));
+        return nodes;
+    }
+
+    /**
+     * Whether a node was upgraded to the version, by this upgrade or by one that stopped on a later node. The version
+     * recorded for the node is only updated once it is Ready at the version, but it is not trusted on its own: the
+     * node must also report the version and be Ready. A node that is Ready but cordoned was cordoned by someone else
+     * after its upgrade, and is left as it is.
+     */
+    protected boolean isNodeUpgraded(final UserVm vm, final NodeStatus status) {
+        KubernetesClusterVmMapVO vmMap = kubernetesClusterVmMapDao.getClusterMapFromVmId(vm.getId());
+        return vmMap != null && KubernetesClusterUtil.isSameNodeVersion(vmMap.getNodeVersion(), upgradeVersion.getSemanticVersion())
+                && status != null && status.ready && isAtUpgradeVersion(getNodeName(vm));
+    }
+
+    /** A node the upgrade left cordoned is also done with once it is upgraded, as an upgrade does not restart it */
+    @Override
+    protected boolean isDone(final UserVm vm, final NodeStatus status) {
+        return super.isDone(vm, status) || isNodeUpgraded(vm, status);
+    }
+
+    @Override
+    protected int getDrainAttempts() {
+        return KubernetesClusterService.KubernetesClusterUpgradeRetries.value() + 1;
+    }
+
+    /** Whether Kubernetes reports the node at the version */
+    protected boolean isAtUpgradeVersion(final String name) {
+        return KubernetesClusterUtil.isSameNodeVersion(runKubectl(String.format(KubernetesClusterUtil.CLUSTER_NODE_VERSION_COMMAND, name)),
+                upgradeVersion.getSemanticVersion());
+    }
+
+    /**
+     * Upgrades a node: cordons and drains it, runs the upgrade script with the binaries ISO attached, waits for it to
+     * be Ready at the version and uncordons it. A node that fails is uncordoned if it is Ready, or else left cordoned
+     * for a resumed upgrade to take up first.
+     */
+    protected void upgradeNode(final Node node, final boolean apply) {
+        final String name = getNodeName(node.vm);
+        node.vm = userVmDao.findById(node.vm.getId());
+        if (node.vm == null || !VirtualMachine.State.Running.equals(node.vm.getState())) {
+            throw new CloudRuntimeException(String.format("the VM of node %s is %s; start it to upgrade the node", name, node.vm == null ? "gone" : node.vm.getState()));
+        }
+        if (System.currentTimeMillis() > upgradeTimeoutTime) {
+            throw new CloudRuntimeException(String.format("the upgrade timed out before node %s", name));
+        }
+        logger.info("Upgrading {} node {} of Kubernetes cluster {} to Kubernetes version {}", node.type.name().toLowerCase(), name, kubernetesCluster, upgradeVersion);
+        // kubectl runs on another control node if there is one, as the API server of this one restarts
+        resolveKubectlAddress(node.type == CONTROL && getReachableNodes(CONTROL).size() > 1 ? Set.of(node.vm.getId()) : Set.of());
+        Map<String, NodeStatus> statuses = getNodeStatuses();
+        String unhealthy = getUnhealthyReason(Set.of(node.vm.getId()), statuses);
+        if (unhealthy != null) {
+            throw new CloudRuntimeException(String.format("the cluster is not healthy: %s", unhealthy));
+        }
+        if (node.type == CONTROL) {
+            checkControlPlaneCanLose(node, statuses);
+        }
+        final Pair<String, Integer> address = getClusterNodesSshIpPorts(List.of(node.vm)).get(node.vm.getId());
         try {
-            return getClusterNodesSshIpPorts(clusterVMs);
-        } catch (CloudRuntimeException e) {
-            logAndThrow(Level.ERROR, String.format("Upgrade failed for Kubernetes cluster: %s, %s", kubernetesCluster, e.getMessage()), e);
-            return null;
+            annotateAndCordon(node, statuses.get(name));
+            drain(node, upgradeTimeoutTime);
+            attachBinariesIso(node, upgradeVersion);
+            kubernetesClusterDetailsDao.addDetail(kubernetesCluster.getId(), UPGRADE_UNFINISHED_DETAIL, upgradeVersion.getSemanticVersion(), false);
+            runUpgradeScriptWithRetries(node.vm, address, apply);
+            waitUntilUpgraded(node);
+        } catch (RuntimeException e) {
+            NodeStatus status = node.annotated ? getNodeStatusesOrEmpty().get(name) : null;
+            if (status != null && status.ready && !releaseNode(node.vm)) {
+                logger.warn("Unable to uncordon node {} of Kubernetes cluster {}, which is Ready", name, kubernetesCluster);
+            }
+            throw e;
+        } finally {
+            if (node.isoAttached) {
+                detachIsoKubernetesVMs(List.of(node.vm));
+            }
+        }
+        if (node.annotated && !releaseNode(node.vm)) {
+            throw new CloudRuntimeException(String.format("unable to uncordon node %s", name));
+        }
+        logger.info("Upgraded node {} of Kubernetes cluster {} to Kubernetes version {}", name, kubernetesCluster, upgradeVersion);
+    }
+
+    /**
+     * Refuses to upgrade a control node while the others could not keep etcd and the Kubernetes API up without it. A
+     * control plane too small for that has them down while the static pods of the node restart, as kubeadm upgrades
+     * in place, and only needs etcd to be ready.
+     */
+    protected void checkControlPlaneCanLose(final Node node, final Map<String, NodeStatus> statuses) {
+        if (canRestartOneAtATime(CONTROL, countManagedNodes(CONTROL), isEtcdOnOwnNodes())) {
+            checkQuorum(node, statuses);
+        } else if (!isEtcdReady()) {
+            throw new CloudRuntimeException("etcd does not report ready");
         }
     }
 
-    protected void filterOutManualUpgradeNodesFromClusterUpgrade() {
-        if (CollectionUtils.isEmpty(clusterVMs)) {
-            return;
+    protected void runUpgradeScriptWithRetries(final UserVm vm, final Pair<String, Integer> address, final boolean apply) {
+        final String name = getNodeName(vm);
+        final int retries = KubernetesClusterService.KubernetesClusterUpgradeRetries.value();
+        String reason = null;
+        for (int attempt = 0; attempt <= retries; attempt++) {
+            try {
+                Pair<Boolean, String> result = runUpgradeScript(vm, address, apply);
+                if (Boolean.TRUE.equals(result.first())) {
+                    return;
+                }
+                reason = StringUtils.right(result.second(), MAX_ERROR_LENGTH);
+            } catch (Exception e) {
+                reason = StringUtils.defaultIfEmpty(e.getMessage(), e.getClass().getSimpleName());
+            }
+            logger.warn("Upgrade script failed on node {} of Kubernetes cluster {} (attempt {} of {}): {}", name, kubernetesCluster, attempt + 1, retries + 1, reason);
         }
-        clusterVMs = clusterVMs.stream().filter(x -> {
-            KubernetesClusterVmMapVO mapVO = kubernetesClusterVmMapDao.getClusterMapFromVmId(x.getId());
-            return mapVO != null && !mapVO.isManualUpgrade();
-        }).collect(Collectors.toList());
+        throw new CloudRuntimeException(String.format("unable to upgrade node %s: %s", name, reason));
+    }
+
+    protected Pair<Boolean, String> runUpgradeScript(final UserVm vm, final Pair<String, Integer> address, final boolean apply) throws Exception {
+        SshHelper.scpTo(address.first(), address.second(), getControlNodeLoginUser(), sshKeyFile, null,
+                "~/", upgradeScriptFile.getAbsolutePath(), "0755");
+        String command = String.format("sudo ./%s %s %s %s %s %s",
+                upgradeScriptFile.getName(),
+                upgradeVersion.getSemanticVersion(),
+                apply,
+                KubernetesVersionManagerImpl.compareSemanticVersions(upgradeVersion.getSemanticVersion(), "1.15.0") < 0,
+                Hypervisor.HypervisorType.VMware.equals(vm.getHypervisorType()),
+                Objects.isNull(kubernetesCluster.getCniConfigId()));
+        return SshHelper.sshExecute(address.first(), address.second(), getControlNodeLoginUser(), sshKeyFile, null,
+                command, 10000, 10000, UPGRADE_SCRIPT_TIMEOUT);
+    }
+
+    /**
+     * Waits for a node to be Ready at the version, and the etcd member of a control node and etcd to be healthy
+     * again, then records the version of the node
+     */
+    protected void waitUntilUpgraded(final Node node) {
+        final String name = getNodeName(node.vm);
+        if (!pollUntil(upgradeTimeoutTime, () -> {
+            NodeStatus status = getNodeStatusesOrEmpty().get(name);
+            return status != null && status.ready && isAtUpgradeVersion(name);
+        })) {
+            throw new CloudRuntimeException(String.format("node %s is not Ready at Kubernetes version %s", name, upgradeVersion.getSemanticVersion()));
+        }
+        if (isEtcdMember(node.type) && !pollUntil(upgradeTimeoutTime, () -> isEtcdMemberHealthy(node.vm))) {
+            throw new CloudRuntimeException(String.format("the etcd member of node %s does not report healthy", name));
+        }
+        if (node.type == CONTROL && !pollUntil(upgradeTimeoutTime, this::isEtcdReady)) {
+            throw new CloudRuntimeException("etcd does not report ready");
+        }
+        KubernetesClusterVmMapVO vmMap = kubernetesClusterVmMapDao.findById(node.vmMap.getId());
+        vmMap.setNodeVersion(upgradeVersion.getSemanticVersion());
+        kubernetesClusterVmMapDao.update(vmMap.getId(), vmMap);
     }
 }

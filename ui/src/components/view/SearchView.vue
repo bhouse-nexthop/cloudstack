@@ -1494,6 +1494,10 @@ export default {
             name: 'label.upgrading'
           },
           {
+            id: 'Updating',
+            name: 'label.updating'
+          },
+          {
             id: 'RotatingCertificates',
             name: 'label.rotating.certificates'
           },

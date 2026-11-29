@@ -273,7 +273,7 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
     private Integer etcdNodesOutOfDate;
 
     @SerializedName(ApiConstants.LAST_ERROR)
-    @Param(description = "Why the last rollout of updateKubernetesCluster failed or was cancelled, or how many control or etcd nodes it could not restart, as their cluster can not keep running without one", since = "24.0.0")
+    @Param(description = "Why the last rollout of updateKubernetesCluster, or upgrade of upgradeKubernetesCluster, failed or was cancelled, or how many control or etcd nodes it could not restart, as their cluster can not keep running without one", since = "24.0.0")
     private String lastError;
 
     @SerializedName(ApiConstants.CONTROL_AFFINITY_GROUP_IDS)
