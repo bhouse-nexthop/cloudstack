@@ -47,6 +47,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -287,6 +288,7 @@ import com.cloud.utils.UuidUtils;
 import com.cloud.utils.component.ComponentContext;
 import com.cloud.utils.component.ManagerBase;
 import com.cloud.utils.concurrency.NamedThreadFactory;
+import com.cloud.utils.crypt.DBEncryptionUtil;
 import com.cloud.utils.db.Filter;
 import com.cloud.utils.db.GlobalLock;
 import com.cloud.utils.db.SearchBuilder;
@@ -344,6 +346,10 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     ));
     private static final String PROJECT_KUBERNETES_ACCOUNT_FIRST_NAME = "Kubernetes";
     private static final String PROJECT_KUBERNETES_ACCOUNT_LAST_NAME = "Service User";
+    // The ceph-csi values are written into Kubernetes manifests, so only characters that cannot break them are accepted
+    private static final Pattern CEPH_CSI_MONITOR_PATTERN = Pattern.compile("[A-Za-z0-9.:\\[\\]-]+");
+    private static final Pattern CEPH_CSI_NAME_PATTERN = Pattern.compile("[A-Za-z0-9._-]+");
+    private static final Pattern CEPH_CSI_KEY_PATTERN = Pattern.compile("[A-Za-z0-9+/]+={0,2}");
     private static final String DEFAULT_NETWORK_OFFERING_FOR_KUBERNETES_SERVICE_DISPLAY_TEXT = "Network Offering used for CloudStack Kubernetes service";
     private static final String DEFAULT_NSX_NETWORK_OFFERING_FOR_KUBERNETES_SERVICE_NAME = "DefaultNSXNetworkOfferingforKubernetesService";
     private static final String DEFAULT_NSX_VPC_TIER_NETWORK_OFFERING_FOR_KUBERNETES_SERVICE_NAME = "DefaultNSXVPCNetworkOfferingforKubernetesService";
@@ -1329,6 +1335,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
 
         validateNodeSettings(cmd, clusterKubernetesVersion);
 
+        validateCephCsiParams(cmd.getCephCsiMonitors(), cmd.getCephCsiPool(), cmd.getCephCsiUser(), cmd.getCephCsiSecretKey());
+
         Network network = validateAndGetNetworkForKubernetesCreateParameters(networkId);
 
         if (StringUtils.isNotEmpty(externalLoadBalancerIpAddress)) {
@@ -1361,6 +1369,32 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             throw new InvalidParameterValueException("Unable to find the CNI configuration with the specified ID");
         }
         accountManager.checkAccess(CallContext.current().getCallingAccount(), null, false, cniConfig);
+    }
+
+    protected void validateCephCsiParams(final String monitors, final String pool, final String user, final String secretKey) {
+        if (StringUtils.isAllEmpty(monitors, pool, user, secretKey)) {
+            return;
+        }
+        if (StringUtils.isAnyEmpty(monitors, pool, user, secretKey)) {
+            throw new InvalidParameterValueException(String.format("%s, %s, %s and %s must be given together",
+                    ApiConstants.CEPH_CSI_MONITORS, ApiConstants.CEPH_CSI_POOL, ApiConstants.CEPH_CSI_USER, ApiConstants.CEPH_CSI_SECRET_KEY));
+        }
+        for (String monitor : monitors.split(",", -1)) {
+            if (!CEPH_CSI_MONITOR_PATTERN.matcher(monitor.trim()).matches()) {
+                throw new InvalidParameterValueException(String.format("Invalid Ceph monitor address '%s' in %s: give host or host:port, separated by commas",
+                        monitor, ApiConstants.CEPH_CSI_MONITORS));
+            }
+        }
+        if (user.startsWith("client.")) {
+            throw new InvalidParameterValueException(String.format("Give %s without the 'client.' prefix", ApiConstants.CEPH_CSI_USER));
+        }
+        if (!CEPH_CSI_NAME_PATTERN.matcher(pool).matches() || !CEPH_CSI_NAME_PATTERN.matcher(user).matches()) {
+            throw new InvalidParameterValueException(String.format("%s and %s may contain only letters, digits, '.', '_' and '-'",
+                    ApiConstants.CEPH_CSI_POOL, ApiConstants.CEPH_CSI_USER));
+        }
+        if (!CEPH_CSI_KEY_PATTERN.matcher(secretKey).matches()) {
+            throw new InvalidParameterValueException(String.format("Invalid %s: give the key as printed by 'ceph auth get-key'", ApiConstants.CEPH_CSI_SECRET_KEY));
+        }
     }
 
     protected void validateServiceOfferingsForNodeTypes(Map<String, Long> map,
@@ -1554,6 +1588,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                 if (kubernetesCluster.getClusterType() == KubernetesCluster.ClusterType.CloudManaged) {
                     details.add(new KubernetesClusterDetailsVO(kubernetesClusterId, "networkCleanup", String.valueOf(networkCleanup), true));
                     addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.API_SERVER_SANS, String.join(",", apiServerSans), true);
+                    addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.CEPH_CSI_MONITORS, cmd.getCephCsiMonitors(), true);
+                    addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.CEPH_CSI_POOL, cmd.getCephCsiPool(), true);
+                    addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.CEPH_CSI_USER, cmd.getCephCsiUser(), true);
+                    addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.CEPH_CSI_SECRET_KEY,
+                            DBEncryptionUtil.encrypt(cmd.getCephCsiSecretKey()), false);
                 }
                 kubernetesClusterDetailsDao.saveDetails(details);
             }
