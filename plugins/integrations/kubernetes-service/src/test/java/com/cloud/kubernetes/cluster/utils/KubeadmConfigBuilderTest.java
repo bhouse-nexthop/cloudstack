@@ -269,4 +269,14 @@ public class KubeadmConfigBuilderTest {
             Assert.assertEquals(policy, new String(gzip.readAllBytes(), StandardCharsets.UTF_8));
         }
     }
+
+    @Test
+    public void buildAddsExtraCertSansAfterTheClusterAddresses() {
+        List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.30.2", "10.1.1.10", "203.0.113.5", 6443, List.of("http://10.1.1.20:2379"),
+                "abcdef.0123456789abcdef", "3600s", "key", false, Collections.emptyMap(), false, null, List.of("k8s.example.com", "198.51.100.7")));
+        JsonArray sans = docs.get(0).getAsJsonObject("apiServer").getAsJsonArray("certSANs");
+        Assert.assertEquals(List.of("10.1.1.10", "203.0.113.5", "k8s.example.com", "198.51.100.7"),
+                List.of(sans.get(0).getAsString(), sans.get(1).getAsString(), sans.get(2).getAsString(), sans.get(3).getAsString()));
+        Assert.assertEquals(4, sans.size());
+    }
 }

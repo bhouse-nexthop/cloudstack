@@ -71,6 +71,7 @@ import org.apache.cloudstack.api.response.KubernetesClusterResponse;
 import com.cloud.host.HostVO;
 import com.cloud.host.dao.HostDao;
 import org.apache.cloudstack.affinity.AffinityGroupService;
+import org.apache.cloudstack.api.command.user.kubernetes.cluster.CreateKubernetesClusterCmd;
 import org.apache.cloudstack.affinity.AffinityGroupVO;
 import org.apache.cloudstack.affinity.AffinityProcessorBase;
 import org.apache.cloudstack.affinity.dao.AffinityGroupDao;
@@ -2166,5 +2167,12 @@ public class KubernetesClusterManagerImplTest {
         Map<String, String> etcdIps = kubernetesClusterManager.getEtcdIps(List.of(clusterVmMap(101L, true), clusterVmMap(102L, true)));
 
         Assert.assertEquals(Map.of("ip-11", "203.0.113.11"), etcdIps);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void testValidateUnmanagedClusterCreateRefusesApiServerSans() {
+        CreateKubernetesClusterCmd cmd = Mockito.mock(CreateKubernetesClusterCmd.class);
+        Mockito.when(cmd.getApiServerSans()).thenReturn(List.of("k8s.example.com"));
+        kubernetesClusterManager.validateUnmanagedKubernetesClusterCreateParameters(cmd);
     }
 }

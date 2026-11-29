@@ -175,7 +175,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         return haSupported;
     }
 
-    private Pair<String, String> getKubernetesControlNodeConfig(final String controlNodeIp, final String serverIp,
+    protected Pair<String, String> getKubernetesControlNodeConfig(final String controlNodeIp, final String serverIp,
             final List<Network.IpAddresses> etcdIps, final String hostName, final boolean haSupported,
             final boolean ejectIso, final boolean externalCni, final boolean setupCsi) throws IOException {
         String k8sControlNodeConfig = readK8sConfigFile("/conf/k8s-control-node.yml");
@@ -241,7 +241,10 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
                     CLUSTER_API_PORT,
                     certificateKey);
         }
-        initArgs += String.format("--apiserver-cert-extra-sans=%s", String.join(",", addresses));
+        final List<String> extraCertSans = getExtraApiServerCertSans();
+        final List<String> certSans = new ArrayList<>(addresses);
+        certSans.addAll(extraCertSans);
+        initArgs += String.format("--apiserver-cert-extra-sans=%s", String.join(",", certSans));
         initArgs += String.format(" --kubernetes-version=%s", getKubernetesClusterVersion().getSemanticVersion());
         k8sControlNodeConfig = k8sControlNodeConfig.replace(clusterInitArgsKey, initArgs);
         k8sControlNodeConfig = k8sControlNodeConfig.replace(k8sVersionKey, getKubernetesClusterVersion().getSemanticVersion());
@@ -250,7 +253,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         if (initWithConfig) {
             kubeadmConfig = KubeadmConfigBuilder.build(getKubernetesClusterVersion().getSemanticVersion(), controlNodeIp, serverIp, CLUSTER_API_PORT,
                     getEtcdEndpointList(etcdIps), joinToken, joinTokenTtl, certificateKey, haSupported,
-                    apiServerArgs, auditPolicy != null, kubeletConfig);
+                    apiServerArgs, auditPolicy != null, kubeletConfig, extraCertSans);
         }
         k8sControlNodeConfig = k8sControlNodeConfig.replace(kubeadmConfigKey, kubeadmConfig.replace("\n", "\n      "));
         k8sControlNodeConfig = k8sControlNodeConfig.replace(auditPolicyFileKey, KubeadmConfigBuilder.auditPolicyWriteFile(auditPolicy));
@@ -261,6 +264,14 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         k8sControlNodeConfig = updateKubeConfigWithRegistryDetails(k8sControlNodeConfig);
 
         return new Pair<>(k8sControlNodeConfig, controlNodeIp);
+    }
+
+    /**
+     * @return the extra API server certificate SANs given at creation
+     */
+    protected List<String> getExtraApiServerCertSans() {
+        KubernetesClusterDetailsVO extraSans = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), ApiConstants.API_SERVER_SANS);
+        return extraSans == null ? Collections.emptyList() : Arrays.asList(extraSans.getValue().split(","));
     }
 
     private Pair<UserVm,String> createKubernetesControlNode(final Network network, String serverIp, List<Network.IpAddresses> etcdIps, Long domainId, Long accountId, Long asNumber) throws ManagementServerException,
