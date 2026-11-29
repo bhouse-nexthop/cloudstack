@@ -1751,16 +1751,20 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
 
     protected void attachBinariesIso(final Node node, final KubernetesSupportedVersion version) {
         if (!Objects.equals(version.getIsoId(), node.vm.getIsoId())) {
-            registerVmContext(node.vm);
-            try {
-                if (!templateService.attachIso(version.getIsoId(), node.vm.getId(), true)) {
-                    throw new CloudRuntimeException(String.format("unable to attach the binaries ISO to the VM of node %s", getNodeName(node.vm)));
-                }
-            } finally {
-                CallContext.unregister();
-            }
+            attachBinariesIso(node.vm, version.getIsoId());
         }
         node.isoAttached = true;
+    }
+
+    protected void attachBinariesIso(final UserVm vm, final long isoId) {
+        registerVmContext(vm);
+        try {
+            if (!templateService.attachIso(isoId, vm.getId(), true)) {
+                throw new CloudRuntimeException(String.format("unable to attach the binaries ISO to the VM of node %s", getNodeName(vm)));
+            }
+        } finally {
+            CallContext.unregister();
+        }
     }
 
     /**
@@ -2209,6 +2213,43 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         } catch (Exception e) {
             logger.debug("Unable to run a command on {} of Kubernetes cluster {}", vm, kubernetesCluster, e);
             return new Pair<>(false, StringUtils.defaultIfEmpty(e.getMessage(), e.getClass().getSimpleName()));
+        }
+    }
+
+    /**
+     * Runs a command on the control node that kubectl runs on, with the binaries ISO of the Kubernetes version of the
+     * cluster attached; detaches the ISO again unless it was attached before
+     */
+    public Pair<Boolean, String> runWithBinariesIso(final String command) {
+        UserVm vm = getReachableNodes(CONTROL).stream().filter(node -> getSshAddress(node).equals(kubectlAddress)).findFirst()
+                .orElseThrow(() -> new CloudRuntimeException(String.format("no control node of Kubernetes cluster %s is running", kubernetesCluster.getName())));
+        long isoId = kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId()).getIsoId();
+        // the VM may hold more than one ISO
+        Set<Long> attached = new HashSet<>();
+        if (vm.getIsoId() != null) {
+            attached.add(vm.getIsoId());
+        }
+        vmIsoMapDao.listByVmId(vm.getId()).forEach(extraIso -> attached.add(extraIso.getIsoId()));
+        boolean attach = !attached.remove(isoId);
+        if (!attached.isEmpty()) {
+            throw new CloudRuntimeException(String.format("the VM of node %s has another ISO attached, which has to be detached for the binaries ISO", getNodeName(vm)));
+        }
+        if (attach) {
+            attachBinariesIso(vm, isoId);
+        }
+        try {
+            return runOnNode(vm, command);
+        } finally {
+            if (attach) {
+                registerVmContext(vm);
+                try {
+                    templateService.detachIso(vm.getId(), isoId, true);
+                } catch (CloudRuntimeException e) {
+                    logger.warn("Unable to detach the binaries ISO from {} of Kubernetes cluster {}", vm, kubernetesCluster, e);
+                } finally {
+                    CallContext.unregister();
+                }
+            }
         }
     }
 

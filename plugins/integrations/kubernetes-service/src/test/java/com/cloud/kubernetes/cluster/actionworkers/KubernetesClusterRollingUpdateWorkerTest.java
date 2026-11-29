@@ -100,8 +100,10 @@ import com.cloud.vm.VirtualMachine;
 import com.cloud.vm.VirtualMachineManager;
 import com.cloud.vm.VMInstanceDetailVO;
 import com.cloud.vm.VmDetailConstants;
+import com.cloud.vm.VmIsoMapVO;
 import com.cloud.vm.dao.UserVmDao;
 import com.cloud.vm.dao.VMInstanceDetailsDao;
+import com.cloud.vm.dao.VmIsoMapDao;
 import com.cloud.vm.snapshot.VMSnapshotVO;
 import com.cloud.vm.snapshot.dao.VMSnapshotDao;
 
@@ -2672,5 +2674,86 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("create:") || call.startsWith("drain:")));
         Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
+    }
+
+    // the binaries ISO for a migration
+
+    final Map<Long, List<VmIsoMapVO>> extraIsos = new HashMap<>();
+    final VmIsoMapDao vmIsoMapDao = Mockito.mock(VmIsoMapDao.class);
+
+    private KubernetesClusterRollingUpdateWorker workerWithBinariesIso() {
+        addStackedControlPlane(2);
+        KubernetesSupportedVersionVO version = Mockito.mock(KubernetesSupportedVersionVO.class);
+        Mockito.when(version.getIsoId()).thenReturn(ISO);
+        Mockito.when(kubernetesSupportedVersionDao.findById(Mockito.any())).thenReturn(version);
+        Mockito.when(templateService.attachIso(Mockito.eq(ISO), Mockito.anyLong(), Mockito.eq(true))).thenAnswer(i -> {
+            vmIsos.put(i.getArgument(1), ISO);
+            return calls.add("attachIso:" + name(i.getArgument(1)));
+        });
+        Mockito.when(templateService.detachIso(Mockito.anyLong(), Mockito.eq(ISO), Mockito.eq(true))).thenAnswer(i -> {
+            vmIsos.remove((Long) i.getArgument(0));
+            return calls.add("detachIso:" + name(i.getArgument(0)));
+        });
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        worker.vmIsoMapDao = vmIsoMapDao;
+        Mockito.when(vmIsoMapDao.listByVmId(Mockito.anyLong())).thenAnswer(i -> extraIsos.getOrDefault((Long) i.getArgument(0), List.of()));
+        worker.nodeSshAddresses = Map.of(vmNamed("c1").getId(), new Pair<>("10.0.0.1", 2222), vmNamed("c2").getId(), new Pair<>("10.0.0.1", 2223));
+        worker.kubectlAddress = new Pair<>("10.0.0.1", 2223);
+        Mockito.doAnswer(i -> new Pair<>(calls.add("run:" + KubernetesClusterActionWorker.getNodeName(i.getArgument(0))), "out")).when(worker)
+                .runOnNode(Mockito.any(), Mockito.eq("cmd"));
+        return worker;
+    }
+
+    @Test
+    public void binariesIsoIsAttachedToTheNodeKubectlRunsOnForTheCommandOnly() {
+        KubernetesClusterRollingUpdateWorker worker = workerWithBinariesIso();
+
+        Assert.assertEquals("out", worker.runWithBinariesIso("cmd").second());
+
+        Assert.assertEquals(List.of("attachIso:c2", "run:c2", "detachIso:c2"), calls);
+    }
+
+    @Test
+    public void binariesIsoAttachedBeforeIsLeftAttached() {
+        KubernetesClusterRollingUpdateWorker worker = workerWithBinariesIso();
+        vmIsos.put(vmNamed("c2").getId(), ISO);
+
+        worker.runWithBinariesIso("cmd");
+
+        Assert.assertEquals(List.of("run:c2"), calls);
+    }
+
+    @Test
+    public void binariesIsoIsDetachedWhenTheCommandFails() {
+        KubernetesClusterRollingUpdateWorker worker = workerWithBinariesIso();
+        Mockito.doThrow(new CloudRuntimeException("lost")).when(worker).runOnNode(Mockito.any(), Mockito.eq("cmd"));
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> worker.runWithBinariesIso("cmd"));
+
+        Assert.assertEquals(List.of("attachIso:c2", "detachIso:c2"), calls);
+    }
+
+    @Test
+    public void binariesIsoIsNotAttachedNextToAnExtraIso() {
+        KubernetesClusterRollingUpdateWorker worker = workerWithBinariesIso();
+        VmIsoMapVO extra = Mockito.mock(VmIsoMapVO.class);
+        Mockito.when(extra.getIsoId()).thenReturn(99L);
+        extraIsos.put(vmNamed("c2").getId(), List.of(extra));
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> worker.runWithBinariesIso("cmd"));
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("another ISO"));
+        Assert.assertTrue(calls.isEmpty());
+    }
+
+    @Test
+    public void binariesIsoIsNotAttachedOverAnotherIso() {
+        KubernetesClusterRollingUpdateWorker worker = workerWithBinariesIso();
+        vmIsos.put(vmNamed("c2").getId(), 99L);
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> worker.runWithBinariesIso("cmd"));
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("another ISO"));
+        Assert.assertTrue(calls.isEmpty());
     }
 }
