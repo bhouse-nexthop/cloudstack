@@ -428,6 +428,8 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
             return false;
         }
         manager.deleteDefaultAntiAffinityGroups(kubernetesCluster);
+        // it may have been the last cluster of its account to use the shared key pair
+        manager.retireSharedKeyPairs(kubernetesCluster.getAccountId());
         if (logger.isInfoEnabled()) {
             logger.info("Kubernetes cluster: {} is successfully deleted", kubernetesCluster);
         }

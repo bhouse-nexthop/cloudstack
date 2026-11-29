@@ -38,7 +38,9 @@ import com.cloud.utils.exception.CloudRuntimeException;
 @APICommand(name = "rotateKubernetesClusterKeys",
         description = "Replaces the API key pair used by the CloudStack components of a Kubernetes cluster with a new one, " +
                 "updates the cloudstack-secret in the cluster, restarts the components that read it and deletes the cluster's old key pairs. " +
-                "A key pair shared with other clusters, as used by clusters created before 24.0.0, is not deleted",
+                "The key pair that clusters created before 24.0.0 shared is deleted once no cluster may still use it: no other cluster of the account, " +
+                "and for an account, no project cluster or cluster of a removed account, as older versions gave those the key pair of the account that " +
+                "created them or of the caller",
         responseObject = SuccessResponse.class,
         entityType = {KubernetesCluster.class},
         requestHasSensitiveInfo = false,

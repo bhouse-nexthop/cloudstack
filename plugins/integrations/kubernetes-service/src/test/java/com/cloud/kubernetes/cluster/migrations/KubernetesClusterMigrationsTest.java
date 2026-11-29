@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 
+import org.apache.cloudstack.acl.apikeypair.ApiKeyPair;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -1041,5 +1043,62 @@ public class KubernetesClusterMigrationsTest {
     public void imagesAreReadFromManifestsAndKubectlOutput() {
         Assert.assertEquals(java.util.Set.of(AUTOSCALER_IMAGE, PROVIDER_IMAGE, CSI_IMAGE), PinnedAddonsMigration.parseImages(
                 "        - image: " + AUTOSCALER_IMAGE + "\n          image: \"" + PROVIDER_IMAGE + "\"\nsudo: unable to resolve host x\nimage: " + CSI_IMAGE + " "));
+    }
+
+    // own API key pair
+
+    private ApiKeyPair ownKeyPair(String apiKey) {
+        ApiKeyPair keyPair = Mockito.mock(ApiKeyPair.class);
+        Mockito.when(keyPair.getApiKey()).thenReturn(apiKey);
+        Mockito.when(manager.getKubernetesClusterKeyPair(cluster)).thenReturn(keyPair);
+        return keyPair;
+    }
+
+    private void secretHolds(String apiKey) {
+        Mockito.when(worker.runKubectl(OwnApiKeyPairMigration.SECRET_API_KEY_HASH_COMMAND)).thenReturn(DigestUtils.sha256Hex(apiKey) + "  -\n");
+    }
+
+    @Test
+    public void ownApiKeyPairVerifiesTheSecretHoldsTheKeyOfTheClustersKeyPair() {
+        OwnApiKeyPairMigration migration = new OwnApiKeyPairMigration(manager);
+        ownKeyPair("api-6");
+
+        secretHolds("api-6");
+        Assert.assertTrue(migration.verify(cluster, worker));
+        // the shared key, or none
+        secretHolds("api-shared");
+        Assert.assertFalse(migration.verify(cluster, worker));
+        secretHolds("");
+        Assert.assertFalse(migration.verify(cluster, worker));
+        Mockito.when(worker.runKubectl(OwnApiKeyPairMigration.SECRET_API_KEY_HASH_COMMAND)).thenReturn(null);
+        Assert.assertFalse(migration.verify(cluster, worker));
+        Assert.assertFalse(migration.verify(cluster, null));
+    }
+
+    @Test
+    public void ownApiKeyPairDoesNotVerifyAClusterWithoutAKeyPairOfItsOwn() {
+        OwnApiKeyPairMigration migration = new OwnApiKeyPairMigration(manager);
+        secretHolds("api-shared");
+
+        Assert.assertFalse(migration.verify(cluster, worker));
+    }
+
+    @Test
+    public void ownApiKeyPairRotatesTheKeysOfTheCluster() {
+        OwnApiKeyPairMigration migration = new OwnApiKeyPairMigration(manager);
+        Mockito.when(worker.getKubernetesCluster()).thenReturn(cluster);
+
+        migration.applyToCluster(worker);
+
+        Mockito.verify(manager).rotateKubernetesClusterKeys(cluster);
+    }
+
+    @Test
+    public void ownApiKeyPairFailsWhenTheRotationFails() {
+        OwnApiKeyPairMigration migration = new OwnApiKeyPairMigration(manager);
+        Mockito.when(worker.getKubernetesCluster()).thenReturn(cluster);
+        Mockito.doThrow(new CloudRuntimeException("Failed to store the new API keys")).when(manager).rotateKubernetesClusterKeys(cluster);
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
     }
 }
