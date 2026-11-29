@@ -109,7 +109,7 @@ public class UpdateKubernetesClusterCmd extends BaseAsyncCmd {
     private Boolean rollout;
 
     @Parameter(name = ApiConstants.CANCEL_ROLLOUT, type = CommandType.BOOLEAN,
-            description = "Asks the rollout in progress to stop once it is done with the nodes it is working on. Takes no other parameter")
+            description = "Asks the rollout, or the upgrade of upgradeKubernetesCluster, in progress to stop once it is done with the nodes it is working on. Takes no other parameter")
     private Boolean cancelRollout;
 
     @Parameter(name = ApiConstants.MAX_UNAVAILABLE, type = CommandType.INTEGER,

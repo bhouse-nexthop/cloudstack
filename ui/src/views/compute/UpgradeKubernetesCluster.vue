@@ -20,6 +20,7 @@
     <a-spin :spinning="loading">
       <a-alert type="warning">
         <template #message>{{ $t('message.kubernetes.cluster.upgrade') }}</template>
+        <template #description>{{ $t('message.kubernetes.cluster.upgrade.resume') }}</template>
       </a-alert>
       <br />
       <a-form

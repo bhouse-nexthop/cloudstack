@@ -1647,6 +1647,22 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                 .anyMatch(vmMap -> KubernetesClusterUtil.isSameNodeVersion(vmMap.getNodeVersion(), upgradeVersion.getSemanticVersion()));
     }
 
+    /**
+     * The Kubernetes version of an upgrade that stopped part way: the one it recorded once it ran the upgrade script on
+     * a node, else the one recorded for the nodes it upgraded; null if every node is at the version of the cluster,
+     * which only changes once all are upgraded. Nodes upgraded manually are left out.
+     */
+    protected String getUnfinishedUpgradeVersion(KubernetesCluster kubernetesCluster, KubernetesSupportedVersion clusterVersion) {
+        KubernetesClusterDetailsVO unfinished = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), KubernetesClusterUpgradeWorker.UPGRADE_UNFINISHED_DETAIL);
+        if (unfinished != null && StringUtils.isNotBlank(unfinished.getValue())) {
+            return unfinished.getValue().trim();
+        }
+        return kubernetesClusterVmMapDao.listByClusterId(kubernetesCluster.getId()).stream()
+                .filter(vmMap -> !vmMap.isManualUpgrade() && StringUtils.isNotBlank(vmMap.getNodeVersion())
+                        && !KubernetesClusterUtil.isSameNodeVersion(vmMap.getNodeVersion(), clusterVersion.getSemanticVersion()))
+                .map(vmMap -> vmMap.getNodeVersion().trim()).findFirst().orElse(null);
+    }
+
     private void validateKubernetesClusterUpgradeParameters(UpgradeKubernetesClusterCmd cmd) {
         // Validate parameters
         ApiServiceConfiguration.validateEndpointUrl();
@@ -1696,6 +1712,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         if (clusterVersion == null || clusterVersion.getRemoved() != null) {
             throw new InvalidParameterValueException(String.format("Invalid Kubernetes version associated with cluster : %s",
                     kubernetesCluster.getName()));
+        }
+        String unfinishedVersion = getUnfinishedUpgradeVersion(kubernetesCluster, clusterVersion);
+        if (unfinishedVersion != null && !KubernetesClusterUtil.isSameNodeVersion(unfinishedVersion, upgradeVersion.getSemanticVersion())) {
+            throw new InvalidParameterValueException(String.format("Kubernetes cluster %s has nodes at Kubernetes version %s from an upgrade that did not finish. " +
+                    "Upgrade it to that version to finish that upgrade first", kubernetesCluster.getName(), unfinishedVersion));
         }
         final ServiceOffering serviceOffering = serviceOfferingDao.findByIdIncludingRemoved(kubernetesCluster.getServiceOfferingId());
         if (serviceOffering == null) {
@@ -2640,6 +2661,15 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
         if (cmd.isSurge() && !cmd.isRollout()) {
             throw new InvalidParameterValueException(String.format("%s can only be passed with %s=true", ApiConstants.SURGE, ApiConstants.ROLLOUT));
+        }
+        if (cmd.isRollout()) {
+            final KubernetesSupportedVersion clusterVersion = kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId());
+            final String unfinishedVersion = clusterVersion == null ? null : getUnfinishedUpgradeVersion(kubernetesCluster, clusterVersion);
+            if (unfinishedVersion != null) {
+                // a node it recreates or replaces would join at the version of the cluster, older than the upgraded control plane
+                throw new InvalidParameterValueException(String.format("Kubernetes cluster %s has nodes at Kubernetes version %s from an upgrade that did not finish. " +
+                        "Upgrade it to that version to finish that upgrade before a rollout", kubernetesCluster.getName(), unfinishedVersion));
+            }
         }
         final List<KubernetesClusterVmMapVO> vmMaps = kubernetesClusterVmMapDao.listByClusterId(kubernetesCluster.getId());
         if (cmd.getMaxUnavailable() != null) {

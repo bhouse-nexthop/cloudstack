@@ -1128,4 +1128,37 @@ public class KubernetesClusterManagerImplTest {
         mockClusterVersion("1.29.2");
         Assert.assertFalse(kubernetesClusterManager.isRetryOfFailedUpgrade(cluster, mockUpgradeVersion(11L)));
     }
+
+    @Test
+    public void getUnfinishedUpgradeVersionNamesTheVersionOfTheUpgradedNodes() {
+        KubernetesCluster cluster = mockClusterForUpgradeRetry("1.28.9", "1.29.2", "v1.28.9");
+        Assert.assertEquals("1.29.2", kubernetesClusterManager.getUnfinishedUpgradeVersion(cluster, kubernetesSupportedVersionDao.findById(10L)));
+    }
+
+    @Test
+    public void getUnfinishedUpgradeVersionIsNullWhenEveryNodeIsAtTheClusterVersion() {
+        KubernetesCluster cluster = mockClusterForUpgradeRetry("1.28.9", "v1.28.9", null);
+        Assert.assertNull(kubernetesClusterManager.getUnfinishedUpgradeVersion(cluster, kubernetesSupportedVersionDao.findById(10L)));
+    }
+
+    @Test
+    public void getUnfinishedUpgradeVersionNamesTheVersionOfAnUpgradeThatRecordedNoNode() {
+        KubernetesCluster cluster = mockClusterForUpgradeRetry("1.28.9", "1.28.9");
+        KubernetesClusterDetailsVO detail = Mockito.mock(KubernetesClusterDetailsVO.class);
+        Mockito.when(detail.getValue()).thenReturn("1.29.2");
+        Mockito.when(kubernetesClusterDetailsDao.findDetail(1L, KubernetesClusterUpgradeWorker.UPGRADE_UNFINISHED_DETAIL)).thenReturn(detail);
+        Assert.assertEquals("1.29.2", kubernetesClusterManager.getUnfinishedUpgradeVersion(cluster, kubernetesSupportedVersionDao.findById(10L)));
+    }
+
+    @Test
+    public void getUnfinishedUpgradeVersionLeavesOutManuallyUpgradedNodes() {
+        KubernetesCluster cluster = mockClusterForUpgradeRetry("1.28.9");
+        KubernetesClusterVmMapVO manualNode = Mockito.mock(KubernetesClusterVmMapVO.class);
+        Mockito.when(manualNode.isManualUpgrade()).thenReturn(true);
+        Mockito.lenient().when(manualNode.getNodeVersion()).thenReturn("1.30.1");
+        List<KubernetesClusterVmMapVO> vmMaps = new ArrayList<>(kubernetesClusterVmMapDao.listByClusterId(1L));
+        vmMaps.add(manualNode);
+        Mockito.when(kubernetesClusterVmMapDao.listByClusterId(1L)).thenReturn(vmMaps);
+        Assert.assertNull(kubernetesClusterManager.getUnfinishedUpgradeVersion(cluster, kubernetesSupportedVersionDao.findById(10L)));
+    }
 }
