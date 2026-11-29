@@ -1271,7 +1271,7 @@ public class KubernetesClusterActionWorker {
 
     /**
      * Stores the keys in the cluster's cloudstack-secret. Without restart, an existing secret is left as it is. With
-     * restart, the secret is replaced and the components that read it are restarted.
+     * restart, only the keys in an existing secret are replaced and the components that read it are restarted.
      * @return the output of the secret script, or null if the secret is not in place
      */
     protected String storeCloudStackSecret(String[] keys, boolean restart) {

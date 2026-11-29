@@ -223,7 +223,7 @@ public class KubernetesClusterManagerImplKeyPairTest {
         Mockito.when(kubernetesCluster.getAccountId()).thenReturn(2L);
         Mockito.when(accountService.getActiveAccountById(2L)).thenReturn(serviceAccount);
         Mockito.when(serviceAccount.getType()).thenReturn(Account.Type.NORMAL);
-        Mockito.doReturn(7L).when(kubernetesClusterManager).getServiceUserId(serviceAccount);
+        Mockito.doReturn(7L).when(kubernetesClusterManager).getServiceUserId(serviceAccount, false);
         Mockito.doReturn(List.of("listVirtualMachines", "createLoadBalancerRule")).when(kubernetesClusterManager)
                 .getKeyPairAllowedApis(kubernetesCluster, serviceAccount);
         ApiKeyPair keyPair = mockKeyPair(5L);
@@ -313,6 +313,58 @@ public class KubernetesClusterManagerImplKeyPairTest {
         Mockito.verify(kubernetesClusterManager, Mockito.never()).deleteKubernetesClusterKeyPairs(Mockito.any(), Mockito.any());
         Mockito.verify(kubernetesClusterManager, Mockito.never()).markMigrationApplied(Mockito.anyLong(), Mockito.anyString());
         Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
+    }
+
+    @Test
+    public void testRotateDeletesNewKeyPairOfClusterBeingDeleted() {
+        RotateKubernetesClusterKeysCmd cmd = mockRotateCmd(KubernetesCluster.State.Running);
+        ApiKeyPair newKeyPair = mockKeyPair(6L);
+        KubernetesClusterVO destroying = Mockito.mock(KubernetesClusterVO.class);
+        Mockito.when(destroying.getState()).thenReturn(KubernetesCluster.State.Destroying);
+        Mockito.when(kubernetesClusterDao.findById(CLUSTER_ID)).thenReturn(kubernetesCluster, destroying);
+        Mockito.doReturn(newKeyPair).when(kubernetesClusterManager).createKubernetesClusterKeyPair(kubernetesCluster);
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> rotate(cmd));
+
+        Mockito.verify(accountService).deleteApiKey(newKeyPair);
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).updateCloudStackSecret(Mockito.any(), Mockito.any());
+        Mockito.verify(kubernetesClusterDetailsDao, Mockito.never()).addDetail(Mockito.anyLong(), Mockito.anyString(), Mockito.anyString(), Mockito.anyBoolean());
+    }
+
+    private UserAccount mockServiceUser(String username, long accountId) {
+        Mockito.when(serviceAccount.getDomainId()).thenReturn(1L);
+        UserAccount user = Mockito.mock(UserAccount.class);
+        Mockito.lenient().when(user.getId()).thenReturn(7L);
+        Mockito.when(user.getAccountId()).thenReturn(accountId);
+        Mockito.when(accountService.getActiveUserAccount(username, 1L)).thenReturn(user);
+        return user;
+    }
+
+    @Test
+    public void testGetServiceUserIdOfAccountNamedLikeProjectServiceAccountIsItsKubeadminUser() {
+        Mockito.when(serviceAccount.getAccountName()).thenReturn("kubeadmin-1234abcd");
+        Mockito.when(serviceAccount.getId()).thenReturn(2L);
+        mockServiceUser("kubeadmin-1234abcd-kubeadmin", 2L);
+
+        Assert.assertEquals(7L, kubernetesClusterManager.getServiceUserId(serviceAccount, false));
+    }
+
+    @Test
+    public void testGetServiceUserIdOfProjectIsUserNamedAsItsServiceAccount() {
+        Mockito.when(serviceAccount.getAccountName()).thenReturn("kubeadmin-1234abcd");
+        Mockito.when(serviceAccount.getId()).thenReturn(3L);
+        mockServiceUser("kubeadmin-1234abcd", 3L);
+
+        Assert.assertEquals(7L, kubernetesClusterManager.getServiceUserId(serviceAccount, true));
+    }
+
+    @Test
+    public void testGetServiceUserIdRefusesUserOfAnotherAccount() {
+        Mockito.when(serviceAccount.getAccountName()).thenReturn("alice");
+        Mockito.when(serviceAccount.getId()).thenReturn(2L);
+        mockServiceUser("alice-kubeadmin", 9L);
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> kubernetesClusterManager.getServiceUserId(serviceAccount, false));
     }
 
     @Test
