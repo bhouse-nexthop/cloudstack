@@ -1597,10 +1597,14 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         if (!node.isKubernetesNode() || !VirtualMachine.State.Running.equals(node.vm.getState())) {
             return;
         }
-        Pair<Boolean, String> drained = drainKubernetesClusterNode(kubectlAddress.first(), kubectlAddress.second(), node.vm, DRAIN_ATTEMPTS, DRAIN_RETRY_WAIT, deadline);
+        Pair<Boolean, String> drained = drainKubernetesClusterNode(kubectlAddress.first(), kubectlAddress.second(), node.vm, getDrainAttempts(), DRAIN_RETRY_WAIT, deadline);
         if (!Boolean.TRUE.equals(drained.first())) {
             throw new CloudRuntimeException(String.format("unable to drain node %s: %s", getNodeName(node.vm), drained.second()));
         }
+    }
+
+    protected int getDrainAttempts() {
+        return DRAIN_ATTEMPTS;
     }
 
     protected void stopVm(final Node node) {
@@ -2083,7 +2087,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     }
 
     /**
-     * Uncordons the annotated nodes that are Ready with a new boot ID, and removes their annotation; returns the
+     * Uncordons the annotated nodes that are done with, see {@link #isDone}, and removes their annotation; returns the
      * status of the nodes after that
      */
     protected Map<String, NodeStatus> releaseNodesThatAreBack() {
@@ -2099,7 +2103,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
                 // another boot ID, even if it is down now
                 finishRecreate(vm);
             }
-            if (status == null || status.annotation == null || !isBack(status, status.annotation)) {
+            if (status == null || status.annotation == null || !isDone(vm, status)) {
                 continue;
             }
             if (releaseNode(vm)) {
@@ -2109,6 +2113,11 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             }
         }
         return released ? getNodeStatuses() : statuses;
+    }
+
+    /** Whether a node that carries the annotation is done with, so that it is uncordoned: it is Ready with a new boot ID */
+    protected boolean isDone(final UserVm vm, final NodeStatus status) {
+        return isBack(status, status.annotation);
     }
 
     // access to the nodes

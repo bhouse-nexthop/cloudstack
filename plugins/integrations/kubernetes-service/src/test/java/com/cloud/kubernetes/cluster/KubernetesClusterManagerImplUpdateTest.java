@@ -537,6 +537,25 @@ public class KubernetesClusterManagerImplUpdateTest {
     }
 
     @Test
+    public void rolloutIsRefusedWhileAnUpgradeIsUnfinished() {
+        KubernetesSupportedVersionVO version = Mockito.mock(KubernetesSupportedVersionVO.class);
+        Mockito.when(version.getSemanticVersion()).thenReturn("1.33.1");
+        Mockito.when(kubernetesSupportedVersionDao.findById(5L)).thenReturn(version);
+        addVm(10L, CONTROL, CLUSTER_OFFERING, null);
+        addVm(11L, WORKER, CLUSTER_OFFERING, null);
+        vmMaps.get(0).setNodeVersion("1.34.2");
+        vmMaps.get(1).setNodeVersion("1.33.1");
+
+        InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
+                () -> manager.validateKubernetesClusterUpdateParameters(cmd(true, null, null, null, null), cluster));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("1.34.2"));
+        // settings stored for new nodes only change no node
+        manager.validateKubernetesClusterUpdateParameters(cmd(false, null, null, Map.of(WORKER.name(), 30L), null), cluster);
+        vmMaps.get(0).setNodeVersion("1.33.1");
+        manager.validateKubernetesClusterUpdateParameters(cmd(true, null, null, null, null), cluster);
+    }
+
+    @Test
     public void rolloutRefusesSettingsOfAControlNodeThatCanNotBeRestarted() {
         addVm(10L, CONTROL, CLUSTER_OFFERING, null);
         addVm(11L, WORKER, CLUSTER_OFFERING, null);
