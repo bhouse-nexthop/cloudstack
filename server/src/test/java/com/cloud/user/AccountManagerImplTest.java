@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.cloudstack.acl.APIChecker;
 import org.apache.cloudstack.acl.ControlledEntity;
 import org.apache.cloudstack.acl.Role;
 import org.apache.cloudstack.acl.RoleService;
@@ -1658,5 +1659,29 @@ public class AccountManagerImplTest extends AccountManagentImplTestBase {
         Assert.assertFalse(accountManagerImpl.isStillOnItsHost(7L));
         Mockito.when(_userVmDao.findById(7L)).thenReturn(null);
         Assert.assertFalse(accountManagerImpl.isStillOnItsHost(7L));
+    }
+
+    @Test
+    public void testCheckApiAccessForUserPassesTheUserToTheCheckers() {
+        APIChecker checker = Mockito.mock(APIChecker.class);
+        Mockito.when(checker.isEnabled()).thenReturn(true);
+        accountManagerImpl.setApiAccessCheckers(Arrays.asList(checker));
+        User user = Mockito.mock(User.class);
+
+        accountManagerImpl.checkApiAccess(user, "scaleKubernetesCluster");
+
+        Mockito.verify(checker).checkAccess(user, "scaleKubernetesCluster");
+        Mockito.verify(checker, Mockito.never()).checkAccess(Mockito.any(Account.class), Mockito.anyString());
+    }
+
+    @Test(expected = PermissionDeniedException.class)
+    public void testCheckApiAccessForUserThrowsWhenACheckerDenies() {
+        APIChecker checker = Mockito.mock(APIChecker.class);
+        Mockito.when(checker.isEnabled()).thenReturn(true);
+        accountManagerImpl.setApiAccessCheckers(Arrays.asList(checker));
+        User user = Mockito.mock(User.class);
+        Mockito.when(checker.checkAccess(user, "scaleKubernetesCluster")).thenThrow(PermissionDeniedException.class);
+
+        accountManagerImpl.checkApiAccess(user, "scaleKubernetesCluster");
     }
 }

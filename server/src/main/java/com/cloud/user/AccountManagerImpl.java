@@ -1499,6 +1499,13 @@ public class AccountManagerImpl extends ManagerBase implements AccountManager, M
     }
 
     @Override
+    public void checkApiAccess(User user, String command) {
+        for (final APIChecker apiChecker : getEnabledApiCheckers()) {
+            apiChecker.checkAccess(user, command);
+        }
+    }
+
+    @Override
     public void checkApiAccess(Account caller, String command) {
         List<APIChecker> apiCheckers = getEnabledApiCheckers();
         checkApiAccess(apiCheckers, caller, command);

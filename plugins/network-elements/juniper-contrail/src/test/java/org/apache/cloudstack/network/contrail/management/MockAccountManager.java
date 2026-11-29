@@ -536,6 +536,10 @@ public class MockAccountManager extends ManagerBase implements AccountManager {
     }
 
     @Override
+    public void checkApiAccess(User user, String command) throws PermissionDeniedException {
+    }
+
+    @Override
     public UserAccount clearUserTwoFactorAuthenticationInSetupStateOnLogin(UserAccount user) {
         return null;
     }
