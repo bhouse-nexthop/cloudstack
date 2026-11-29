@@ -980,6 +980,13 @@ public class KubernetesClusterMigrationsTest {
     }
 
     @Test
+    public void pinnedAddonsFindsBlkidOutsideThePathOfSudo() {
+        String command = PinnedAddonsMigration.COPY_MANIFESTS_COMMAND;
+
+        Assert.assertTrue(command, command.contains("/sbin/blkid ") && !command.matches(".*(^|[^/])blkid.*"));
+    }
+
+    @Test
     public void pinnedAddonsFailsWhenAnAddOnCanNotBeApplied() {
         PinnedAddonsMigration migration = pinnedAddons(true, true, true);
         applyingSucceeds();

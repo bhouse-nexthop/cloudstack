@@ -49,10 +49,11 @@ public class PinnedAddonsMigration extends KubernetesClusterMigration {
     protected static final String UNPINNED = "addons=unpinned";
     /**
      * Mounts the binaries ISO, found as the node scripts find it, and copies its add-on manifests to where the node
-     * scripts take them from, so that autoscaling enabled again later gets the same version
+     * scripts take them from, so that autoscaling enabled again later gets the same version. blkid is called by its
+     * path: sudo on the node keeps the PATH of the user, which has no sbin directory.
      */
     protected static final String COPY_MANIFESTS_COMMAND = "sudo sh -c 'm=$(mktemp -d); trap \"umount $m 2>/dev/null; rmdir $m\" EXIT; "
-            + "for i in 1 2 3 4 5 6 7 8; do for d in $(blkid -c /dev/null -o device -t LABEL=CDROM); do "
+            + "for i in 1 2 3 4 5 6 7 8; do for d in $(/sbin/blkid -c /dev/null -o device -t LABEL=CDROM); do "
             + "if mount -o ro $d $m 2>/dev/null; then [ -e $m/k8s/kubeadm ] && break 2; umount $m; fi; done; sleep 5; done; "
             + "[ -e $m/k8s/kubeadm ] || { echo the binaries ISO is not mounted on the node; exit 1; }; "
             + "if ! grep -q ^AUTOSCALER_IMAGE= $m/versions.txt 2>/dev/null || ! grep -q ^CCM_IMAGE= $m/versions.txt; then echo " + UNPINNED + "; exit 0; fi; "
