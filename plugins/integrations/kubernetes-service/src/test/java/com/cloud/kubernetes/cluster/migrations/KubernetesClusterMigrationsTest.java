@@ -32,6 +32,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
@@ -1107,5 +1108,166 @@ public class KubernetesClusterMigrationsTest {
         Mockito.doThrow(new CloudRuntimeException("Failed to store the new API keys")).when(manager).rotateKubernetesClusterKeys(cluster);
 
         Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+    }
+
+    // HA offering
+
+    private static final long HA_OFFERING = 11L;
+
+    private HaOfferingMigration haOffering() {
+        HaOfferingMigration migration = new HaOfferingMigration(manager);
+        migration.userVmDao = userVmDao;
+        migration.serviceOfferingDao = serviceOfferingDao;
+        ServiceOfferingVO haOffering = Mockito.mock(ServiceOfferingVO.class);
+        Mockito.when(offering.getName()).thenReturn("no-ha");
+        Mockito.when(serviceOfferingDao.findByIdIncludingRemoved(HA_OFFERING)).thenReturn(haOffering);
+        Mockito.when(haOffering.isOfferHA()).thenReturn(true);
+        Mockito.when(manager.getNodeTypeServiceOfferingId(Mockito.eq(cluster), Mockito.any())).thenReturn(HA_OFFERING);
+        Mockito.when(worker.getKubernetesCluster()).thenReturn(cluster);
+        Mockito.when(userVmDao.createForUpdate()).thenAnswer(i -> Mockito.mock(UserVmVO.class));
+        return migration;
+    }
+
+    private UserVmVO addHaNode(boolean control, long offeringId, boolean ha) {
+        UserVmVO vm = addNode(control, true);
+        Mockito.when(vm.getServiceOfferingId()).thenReturn(offeringId);
+        Mockito.when(vm.isHaEnabled()).thenReturn(ha);
+        return vm;
+    }
+
+    @Test
+    public void haOfferingIsAClusterMigrationThatRestartsNothing() {
+        HaOfferingMigration migration = haOffering();
+        Assert.assertEquals(KubernetesClusterMigration.Scope.CLUSTER, migration.getScope());
+        Assert.assertFalse(migration.isDisruptive());
+    }
+
+    @Test
+    public void haOfferingNeedsTheNodesOnAnOfferingWithHa() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(true, HA_OFFERING, true);
+        UserVmVO worker1 = addHaNode(false, OFFERING, false);
+
+        String reason = migration.checkPrecondition(cluster);
+        Assert.assertNotNull(reason);
+        Assert.assertTrue(reason, reason.contains("worker nodes (no-ha)") && !reason.contains("control") && reason.contains("updateKubernetesCluster rollout=true"));
+
+        // moved onto the HA offering of its type by a rollout, which turns HA on
+        Mockito.when(worker1.getServiceOfferingId()).thenReturn(HA_OFFERING);
+        Mockito.when(worker1.isHaEnabled()).thenReturn(true);
+        Assert.assertNull(migration.checkPrecondition(cluster));
+        Assert.assertTrue(migration.verify(cluster, null));
+    }
+
+    @Test
+    public void haOfferingNamesEveryNodeTypeWithoutHaAtOnce() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(true, OFFERING, false);
+        addHaNode(false, OFFERING, false);
+
+        String reason = migration.checkPrecondition(cluster);
+        Assert.assertNotNull(reason);
+        Assert.assertTrue(reason, reason.contains("control nodes (no-ha), worker nodes (no-ha)"));
+    }
+
+    @Test
+    public void haOfferingNeedsTheOfferingOfTheNodeTypeToOfferHa() {
+        HaOfferingMigration migration = haOffering();
+        // HA by hand or on another offering, but a rollout or scale would put the workers on the offering of their type
+        addHaNode(false, HA_OFFERING, false);
+        addHaNode(false, OFFERING, true);
+        Mockito.when(manager.getNodeTypeServiceOfferingId(cluster, WORKER)).thenReturn(OFFERING);
+
+        String reason = migration.checkPrecondition(cluster);
+        Assert.assertNotNull(reason);
+        Assert.assertTrue(reason, reason.contains("worker nodes (no-ha)"));
+        Assert.assertFalse(migration.verify(cluster, null));
+        Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+        Mockito.verify(userVmDao, Mockito.never()).update(Mockito.anyLong(), Mockito.any(UserVmVO.class));
+    }
+
+    @Test
+    public void haOfferingChecksTheOfferingOfANodeTypeWithoutNodes() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(true, HA_OFFERING, true);
+        Mockito.when(cluster.getEtcdNodeCount()).thenReturn(3L);
+        Mockito.when(manager.getNodeTypeServiceOfferingId(cluster, ETCD)).thenReturn(OFFERING);
+
+        String reason = migration.checkPrecondition(cluster);
+        Assert.assertNotNull(reason);
+        Assert.assertTrue(reason, reason.contains("etcd nodes (no-ha)"));
+        Assert.assertFalse(migration.verify(cluster, null));
+    }
+
+    @Test
+    public void haOfferingChecksTheOfferingOfANodeTypeWhoseNodesHaveHa() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(true, HA_OFFERING, true);
+        addHaNode(false, HA_OFFERING, true);
+        Mockito.when(manager.getNodeTypeServiceOfferingId(cluster, CONTROL)).thenReturn(OFFERING);
+
+        String reason = migration.checkPrecondition(cluster);
+        Assert.assertNotNull(reason);
+        Assert.assertTrue(reason, reason.contains("control nodes (no-ha)") && !reason.contains("worker"));
+        Assert.assertFalse(migration.verify(cluster, null));
+    }
+
+    @Test
+    public void haOfferingIgnoresExternalNodes() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(false, HA_OFFERING, true);
+        addHaNode(false, OFFERING, false);
+        maps.get(1).setExternalNode(true);
+
+        Assert.assertNull(migration.checkPrecondition(cluster));
+        Assert.assertTrue(migration.verify(cluster, null));
+        migration.applyToCluster(worker);
+        Mockito.verify(userVmDao, Mockito.never()).update(Mockito.anyLong(), Mockito.any(UserVmVO.class));
+    }
+
+    @Test
+    public void haOfferingNamesAnOfferingThatIsGone() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(false, 99L, false);
+
+        String reason = migration.checkPrecondition(cluster);
+        Assert.assertNotNull(reason);
+        Assert.assertTrue(reason, reason.contains("worker nodes (99)"));
+    }
+
+    @Test
+    public void haOfferingTurnsOnHaForTheNodesWhoseOfferingOffersIt() {
+        HaOfferingMigration migration = haOffering();
+        UserVmVO control = addHaNode(true, HA_OFFERING, false);
+        UserVmVO worker1 = addHaNode(false, HA_OFFERING, true);
+        UserVmVO worker2 = addHaNode(false, HA_OFFERING, false);
+        Assert.assertNull(migration.checkPrecondition(cluster));
+        Assert.assertFalse(migration.verify(cluster, worker));
+
+        migration.applyToCluster(worker);
+
+        for (UserVmVO vm : List.of(control, worker2)) {
+            ArgumentCaptor<UserVmVO> update = ArgumentCaptor.forClass(UserVmVO.class);
+            Mockito.verify(userVmDao).update(Mockito.eq(vm.getId()), update.capture());
+            Mockito.verify(update.getValue()).setHaEnabled(true);
+        }
+        Mockito.verify(userVmDao, Mockito.never()).update(Mockito.eq(worker1.getId()), Mockito.any(UserVmVO.class));
+
+        Mockito.when(control.isHaEnabled()).thenReturn(true);
+        Mockito.when(worker2.isHaEnabled()).thenReturn(true);
+        Assert.assertTrue(migration.verify(cluster, worker));
+    }
+
+    @Test
+    public void haOfferingChangesNothingWhenANodeCanNotGetHa() {
+        HaOfferingMigration migration = haOffering();
+        addHaNode(true, HA_OFFERING, false);
+        addHaNode(false, OFFERING, false);
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("no-ha"));
+        // the control node, first, could get HA, but is left as it is
+        Mockito.verify(userVmDao, Mockito.never()).update(Mockito.anyLong(), Mockito.any(UserVmVO.class));
+        Assert.assertFalse(migration.verify(cluster, worker));
     }
 }
