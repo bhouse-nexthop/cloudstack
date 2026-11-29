@@ -35,6 +35,8 @@ public interface ApiKeyPairDao extends GenericDao<ApiKeyPairVO, Long> {
 
     List<ApiKeyPairVO> listByName(String name);
 
+    List<ApiKeyPairVO> listByUserIdAndName(long userId, String name);
+
     Pair<List<ApiKeyPairVO>, Integer> listByUserIdsPaginated(List<Long> userIds, ListUserKeysCmd cmd);
 
 }

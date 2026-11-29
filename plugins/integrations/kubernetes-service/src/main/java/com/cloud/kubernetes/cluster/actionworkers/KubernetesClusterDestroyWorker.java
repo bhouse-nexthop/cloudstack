@@ -368,9 +368,18 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
         if (logger.isInfoEnabled()) {
             logger.info("Destroying Kubernetes cluster : {}", kubernetesCluster);
         }
+        boolean running = KubernetesCluster.State.Running.equals(kubernetesCluster.getState());
         // a cluster already being destroyed is having its destroy retried, which completes it
         if (!transitToOperationState(KubernetesCluster.Event.DestroyRequested, KubernetesCluster.State.Destroying)) {
             holdOperationState(KubernetesCluster.State.Destroying);
+        }
+        if (running) {
+            // which shared key pair it held, while its control node is still there to read; the delete goes on either way
+            try {
+                manager.getLegacyApiKeyHash(kubernetesCluster, true);
+            } catch (RuntimeException e) {
+                logger.warn("Unable to record the API key Kubernetes cluster {} held", kubernetesCluster, e);
+            }
         }
         if (!cleanupNetwork) {
             nodeSshRules = listIsolatedNetworkNodeSshRules();
@@ -419,6 +428,8 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
         } catch (Exception e) {
             logger.warn("Failed to delete the API key pairs of Kubernetes cluster {}", kubernetesCluster, e);
         }
+        KubernetesClusterDetailsVO legacyApiKeyHashDetail = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(),
+                KubernetesClusterManagerImpl.LEGACY_API_KEY_HASH_DETAIL);
         kubernetesClusterDetailsDao.removeDetails(kubernetesCluster.getId());
         kubernetesClusterAffinityGroupMapDao.removeByClusterId(kubernetesCluster.getId());
         boolean deleted = kubernetesClusterDao.remove(kubernetesCluster.getId());
@@ -428,6 +439,8 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
             return false;
         }
         manager.deleteDefaultAntiAffinityGroups(kubernetesCluster);
+        // it may have been the last cluster of its account to use the shared key pair
+        manager.retireSharedKeyPairs(kubernetesCluster.getAccountId(), legacyApiKeyHashDetail == null ? null : legacyApiKeyHashDetail.getValue());
         if (logger.isInfoEnabled()) {
             logger.info("Kubernetes cluster: {} is successfully deleted", kubernetesCluster);
         }
