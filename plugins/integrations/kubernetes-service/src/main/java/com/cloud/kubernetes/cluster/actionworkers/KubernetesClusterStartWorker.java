@@ -40,6 +40,7 @@ import com.cloud.kubernetes.cluster.KubernetesServiceHelper;
 import com.cloud.network.vpc.NetworkACL;
 import com.cloud.storage.VMTemplateVO;
 import com.cloud.user.UserDataVO;
+import org.apache.cloudstack.api.ApiConstants;
 import org.apache.cloudstack.api.BaseCmd;
 import org.apache.cloudstack.api.InternalIdentity;
 import org.apache.cloudstack.framework.ca.Certificate;
@@ -216,13 +217,16 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
                     CLUSTER_API_PORT,
                     certificateKey);
         }
-        initArgs += String.format("--apiserver-cert-extra-sans=%s", String.join(",", addresses));
+        final List<String> extraCertSans = getExtraApiServerCertSans();
+        final List<String> certSans = new ArrayList<>(addresses);
+        certSans.addAll(extraCertSans);
+        initArgs += String.format("--apiserver-cert-extra-sans=%s", String.join(",", certSans));
         initArgs += String.format(" --kubernetes-version=%s", getKubernetesClusterVersion().getSemanticVersion());
         k8sControlNodeConfig = k8sControlNodeConfig.replace(clusterInitArgsKey, initArgs);
         k8sControlNodeConfig = k8sControlNodeConfig.replace(k8sVersionKey, getKubernetesClusterVersion().getSemanticVersion());
         k8sControlNodeConfig = k8sControlNodeConfig.replace(ejectIsoKey, String.valueOf(ejectIso));
         k8sControlNodeConfig = k8sControlNodeConfig.replace(etcdEndpointList, endpointList);
-        k8sControlNodeConfig = setKubeadmApiServerAddresses(k8sControlNodeConfig, controlNodeIp, serverIp);
+        k8sControlNodeConfig = setKubeadmApiServerAddresses(k8sControlNodeConfig, controlNodeIp, serverIp, extraCertSans);
         k8sControlNodeConfig = k8sControlNodeConfig.replace(k8sApiPort, String.valueOf(CLUSTER_API_PORT));
         k8sControlNodeConfig = k8sControlNodeConfig.replace(k8sCertificate, certificateKey);
         k8sControlNodeConfig = k8sControlNodeConfig.replace(externalCniPlugin, String.valueOf(externalCni));
@@ -248,13 +252,24 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
      * Clients reach the API on serverIp (the public IP or load balancer), which stays the
      * controlPlaneEndpoint. Nodes join on controlNodeIp, so the certificate covers both. With
      * external etcd the API server advertises controlNodeIp, as kubeadm does by default in the
-     * stacked case, so the kubernetes Service does not point pods at the public IP.
+     * stacked case, so the kubernetes Service does not point pods at the public IP. The extra SANs
+     * given at creation follow both.
      */
-    static String setKubeadmApiServerAddresses(String config, final String controlNodeIp, final String serverIp) {
+    static String setKubeadmApiServerAddresses(String config, final String controlNodeIp, final String serverIp, final List<String> extraCertSans) {
         config = config.replace("{{ k8s_control.server_ip }}", serverIp);
         config = config.replace("{{ k8s_control.node_ip }}", controlNodeIp);
-        return config.replace("{{ k8s_control.server_ips }}", getApiServerAddresses(controlNodeIp, serverIp).stream()
+        final List<String> certSans = getApiServerAddresses(controlNodeIp, serverIp);
+        certSans.addAll(extraCertSans);
+        return config.replace("{{ k8s_control.server_ips }}", certSans.stream()
                 .map(ip -> "\"" + ip + "\"").collect(Collectors.joining(", ", "[", "]")));
+    }
+
+    /**
+     * @return the extra API server certificate SANs given at creation
+     */
+    protected List<String> getExtraApiServerCertSans() {
+        KubernetesClusterDetailsVO extraSans = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), ApiConstants.API_SERVER_SANS);
+        return extraSans == null ? Collections.emptyList() : Arrays.asList(extraSans.getValue().split(","));
     }
 
     private Pair<UserVm,String> createKubernetesControlNode(final Network network, String serverIp, List<Network.IpAddresses> etcdIps, Long domainId, Long accountId, Long asNumber) throws ManagementServerException,

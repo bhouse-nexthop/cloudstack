@@ -930,6 +930,10 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         response.setMaxSize(kubernetesCluster.getMaxSize());
         response.setClusterType(kubernetesCluster.getClusterType());
         response.setCsiEnabled(kubernetesCluster.isCsiEnabled());
+        KubernetesClusterDetailsVO apiServerSans = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), ApiConstants.API_SERVER_SANS);
+        if (apiServerSans != null) {
+            response.setApiServerSans(Arrays.asList(apiServerSans.getValue().split(",")));
+        }
         response.setCreated(kubernetesCluster.getCreated());
 
         return response;
@@ -980,7 +984,12 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         return network;
     }
 
-    private void validateUnmanagedKubernetesClusterCreateParameters(final CreateKubernetesClusterCmd cmd) throws CloudRuntimeException {
+    protected void validateUnmanagedKubernetesClusterCreateParameters(final CreateKubernetesClusterCmd cmd) throws CloudRuntimeException {
+        if (CollectionUtils.isNotEmpty(cmd.getApiServerSans())) {
+            throw new InvalidParameterValueException(String.format("%s is not supported for %s clusters, whose certificates CloudStack does not issue",
+                    ApiConstants.API_SERVER_SANS, KubernetesCluster.ClusterType.ExternalManaged));
+        }
+
         final String name = cmd.getName();
         final Long zoneId = cmd.getZoneId();
         final Account owner = accountService.getActiveAccountById(cmd.getEntityOwnerId());
@@ -1125,6 +1134,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
 
         validateDockerRegistryParams(dockerRegistryUserName, dockerRegistryPassword, dockerRegistryUrl);
+        KubernetesClusterUtil.normalizeApiServerSans(cmd.getApiServerSans());
 
         Network network = validateAndGetNetworkForKubernetesCreateParameters(networkId);
 
@@ -1247,6 +1257,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         final String dockerRegistryPassword = cmd.getDockerRegistryPassword();
         final String dockerRegistryUrl = cmd.getDockerRegistryUrl();
         final boolean networkCleanup = cmd.getNetworkId() == null;
+        final List<String> apiServerSans = KubernetesClusterUtil.normalizeApiServerSans(cmd.getApiServerSans());
         Transaction.execute(new TransactionCallbackNoReturn() {
             @Override
             public void doInTransactionWithoutResult(TransactionStatus status) {
@@ -1262,6 +1273,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                 addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.DOCKER_REGISTRY_URL, dockerRegistryUrl, true);
                 if (kubernetesCluster.getClusterType() == KubernetesCluster.ClusterType.CloudManaged) {
                     details.add(new KubernetesClusterDetailsVO(kubernetesClusterId, "networkCleanup", String.valueOf(networkCleanup), true));
+                    addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.API_SERVER_SANS, String.join(",", apiServerSans), true);
                 }
                 kubernetesClusterDetailsDao.saveDetails(details);
             }
