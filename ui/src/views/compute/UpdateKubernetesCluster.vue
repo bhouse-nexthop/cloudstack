@@ -99,6 +99,13 @@
         <div v-if="form.rollout">
           <a-alert type="warning" :message="$t('message.kubernetes.cluster.update.rollout')" />
           <br />
+          <a-form-item v-if="apiParams.surge" name="surge" ref="surge">
+            <template #label>
+              <tooltip-label :title="$t('label.cks.cluster.surge')" :tooltip="apiParams.surge.description"/>
+            </template>
+            <a-switch v-model:checked="form.surge" />
+          </a-form-item>
+          <a-alert v-if="form.surge" type="warning" :message="$t('message.kubernetes.cluster.update.surge')" style="margin-bottom: 12px" />
           <a-form-item v-if="workerCount > 2" name="maxunavailable" ref="maxunavailable">
             <template #label>
               <tooltip-label :title="$t('label.cks.cluster.maxunavailable')" :tooltip="apiParams.maxunavailable.description"/>
@@ -159,8 +166,11 @@ export default {
       return this.resource.etcdnodes > 0 ? ['control', 'worker', 'etcd'] : ['control', 'worker']
     },
     templateNodeTypes () {
-      // control and etcd nodes keep the template they were created from, so only take one before they exist
-      return (this.resource.virtualmachines || []).length === 0 ? this.nodeTypes : ['worker']
+      // a control or etcd node is replaced by a new one only while another of its type keeps the cluster running
+      if ((this.resource.virtualmachines || []).length === 0) {
+        return this.nodeTypes
+      }
+      return this.nodeTypes.filter(nodeType => nodeType === 'worker' || (nodeType === 'control' ? this.resource.controlnodes : this.resource.etcdnodes) >= 2)
     },
     canRollout () {
       return ['Running', 'Alert'].includes(this.resource.state)
@@ -189,7 +199,7 @@ export default {
         values[nodeType + 'affinitygroupids'] = (this.resource[nodeType + 'affinitygroupids'] || '').split(',').filter(id => id.trim() !== '')
       }
       this.initial = { ...values }
-      this.form = reactive({ ...values, rollout: false, maxunavailable: 1 })
+      this.form = reactive({ ...values, rollout: false, surge: false, maxunavailable: 1 })
       this.rules = reactive({})
       for (const nodeType of this.nodeTypes) {
         // the groups of a node type can be replaced, not removed
@@ -317,6 +327,9 @@ export default {
       }
       if (values.rollout) {
         params.rollout = true
+        if (values.surge) {
+          params.surge = true
+        }
         if (this.workerCount > 2 && values.maxunavailable) {
           params.maxunavailable = values.maxunavailable
         }
