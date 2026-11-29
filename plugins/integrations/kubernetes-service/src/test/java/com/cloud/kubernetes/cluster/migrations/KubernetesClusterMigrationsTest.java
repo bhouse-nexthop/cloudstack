@@ -861,4 +861,178 @@ public class KubernetesClusterMigrationsTest {
         Mockito.doReturn(null).when(worker).runKubectl(ExternalCloudProviderMigration.PROVIDER_IDS_COMMAND);
         Assert.assertFalse(externalCloudProvider.verify(cluster, worker));
     }
+
+    // pinned add-ons
+
+    private static final String CLUSTER_UUID = "0b1e2f3a-4c5d-6e7f-8091-a2b3c4d5e6f7";
+    private static final String AUTOSCALER_IMAGE = "registry.k8s.io/autoscaling/cluster-autoscaler:v1.33.6";
+    private static final String PROVIDER_IMAGE = "apache/cloudstack-kubernetes-provider:v1.3.0";
+    private static final String CSI_IMAGE = "ghcr.io/cloudstack/cloudstack-csi-driver:3.0.0";
+    private static final String CSI_SIDECAR_IMAGE = "registry.k8s.io/sig-storage/csi-provisioner:v5.0.1";
+
+    final Map<String, String> kubectl = new HashMap<>();
+
+    private PinnedAddonsMigration pinnedAddons(boolean autoscaling, boolean isolated, boolean csi) {
+        PinnedAddonsMigration migration = new PinnedAddonsMigration(manager);
+        migration.networkDao = networkDao;
+        Mockito.when(cluster.getUuid()).thenReturn(CLUSTER_UUID);
+        Mockito.when(cluster.getAutoscalingEnabled()).thenReturn(autoscaling);
+        Mockito.when(cluster.getMinSize()).thenReturn(1L);
+        Mockito.when(cluster.getMaxSize()).thenReturn(5L);
+        Mockito.when(cluster.isCsiEnabled()).thenReturn(csi);
+        Mockito.when(cluster.getNetworkId()).thenReturn(NETWORK_ID);
+        Mockito.when(networkDao.findById(NETWORK_ID)).thenReturn(network);
+        Mockito.when(manager.isDirectAccess(network)).thenReturn(!isolated);
+        Mockito.when(worker.getKubernetesCluster()).thenReturn(cluster);
+        Mockito.when(worker.getNodeTimeout()).thenReturn(300L);
+        Mockito.when(worker.pollUntil(Mockito.anyLong(), Mockito.any())).thenAnswer(i -> ((BooleanSupplier) i.getArgument(1)).getAsBoolean());
+        Mockito.when(worker.runWithBinariesIso(PinnedAddonsMigration.COPY_MANIFESTS_COMMAND))
+                .thenReturn(new Pair<>(true, "AUTOSCALER_IMAGE=" + AUTOSCALER_IMAGE + "\nCCM_IMAGE=" + PROVIDER_IMAGE + "\naddons=pinned\n"));
+        Mockito.when(worker.runKubectl(Mockito.anyString())).thenAnswer(i -> kubectl.get((String) i.getArgument(0)));
+        // the ISO's manifests, copied to the node
+        manifest("/opt/autoscaler/autoscaler_tmpl.yaml", "        - image: " + AUTOSCALER_IMAGE + "\n");
+        manifest("/opt/provider/provider.yaml", "        image: " + PROVIDER_IMAGE + "\n");
+        manifest("/opt/csi/manifest.yaml", "          image: " + CSI_IMAGE + "\n          image: " + CSI_SIDECAR_IMAGE + "\n          image: " + CSI_IMAGE + "\n");
+        // the add-ons, as applied by the older version, rolled out
+        running("deployment/cluster-autoscaler", "apache/cloudstack-kubernetes-autoscaler:latest");
+        running("deployment/cloud-controller-manager", "apache/cloudstack-kubernetes-provider:v1.1.0");
+        running("deployment/cloudstack-csi-controller", CSI_IMAGE + " image: " + CSI_SIDECAR_IMAGE);
+        running("daemonset/cloudstack-csi-node", CSI_IMAGE);
+        for (String object : List.of("deployment/cluster-autoscaler", "deployment/cloud-controller-manager", "deployment/cloudstack-csi-controller", "daemonset/cloudstack-csi-node")) {
+            kubectl.put(String.format(PinnedAddonsMigration.ROLLOUT_COMMAND, object), "successfully rolled out");
+        }
+        return migration;
+    }
+
+    private void manifest(String path, String imageLines) {
+        kubectl.put(String.format(PinnedAddonsMigration.MANIFEST_IMAGES_COMMAND, path), imageLines);
+    }
+
+    private void running(String object, String images) {
+        kubectl.put(String.format(PinnedAddonsMigration.IMAGES_COMMAND, object), "sudo: unable to resolve host x\nimage: " + images + " ");
+    }
+
+    private String autoscalerApply() {
+        return String.format(PinnedAddonsMigration.APPLY_AUTOSCALER_COMMAND, CLUSTER_UUID, 1L, 5L);
+    }
+
+    private void applyingSucceeds() {
+        kubectl.put(autoscalerApply(), "deployment.apps/cluster-autoscaler serverside-applied");
+        kubectl.put(PinnedAddonsMigration.APPLY_PROVIDER_COMMAND, "deployment.apps/cloud-controller-manager serverside-applied");
+        kubectl.put(PinnedAddonsMigration.APPLY_CSI_COMMAND, "daemonset.apps/cloudstack-csi-node serverside-applied");
+    }
+
+    @Test
+    public void pinnedAddonsAppliesEveryAddOnTheClusterRunsFromTheIso() {
+        PinnedAddonsMigration migration = pinnedAddons(true, true, true);
+        applyingSucceeds();
+
+        migration.applyToCluster(worker);
+
+        Mockito.verify(worker).runWithBinariesIso(PinnedAddonsMigration.COPY_MANIFESTS_COMMAND);
+        Mockito.verify(worker).runKubectl(autoscalerApply());
+        Mockito.verify(worker).runKubectl(PinnedAddonsMigration.APPLY_PROVIDER_COMMAND);
+        Mockito.verify(worker).runKubectl(PinnedAddonsMigration.APPLY_CSI_COMMAND);
+        Assert.assertTrue(autoscalerApply(), autoscalerApply().contains("s/<cluster-id>/" + CLUSTER_UUID + "/g") && autoscalerApply().contains("s/<min>/1/g")
+                && autoscalerApply().contains("s/<max>/5/g"));
+    }
+
+    @Test
+    public void pinnedAddonsLeavesOutTheAddOnsTheClusterDoesNotRun() {
+        PinnedAddonsMigration migration = pinnedAddons(false, false, false);
+
+        migration.applyToCluster(worker);
+
+        // the manifests are still copied, for autoscaling enabled later
+        Mockito.verify(worker).runWithBinariesIso(PinnedAddonsMigration.COPY_MANIFESTS_COMMAND);
+        Mockito.verify(worker, Mockito.never()).runKubectl(Mockito.contains("apply"));
+        Assert.assertTrue(migration.verify(cluster, worker));
+    }
+
+    @Test
+    public void pinnedAddonsStaysPendingOnAnUnpinnedIsoEvenWithoutAddOns() {
+        PinnedAddonsMigration migration = pinnedAddons(false, false, false);
+        Mockito.when(worker.runWithBinariesIso(PinnedAddonsMigration.COPY_MANIFESTS_COMMAND)).thenReturn(new Pair<>(true, "addons=unpinned\n"));
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+    }
+
+    @Test
+    public void pinnedAddonsStaysPendingOnAnIsoThatDoesNotPinThem() {
+        PinnedAddonsMigration migration = pinnedAddons(true, true, true);
+        Mockito.when(worker.runWithBinariesIso(PinnedAddonsMigration.COPY_MANIFESTS_COMMAND)).thenReturn(new Pair<>(true, "addons=unpinned\n"));
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("Upgrade the cluster"));
+        Mockito.verify(worker, Mockito.never()).runKubectl(Mockito.contains("apply"));
+    }
+
+    @Test
+    public void pinnedAddonsFailsWhenTheManifestsCanNotBeCopiedFromTheIso() {
+        PinnedAddonsMigration migration = pinnedAddons(true, true, true);
+        Mockito.when(worker.runWithBinariesIso(PinnedAddonsMigration.COPY_MANIFESTS_COMMAND)).thenReturn(new Pair<>(false, "the binaries ISO is not mounted on the node\n"));
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("not mounted"));
+        Mockito.verify(worker, Mockito.never()).runKubectl(Mockito.contains("apply"));
+    }
+
+    @Test
+    public void pinnedAddonsFailsWhenAnAddOnCanNotBeApplied() {
+        PinnedAddonsMigration migration = pinnedAddons(true, true, true);
+        applyingSucceeds();
+        kubectl.remove(PinnedAddonsMigration.APPLY_PROVIDER_COMMAND);
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("provider"));
+    }
+
+    @Test
+    public void pinnedAddonsFailsWhenAnAddOnDoesNotRollOut() {
+        PinnedAddonsMigration migration = pinnedAddons(false, false, true);
+        applyingSucceeds();
+        kubectl.remove(String.format(PinnedAddonsMigration.ROLLOUT_COMMAND, "daemonset/cloudstack-csi-node"));
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> migration.applyToCluster(worker));
+
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("CSI driver"));
+    }
+
+    @Test
+    public void pinnedAddonsVerifiesTheAddOnsRunTheImagesOfTheIso() {
+        PinnedAddonsMigration migration = pinnedAddons(true, true, true);
+        Assert.assertFalse(migration.verify(cluster, null));
+        Assert.assertFalse(migration.verify(cluster, worker));
+
+        running("deployment/cluster-autoscaler", AUTOSCALER_IMAGE);
+        running("deployment/cloud-controller-manager", PROVIDER_IMAGE);
+        Assert.assertTrue(migration.verify(cluster, worker));
+
+        // the CSI driver runs the images of the manifest across its deployment and daemonset
+        running("daemonset/cloudstack-csi-node", "ghcr.io/cloudstack/cloudstack-csi-driver:2.0.0");
+        Assert.assertFalse(migration.verify(cluster, worker));
+        running("daemonset/cloudstack-csi-node", CSI_IMAGE);
+
+        kubectl.remove(String.format(PinnedAddonsMigration.ROLLOUT_COMMAND, "deployment/cloud-controller-manager"));
+        Assert.assertFalse(migration.verify(cluster, worker));
+    }
+
+    @Test
+    public void pinnedAddonsDoesNotVerifyAnAddOnWhoseManifestCanNotBeRead() {
+        PinnedAddonsMigration migration = pinnedAddons(true, false, false);
+        running("deployment/cluster-autoscaler", AUTOSCALER_IMAGE);
+        Assert.assertTrue(migration.verify(cluster, worker));
+
+        kubectl.remove(String.format(PinnedAddonsMigration.MANIFEST_IMAGES_COMMAND, "/opt/autoscaler/autoscaler_tmpl.yaml"));
+        Assert.assertFalse(migration.verify(cluster, worker));
+    }
+
+    @Test
+    public void imagesAreReadFromManifestsAndKubectlOutput() {
+        Assert.assertEquals(java.util.Set.of(AUTOSCALER_IMAGE, PROVIDER_IMAGE, CSI_IMAGE), PinnedAddonsMigration.parseImages(
+                "        - image: " + AUTOSCALER_IMAGE + "\n          image: \"" + PROVIDER_IMAGE + "\"\nsudo: unable to resolve host x\nimage: " + CSI_IMAGE + " "));
+    }
 }
