@@ -186,6 +186,7 @@ import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterStopWorker;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterUpgradeWorker;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterAffinityGroupMapDao;
 import com.cloud.kubernetes.cluster.migrations.DynamicScalingMigration;
+import com.cloud.kubernetes.cluster.migrations.HaOfferingMigration;
 import com.cloud.kubernetes.cluster.migrations.HeadlampMigration;
 import com.cloud.kubernetes.cluster.migrations.KubernetesClusterMigration;
 import com.cloud.kubernetes.cluster.migrations.NodeTypeSettingsMigration;
@@ -3169,7 +3170,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      * that needs code that is not there yet is added with that code.
      */
     protected List<KubernetesClusterMigration> createMigrations() {
-        return List.of(new NodeTypeSettingsMigration(this), new DynamicScalingMigration(this), new HeadlampMigration(this));
+        return List.of(new NodeTypeSettingsMigration(this), new DynamicScalingMigration(this), new HeadlampMigration(this), new HaOfferingMigration(this));
     }
 
     public synchronized List<KubernetesClusterMigration> getMigrations() {

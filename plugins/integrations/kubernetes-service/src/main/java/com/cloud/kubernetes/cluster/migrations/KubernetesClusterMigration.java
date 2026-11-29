@@ -33,7 +33,7 @@ public abstract class KubernetesClusterMigration {
     public enum Scope {
         /** Changes only what CloudStack stores about the cluster */
         DATABASE,
-        /** Runs kubectl on the cluster */
+        /** Changes the running cluster without restarting a node, such as with kubectl */
         CLUSTER,
         /** Changes the VM of each node, which the rolling pass stops and starts again */
         NODE

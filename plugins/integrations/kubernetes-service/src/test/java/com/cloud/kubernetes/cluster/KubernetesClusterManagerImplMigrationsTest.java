@@ -49,6 +49,7 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterMigrationDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.cluster.migrations.DynamicScalingMigration;
+import com.cloud.kubernetes.cluster.migrations.HaOfferingMigration;
 import com.cloud.kubernetes.cluster.migrations.HeadlampMigration;
 import com.cloud.kubernetes.cluster.migrations.KubernetesClusterMigration;
 import com.cloud.kubernetes.cluster.migrations.KubernetesClusterMigration.Scope;
@@ -167,9 +168,9 @@ public class KubernetesClusterManagerImplMigrationsTest {
     public void registryIsInOrderWithUniqueIds() {
         List<KubernetesClusterMigration> migrations = manager.createMigrations();
 
-        Assert.assertEquals(List.of(NodeTypeSettingsMigration.ID, DynamicScalingMigration.ID, HeadlampMigration.ID),
+        Assert.assertEquals(List.of(NodeTypeSettingsMigration.ID, DynamicScalingMigration.ID, HeadlampMigration.ID, HaOfferingMigration.ID),
                 migrations.stream().map(KubernetesClusterMigration::getId).collect(Collectors.toList()));
-        Assert.assertEquals(List.of(Scope.DATABASE, Scope.NODE, Scope.CLUSTER),
+        Assert.assertEquals(List.of(Scope.DATABASE, Scope.NODE, Scope.CLUSTER, Scope.CLUSTER),
                 migrations.stream().map(KubernetesClusterMigration::getScope).collect(Collectors.toList()));
         Assert.assertTrue(migrations.stream().allMatch(m -> m.getId().length() <= 64));
     }
