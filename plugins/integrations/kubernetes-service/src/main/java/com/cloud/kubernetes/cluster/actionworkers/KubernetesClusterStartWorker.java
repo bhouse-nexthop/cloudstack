@@ -1038,6 +1038,9 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         if (kubernetesCluster.isCsiEnabled()) {
             deployCsiDriver();
         }
+        if (isCephCsiEnabled()) {
+            deployCephCsi();
+        }
         updateLoginUserDetails(clusterVMs.stream().map(InternalIdentity::getId).collect(Collectors.toList()));
         stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationSucceeded);
         return true;
