@@ -24,6 +24,7 @@ done
 [[ ${CONTAINERD_VERSION#v} == 2.* ]] || die "CONTAINERD_VERSION must be 2.x"
 [[ $IMAGE_BUILDER_REF =~ ^[0-9a-f]{40}$ ]] || die "IMAGE_BUILDER_REF must be a full commit SHA"
 [[ $TEMPLATE_TARGET =~ ^qemu-[a-z0-9-]+$ ]] || die "TEMPLATE_TARGET must be a qemu-* image-builder target"
+[[ $EXTRA_DEBS =~ ^[a-z0-9.+\ -]*$ ]] || die "EXTRA_DEBS must be space-separated package names"
 : "${ACCELERATOR:=kvm}"
 [[ $ACCELERATOR == kvm || $ACCELERATOR == tcg ]] || die "ACCELERATOR must be kvm or tcg"
 : "${BUILD_CPUS:=$(nproc)}"
@@ -45,11 +46,11 @@ capi="$ib/images/capi"
 vars="$work/cks-vars.json"
 jq -n --arg k "$k8s" --arg minor "$minor" --arg crictl "${CRICTL_VERSION#v}" \
   --arg containerd "${CONTAINERD_VERSION#v}" --arg runc "${RUNC_VERSION#v}" \
-  --arg accel "$ACCELERATOR" --arg cpus "$BUILD_CPUS" --arg mem "$BUILD_MEMORY_MB" '{
+  --arg debs "$EXTRA_DEBS" --arg accel "$ACCELERATOR" --arg cpus "$BUILD_CPUS" --arg mem "$BUILD_MEMORY_MB" '{
     kubernetes_semver: ("v" + $k), kubernetes_series: ("v" + $minor),
     kubernetes_deb_version: ($k + "-1.1"), kubernetes_rpm_version: $k,
     crictl_version: $crictl, containerd_version: $containerd, runc_version: $runc,
-    ansible_user_vars: "provider=cloudstack",
+    extra_debs: $debs, ansible_user_vars: "provider=cloudstack",
     accelerator: $accel, cpus: $cpus, memory: $mem, disk_compression: "true"
   }' > "$vars"
 cat "$vars"

@@ -24,6 +24,9 @@ on:
       crictl_version:
         description: crictl version (empty = <kubernetes minor>.0)
         required: false
+      extra_debs:
+        description: Extra Ubuntu packages, space separated (empty = pinned default)
+        required: false
       template_target:
         description: image-builder QEMU target without build- (empty = pinned default)
         required: false
@@ -52,6 +55,7 @@ jobs:
       RUNC_VERSION: ${{ inputs.runc_version }}
       CRICTL_VERSION: ${{ inputs.crictl_version }}
       TEMPLATE_TARGET: ${{ inputs.template_target }}
+      EXTRA_DEBS: ${{ inputs.extra_debs }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
