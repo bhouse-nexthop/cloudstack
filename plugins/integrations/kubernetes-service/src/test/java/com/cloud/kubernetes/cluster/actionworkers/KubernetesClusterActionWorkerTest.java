@@ -363,7 +363,7 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertTrue(config.contains("{% if \"true\" == \"true\" %}"));
         Assert.assertTrue(config.contains("- path: /opt/bin/setup-containerd"));
         Assert.assertTrue(config.contains("- bash -x /opt/bin/setup-containerd"));
-        Assert.assertTrue(config.contains("registry.mirrors.\\\"index.docker.io/v1/\\\""));
+        Assert.assertTrue(config.contains("url='https://index.docker.io/v1/'"));
     }
 
     @Test
@@ -760,7 +760,9 @@ public class KubernetesClusterActionWorkerTest {
         mockRegistryDetails("https://harbor.example:5000");
         for (String config : getNodeConfigsWithImagesFromRegistry("true")) {
             Assert.assertTrue(config.contains("if [ \"true\" = \"true\" ]; then"));
-            Assert.assertTrue(config.contains("registry.mirrors.\\\"*\\\"]\\n \\\\         endpoint = [\\\"https://harbor.example:5000\\\"]\""));
+            Assert.assertTrue(config.contains("url='https://harbor.example:5000'"));
+            Assert.assertTrue(config.contains("cp \"$hosts_file\" /etc/containerd/certs.d/_default/hosts.toml"));
+            Assert.assertTrue(config.contains("if [ -f /etc/containerd/certs.d/_default/hosts.toml ]; then"));
             Assert.assertFalse(config.contains("{{ registry."));
         }
     }
@@ -1134,5 +1136,20 @@ public class KubernetesClusterActionWorkerTest {
         List<UserVm> controlVms = actionWorker.getControlNodeVMs();
 
         Assert.assertEquals(Collections.singletonList(vm20), controlVms);
+    }
+
+    @Test
+    public void testUpdateKubeConfigWithRegistryDetailsRunsSetupAfterContainerdConfig() throws IOException {
+        Mockito.when(kubernetesClusterDetailsDao.listDetails(DEFAULT_ID)).thenReturn(Arrays.asList(
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_USER_NAME, "user", true),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_PASSWORD, "pass", false),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_URL, "http://registry.example:5000", true)));
+        for (String template : Arrays.asList("k8s-node.yml", "k8s-control-node.yml", "k8s-control-node-add.yml")) {
+            String config = actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/" + template));
+            Assert.assertTrue(template, config.contains("  - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml\n" +
+                    "  - bash -x /opt/bin/setup-containerd\n"));
+            Assert.assertTrue(template, config.contains("url='http://registry.example:5000'"));
+            Assert.assertTrue(template, config.contains("\"dXNlcjpwYXNz\" >> \"$config\""));
+        }
     }
 }
