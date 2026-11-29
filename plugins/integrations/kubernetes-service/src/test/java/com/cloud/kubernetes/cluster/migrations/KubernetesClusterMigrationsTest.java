@@ -987,6 +987,13 @@ public class KubernetesClusterMigrationsTest {
     }
 
     @Test
+    public void pinnedAddonsSplitsTheGluedSeparatorOfTheCsiManifest() {
+        String command = PinnedAddonsMigration.COPY_MANIFESTS_COMMAND;
+
+        Assert.assertTrue(command, command.contains("$m/manifest.yaml /opt/csi/ && sed -i ") && command.contains("---$/\\1\\n---/\" /opt/csi/manifest.yaml"));
+    }
+
+    @Test
     public void pinnedAddonsFailsWhenAnAddOnCanNotBeApplied() {
         PinnedAddonsMigration migration = pinnedAddons(true, true, true);
         applyingSucceeds();
