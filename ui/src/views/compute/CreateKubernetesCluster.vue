@@ -491,6 +491,32 @@
               </a-input-group>
             </div>
         </a-form-item>
+        <a-form-item v-if="form.advancedmode" name="apiserverargs" ref="apiserverargs">
+          <template #label>
+            <tooltip-label :title="$t('label.apiserverargs')" :tooltip="$t('label.apiserverargs.tooltip')"/>
+          </template>
+          <a-textarea
+            v-model:value="form.apiserverargs"
+            :auto-size="{ minRows: 2, maxRows: 10 }"
+            placeholder="oidc-issuer-url=https://idp.example.com" />
+        </a-form-item>
+        <a-form-item v-if="form.advancedmode" name="kubeletconfig" ref="kubeletconfig">
+          <template #label>
+            <tooltip-label :title="$t('label.kubeletconfig')" :tooltip="apiParams.kubeletconfig?.description || ''"/>
+          </template>
+          <a-textarea
+            v-model:value="form.kubeletconfig"
+            :auto-size="{ minRows: 2, maxRows: 10 }"
+            placeholder='{"systemReserved":{"cpu":"500m","memory":"1Gi"}}' />
+        </a-form-item>
+        <a-form-item v-if="form.advancedmode" name="auditpolicy" ref="auditpolicy">
+          <template #label>
+            <tooltip-label :title="$t('label.auditpolicy')" :tooltip="apiParams.auditpolicy?.description || ''"/>
+          </template>
+          <a-textarea
+            v-model:value="form.auditpolicy"
+            :auto-size="{ minRows: 2, maxRows: 10 }" />
+        </a-form-item>
 
         <!-- Experimentation Features -->
         <div v-if="$store.getters.features.kubernetesclusterexperimentalfeaturesenabled">
@@ -646,6 +672,17 @@ export default {
             message: this.$t('message.error.size.for.cluster')
           },
           { type: 'number', validator: this.validateNumber }
+        ],
+        apiserverargs: [
+          {
+            validator: async (rule, value) => {
+              const bad = this.parseApiServerArgs(value).find(([name, argValue]) => !name || !argValue)
+              if (bad) {
+                return Promise.reject(this.$t('message.error.apiserverargs', [bad[2]]))
+              }
+              return Promise.resolve()
+            }
+          }
         ],
         dockerregistryusername: [{ required: true, message: this.$t('label.required') }],
         dockerregistrypassword: [{ required: true, message: this.$t('label.required') }],
@@ -1127,6 +1164,18 @@ export default {
             idx++
           }
         }
+        if (values.advancedmode) {
+          this.parseApiServerArgs(values.apiserverargs).forEach(([name, value], i) => {
+            params['apiserverargs[' + i + '].key'] = name
+            params['apiserverargs[' + i + '].value'] = value
+          })
+          if (values.kubeletconfig?.trim()) {
+            params.kubeletconfig = values.kubeletconfig
+          }
+          if (values.auditpolicy?.trim()) {
+            params.auditpolicy = values.auditpolicy
+          }
+        }
         if ('asnumber' in values && this.isASNumberRequired()) {
           params.asnumber = values.asnumber
         }
@@ -1149,6 +1198,15 @@ export default {
         })
       }).catch(error => {
         this.formRef.value.scrollToField(error.errorFields[0].name)
+      })
+    },
+    parseApiServerArgs (text) {
+      return (text || '').split('\n').map(line => line.trim()).filter(line => line).map(line => {
+        const eq = line.indexOf('=')
+        if (eq < 0) {
+          return ['', '', line]
+        }
+        return [line.substring(0, eq).replace(/^-+/, '').trim(), line.substring(eq + 1).trim(), line]
       })
     },
     closeAction () {
