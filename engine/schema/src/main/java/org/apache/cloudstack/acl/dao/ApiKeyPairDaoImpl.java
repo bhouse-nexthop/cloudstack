@@ -77,6 +77,14 @@ public class ApiKeyPairDaoImpl extends GenericDaoBase<ApiKeyPairVO, Long> implem
         return listBy(sc);
     }
 
+    @Override
+    public List<ApiKeyPairVO> listByUserIdAndName(long userId, String name) {
+        SearchCriteria<ApiKeyPairVO> sc = keyPairSearch.create();
+        sc.setParameters(USER_ID, userId);
+        sc.setParameters(NAME, name);
+        return listBy(sc);
+    }
+
     public ApiKeyPairVO getLastApiKeyCreatedByUser(Long userId) {
         final SearchCriteria<ApiKeyPairVO> sc = keyPairSearch.create();
         sc.setParametersIfNotNull(USER_ID, userId);

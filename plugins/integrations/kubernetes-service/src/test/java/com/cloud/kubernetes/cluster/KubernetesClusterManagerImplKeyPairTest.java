@@ -20,6 +20,7 @@
 package com.cloud.kubernetes.cluster;
 
 import java.lang.reflect.Field;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +30,7 @@ import java.util.stream.Collectors;
 import org.apache.cloudstack.acl.ApiKeyPairVO;
 import org.apache.cloudstack.acl.RolePermissionEntity;
 import org.apache.cloudstack.acl.RoleService;
+import org.apache.cloudstack.acl.apikeypair.ApiKeyPairPermission;
 import org.apache.cloudstack.acl.apikeypair.ApiKeyPair;
 import org.apache.cloudstack.acl.dao.ApiKeyPairDao;
 import org.apache.cloudstack.api.ApiConstants;
@@ -42,6 +44,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -53,10 +56,16 @@ import com.cloud.exception.InvalidParameterValueException;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterActionWorker;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
+import com.cloud.kubernetes.cluster.dao.KubernetesClusterMigrationDao;
+import com.cloud.kubernetes.cluster.migrations.OwnApiKeyPairMigration;
 import com.cloud.user.Account;
 import com.cloud.user.AccountManager;
 import com.cloud.user.AccountService;
+import com.cloud.user.AccountVO;
 import com.cloud.user.User;
+import com.cloud.user.UserAccount;
+import com.cloud.user.dao.AccountDao;
+import com.cloud.utils.db.GlobalLock;
 import com.cloud.utils.exception.CloudRuntimeException;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -79,6 +88,10 @@ public class KubernetesClusterManagerImplKeyPairTest {
     RoleService roleService;
     @Mock
     ApiKeyPairDao apiKeyPairDao;
+    @Mock
+    KubernetesClusterMigrationDao kubernetesClusterMigrationDao;
+    @Mock
+    AccountDao accountDao;
 
     @Spy
     @InjectMocks
@@ -141,10 +154,33 @@ public class KubernetesClusterManagerImplKeyPairTest {
     }
 
     private void rotate(RotateKubernetesClusterKeysCmd cmd) {
-        try (MockedStatic<CallContext> callContext = Mockito.mockStatic(CallContext.class)) {
+        rotate(cmd, true);
+    }
+
+    private void rotate(RotateKubernetesClusterKeysCmd cmd, boolean locked) {
+        GlobalLock lock = Mockito.mock(GlobalLock.class);
+        Mockito.lenient().when(lock.lock(KubernetesClusterManagerImpl.KEY_ROTATION_LOCK_TIMEOUT)).thenReturn(locked);
+        try (MockedStatic<CallContext> callContext = Mockito.mockStatic(CallContext.class);
+             MockedStatic<GlobalLock> lockMock = Mockito.mockStatic(GlobalLock.class)) {
             callContext.when(CallContext::current).thenReturn(Mockito.mock(CallContext.class));
+            lockMock.when(() -> GlobalLock.getInternLock(KubernetesClusterManagerImpl.KEY_ROTATION_LOCK + CLUSTER_ID)).thenReturn(lock);
             kubernetesClusterManager.rotateKubernetesClusterKeys(cmd);
+        } finally {
+            // a request refused before the rotation never takes the lock
+            if (!Mockito.mockingDetails(lock).getInvocations().isEmpty()) {
+                Mockito.verify(lock, Mockito.times(locked ? 1 : 0)).unlock();
+                Mockito.verify(lock).releaseRef();
+            }
         }
+    }
+
+    @Test
+    public void testRotateRefusesWhileAnotherRotationOfTheClusterRuns() {
+        RotateKubernetesClusterKeysCmd cmd = mockRotateCmd(KubernetesCluster.State.Running);
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> rotate(cmd, false));
+
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).createKubernetesClusterKeyPair(Mockito.any());
     }
 
     @Test
@@ -215,11 +251,37 @@ public class KubernetesClusterManagerImplKeyPairTest {
         Mockito.doReturn(newKeyPair).when(kubernetesClusterManager).createKubernetesClusterKeyPair(kubernetesCluster);
         Mockito.doReturn(RESTARTED).when(kubernetesClusterManager).updateCloudStackSecret(kubernetesCluster, newKeyPair);
         Mockito.doNothing().when(kubernetesClusterManager).deleteKubernetesClusterKeyPairs(kubernetesCluster, newKeyPair);
+        Mockito.when(kubernetesCluster.getAccountId()).thenReturn(ACCOUNT_ID);
+        Mockito.doNothing().when(kubernetesClusterManager).markMigrationApplied(CLUSTER_ID, OwnApiKeyPairMigration.ID);
+        Mockito.doNothing().when(kubernetesClusterManager).retireSharedKeyPairs(ACCOUNT_ID);
 
         rotate(cmd);
 
         Mockito.verify(kubernetesClusterDetailsDao).addDetail(CLUSTER_ID, KubernetesClusterManagerImpl.KEY_PAIR_ID_DETAIL, "6", false);
         Mockito.verify(kubernetesClusterManager).deleteKubernetesClusterKeyPairs(kubernetesCluster, newKeyPair);
+        // off the shared key pair
+        InOrder order = Mockito.inOrder(kubernetesClusterManager);
+        order.verify(kubernetesClusterManager).markMigrationApplied(CLUSTER_ID, OwnApiKeyPairMigration.ID);
+        order.verify(kubernetesClusterManager).retireSharedKeyPairs(ACCOUNT_ID);
+        order.verify(kubernetesClusterManager).deleteKubernetesClusterKeyPairs(kubernetesCluster, newKeyPair);
+    }
+
+    @Test
+    public void testRotateRecordsTheClusterOffTheSharedKeyPairEvenWhenTheCleanUpFails() {
+        RotateKubernetesClusterKeysCmd cmd = mockRotateCmd(KubernetesCluster.State.Running);
+        ApiKeyPair newKeyPair = mockKeyPair(6L);
+        Mockito.doReturn(newKeyPair).when(kubernetesClusterManager).createKubernetesClusterKeyPair(kubernetesCluster);
+        Mockito.doReturn(RESTARTED).when(kubernetesClusterManager).updateCloudStackSecret(kubernetesCluster, newKeyPair);
+        Mockito.when(kubernetesCluster.getAccountId()).thenReturn(ACCOUNT_ID);
+        Mockito.doNothing().when(kubernetesClusterManager).markMigrationApplied(CLUSTER_ID, OwnApiKeyPairMigration.ID);
+        Mockito.doNothing().when(kubernetesClusterManager).retireSharedKeyPairs(ACCOUNT_ID);
+        Mockito.doThrow(new CloudRuntimeException("failed")).when(kubernetesClusterManager).deleteKubernetesClusterKeyPairs(kubernetesCluster, newKeyPair);
+
+        // a previous key pair still valid is reported
+        Assert.assertThrows(CloudRuntimeException.class, () -> rotate(cmd));
+
+        Mockito.verify(kubernetesClusterManager).markMigrationApplied(CLUSTER_ID, OwnApiKeyPairMigration.ID);
+        Mockito.verify(kubernetesClusterManager).retireSharedKeyPairs(ACCOUNT_ID);
     }
 
     @Test
@@ -233,6 +295,7 @@ public class KubernetesClusterManagerImplKeyPairTest {
 
         Mockito.verify(kubernetesClusterDetailsDao, Mockito.never()).addDetail(Mockito.anyLong(), Mockito.anyString(), Mockito.anyString(), Mockito.anyBoolean());
         Mockito.verify(kubernetesClusterManager, Mockito.never()).deleteKubernetesClusterKeyPairs(Mockito.any(), Mockito.any());
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).markMigrationApplied(Mockito.anyLong(), Mockito.anyString());
         Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
     }
 
@@ -248,6 +311,7 @@ public class KubernetesClusterManagerImplKeyPairTest {
 
         Mockito.verify(kubernetesClusterDetailsDao).addDetail(CLUSTER_ID, KubernetesClusterManagerImpl.KEY_PAIR_ID_DETAIL, "6", false);
         Mockito.verify(kubernetesClusterManager, Mockito.never()).deleteKubernetesClusterKeyPairs(Mockito.any(), Mockito.any());
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).markMigrationApplied(Mockito.anyLong(), Mockito.anyString());
         Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
     }
 
@@ -298,4 +362,272 @@ public class KubernetesClusterManagerImplKeyPairTest {
 
         Mockito.verify(kubernetesClusterManager, Mockito.never()).createKubernetesClusterKeyPair(Mockito.any());
     }
+
+    private static final long ACCOUNT_ID = 2L;
+    private static final long SERVICE_USER_ID = 7L;
+    private static final long SERVICE_ACCOUNT_ID = 8L;
+
+    private KubernetesClusterVO mockAccountCluster(long id, boolean migrated) {
+        return mockCluster(id, ACCOUNT_ID, migrated);
+    }
+
+    private KubernetesClusterVO mockCluster(long id, long accountId, boolean migrated) {
+        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
+        Mockito.lenient().when(cluster.getId()).thenReturn(id);
+        Mockito.lenient().when(cluster.getAccountId()).thenReturn(accountId);
+        Mockito.lenient().when(cluster.getClusterType()).thenReturn(KubernetesCluster.ClusterType.CloudManaged);
+        Mockito.lenient().when(cluster.getName()).thenReturn("cluster" + id);
+        Mockito.lenient().when(kubernetesClusterMigrationDao.findByClusterIdAndMigrationId(id, OwnApiKeyPairMigration.ID))
+                .thenReturn(migrated ? Mockito.mock(KubernetesClusterMigrationVO.class) : null);
+        return cluster;
+    }
+
+    private Account mockActiveOwner(Account.Type type) {
+        Account owner = Mockito.mock(Account.class);
+        Mockito.when(owner.getType()).thenReturn(type);
+        Mockito.lenient().when(owner.getId()).thenReturn(ACCOUNT_ID);
+        Mockito.when(accountService.getActiveAccountById(ACCOUNT_ID)).thenReturn(owner);
+        return owner;
+    }
+
+    private AccountVO mockAccountOfType(long id, Account.Type type) {
+        AccountVO account = Mockito.mock(AccountVO.class);
+        Mockito.when(account.getType()).thenReturn(type);
+        Mockito.lenient().when(account.getId()).thenReturn(id);
+        Mockito.when(accountDao.findByIdIncludingRemoved(id)).thenReturn(account);
+        return account;
+    }
+
+    private ApiKeyPairVO mockServiceUserKeyPair(long id, String name, boolean hasRules) {
+        ApiKeyPairVO keyPair = mockKeyPairVO(id);
+        Mockito.when(apiKeyPairDao.listByUserIdAndName(SERVICE_USER_ID, name)).thenReturn(List.of(keyPair));
+        Mockito.doReturn(hasRules ? List.of(Mockito.mock(ApiKeyPairPermission.class)) : List.of())
+                .when(accountService).getAllExplicitKeyPairPermissions(id);
+        return keyPair;
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsKeepsSharedKeyPairWhileAnotherClusterMayUseIt() {
+        Account owner = mockActiveOwner(Account.Type.PROJECT);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        mockServiceUserKeyPair(1L, "Active key pair", false);
+        List<KubernetesClusterVO> clusters = List.of(mockAccountCluster(CLUSTER_ID, true), mockAccountCluster(11L, false));
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(clusters);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
+        Mockito.verify(kubernetesClusterDao).listAll();
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsDeletesOnlyTheRulelessKeyPairsOlderVersionsMadeOnceEveryClusterIsMigrated() {
+        Account owner = mockActiveOwner(Account.Type.PROJECT);
+        List<KubernetesClusterVO> clusters = List.of(mockAccountCluster(CLUSTER_ID, true), mockAccountCluster(11L, true));
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(clusters);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        ApiKeyPairVO upgraded = mockServiceUserKeyPair(1L, "Active key pair", false);
+        ApiKeyPairVO restricted = mockServiceUserKeyPair(2L, String.valueOf(SERVICE_USER_ID), true);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService).deleteApiKey(upgraded);
+        Mockito.verify(accountService, Mockito.never()).deleteApiKey(restricted);
+        // only those names are looked at: a cks-<uuid> pair, or one an operator added, is left
+        Mockito.verify(apiKeyPairDao, Mockito.times(2)).listByUserIdAndName(Mockito.eq(SERVICE_USER_ID), Mockito.anyString());
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsAfterLastClusterIsDestroyedDeletesTheKeyPairNamedAfterTheUser() {
+        Account owner = mockActiveOwner(Account.Type.PROJECT);
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(List.of());
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        ApiKeyPairVO shared = mockServiceUserKeyPair(1L, String.valueOf(SERVICE_USER_ID), false);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService).deleteApiKey(shared);
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsGoesOnWhenADeleteFails() {
+        Account owner = mockActiveOwner(Account.Type.PROJECT);
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(List.of());
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        ApiKeyPairVO upgraded = mockServiceUserKeyPair(1L, "Active key pair", false);
+        ApiKeyPairVO older = mockServiceUserKeyPair(2L, String.valueOf(SERVICE_USER_ID), false);
+        Mockito.doThrow(new CloudRuntimeException("failed")).when(accountService).deleteApiKey(upgraded);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService).deleteApiKey(older);
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsWithoutServiceUserDeletesNothing() {
+        Account owner = mockActiveOwner(Account.Type.PROJECT);
+        Mockito.doReturn(null).when(kubernetesClusterManager).findServiceUserId(owner);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(apiKeyPairDao, Mockito.never()).listByUserIdAndName(Mockito.anyLong(), Mockito.anyString());
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).listAll();
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsOfAnAccountKeepsItWhileAProjectClusterIsNotMigrated() {
+        Account owner = mockActiveOwner(Account.Type.NORMAL);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        mockServiceUserKeyPair(1L, "Active key pair", false);
+        mockAccountOfType(20L, Account.Type.PROJECT);
+        List<KubernetesClusterVO> clusters = List.of(mockAccountCluster(CLUSTER_ID, true), mockCluster(11L, 20L, false));
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(clusters);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        // before 4.19.3 a project cluster got the service user of the account that created it
+        Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsOfAnAccountIgnoresTheClustersOfOtherAccounts() {
+        Account owner = mockActiveOwner(Account.Type.NORMAL);
+        mockAccountOfType(30L, Account.Type.NORMAL);
+        KubernetesClusterVO external = mockCluster(12L, ACCOUNT_ID, false);
+        Mockito.when(external.getClusterType()).thenReturn(KubernetesCluster.ClusterType.ExternalManaged);
+        List<KubernetesClusterVO> clusters = List.of(mockAccountCluster(CLUSTER_ID, true), mockCluster(11L, 30L, false), external);
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(clusters);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        ApiKeyPairVO shared = mockServiceUserKeyPair(1L, "Active key pair", false);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService).deleteApiKey(shared);
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsOfAProjectIgnoresOtherProjectsClusters() {
+        Account owner = mockActiveOwner(Account.Type.PROJECT);
+        List<KubernetesClusterVO> clusters = List.of(mockAccountCluster(CLUSTER_ID, true), mockCluster(11L, 20L, false));
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(clusters);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        ApiKeyPairVO shared = mockServiceUserKeyPair(1L, "Active key pair", false);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService).deleteApiKey(shared);
+        Mockito.verify(accountDao, Mockito.never()).findByIdIncludingRemoved(Mockito.anyLong());
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsOfARemovedAccountDeletesNothing() {
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).findServiceUserId(Mockito.any());
+        Mockito.verify(apiKeyPairDao, Mockito.never()).listByUserIdAndName(Mockito.anyLong(), Mockito.anyString());
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).listAll();
+        Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsOfAnAccountKeepsItWhileAClusterOfARemovedAccountIsNotMigrated() {
+        Account owner = mockActiveOwner(Account.Type.NORMAL);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+        mockServiceUserKeyPair(1L, "Active key pair", false);
+        AccountVO removed = Mockito.mock(AccountVO.class);
+        Mockito.when(removed.getRemoved()).thenReturn(new Date());
+        Mockito.when(accountDao.findByIdIncludingRemoved(30L)).thenReturn(removed);
+        List<KubernetesClusterVO> clusters = List.of(mockAccountCluster(CLUSTER_ID, true), mockCluster(11L, 30L, false));
+        Mockito.when(kubernetesClusterDao.listAll()).thenReturn(clusters);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        // older versions gave the clusters of a removed account the service user of the caller
+        Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsWithoutASharedKeyPairDoesNotLookAtTheClusters() {
+        Account owner = mockActiveOwner(Account.Type.NORMAL);
+        Mockito.doReturn(SERVICE_USER_ID).when(kubernetesClusterManager).findServiceUserId(owner);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).listAll();
+    }
+
+    @Test
+    public void testRetireSharedKeyPairsOnlyLogsAFailure() {
+        Mockito.doThrow(new NullPointerException()).when(kubernetesClusterManager).listUnusedSharedKeyPairs(ACCOUNT_ID);
+
+        kubernetesClusterManager.retireSharedKeyPairs(ACCOUNT_ID);
+
+        Mockito.verify(accountService, Mockito.never()).deleteApiKey(Mockito.any(ApiKeyPair.class));
+    }
+
+    private Account mockOwner(Account.Type type, String name) {
+        Account owner = Mockito.mock(Account.class);
+        Mockito.when(owner.getType()).thenReturn(type);
+        Mockito.lenient().when(owner.getAccountName()).thenReturn(name);
+        Mockito.lenient().when(owner.getId()).thenReturn(ACCOUNT_ID);
+        Mockito.lenient().when(owner.getDomainId()).thenReturn(1L);
+        Mockito.when(accountService.getActiveAccountById(ACCOUNT_ID)).thenReturn(owner);
+        return owner;
+    }
+
+    private UserAccount mockUser(String username, long accountId) {
+        UserAccount user = Mockito.mock(UserAccount.class);
+        Mockito.lenient().when(user.getId()).thenReturn(SERVICE_USER_ID);
+        Mockito.when(user.getAccountId()).thenReturn(accountId);
+        Mockito.when(accountService.getActiveUserAccount(username, 1L)).thenReturn(user);
+        return user;
+    }
+
+    @Test
+    public void testFindServiceUserIdOfProjectDoesNotCreateItsServiceAccount() {
+        Account project = mockOwner(Account.Type.PROJECT, "PrjAcct-p");
+        Mockito.doReturn(null).when(kubernetesClusterManager).getProjectKubernetesAccount(project, false);
+
+        Assert.assertNull(kubernetesClusterManager.findServiceUserId(accountService.getActiveAccountById(ACCOUNT_ID)));
+
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).getProjectKubernetesAccount(project, true);
+    }
+
+    @Test
+    public void testFindServiceUserIdOfProjectIsTheUserOfItsServiceAccount() {
+        Account project = mockOwner(Account.Type.PROJECT, "PrjAcct-p");
+        Mockito.when(serviceAccount.getAccountName()).thenReturn("kubeadmin-284e482c");
+        Mockito.when(serviceAccount.getId()).thenReturn(SERVICE_ACCOUNT_ID);
+        Mockito.when(serviceAccount.getDomainId()).thenReturn(1L);
+        Mockito.doReturn(serviceAccount).when(kubernetesClusterManager).getProjectKubernetesAccount(project, false);
+        mockUser("kubeadmin-284e482c", SERVICE_ACCOUNT_ID);
+
+        Assert.assertEquals(Long.valueOf(SERVICE_USER_ID), kubernetesClusterManager.findServiceUserId(accountService.getActiveAccountById(ACCOUNT_ID)));
+    }
+
+    @Test
+    public void testFindServiceUserIdFindsTheKubeadminUserOfTheAccount() {
+        mockOwner(Account.Type.NORMAL, "dev");
+        mockUser("dev-kubeadmin", ACCOUNT_ID);
+
+        Assert.assertEquals(Long.valueOf(SERVICE_USER_ID), kubernetesClusterManager.findServiceUserId(accountService.getActiveAccountById(ACCOUNT_ID)));
+    }
+
+    @Test
+    public void testFindServiceUserIdIgnoresAUserOfThatNameInAnotherAccount() {
+        mockOwner(Account.Type.NORMAL, "dev");
+        mockUser("dev-kubeadmin", 99L);
+
+        Assert.assertNull(kubernetesClusterManager.findServiceUserId(accountService.getActiveAccountById(ACCOUNT_ID)));
+    }
+
+    @Test
+    public void testFindServiceUserIdOfAnAccountNamedLikeAProjectServiceAccountIsNotItsOwnUser() {
+        mockOwner(Account.Type.NORMAL, "kubeadmin-ops");
+
+        Assert.assertNull(kubernetesClusterManager.findServiceUserId(accountService.getActiveAccountById(ACCOUNT_ID)));
+
+        Mockito.verify(accountService).getActiveUserAccount("kubeadmin-ops-kubeadmin", 1L);
+    }
+
 }
