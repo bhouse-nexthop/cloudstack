@@ -207,6 +207,7 @@ import com.cloud.kubernetes.cluster.migrations.ExternalCloudProviderMigration;
 import com.cloud.kubernetes.cluster.migrations.HeadlampMigration;
 import com.cloud.kubernetes.cluster.migrations.KubernetesClusterMigration;
 import com.cloud.kubernetes.cluster.migrations.NodeTypeSettingsMigration;
+import com.cloud.kubernetes.cluster.migrations.PinnedAddonsMigration;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
@@ -3662,7 +3663,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      */
     protected List<KubernetesClusterMigration> createMigrations() {
         return List.of(new NodeTypeSettingsMigration(this), new DynamicScalingMigration(this), new HeadlampMigration(this),
-                new DeleteForeverJoinTokenMigration(this), new ExternalCloudProviderMigration(this));
+                new DeleteForeverJoinTokenMigration(this), new ExternalCloudProviderMigration(this), new PinnedAddonsMigration(this));
     }
 
     public synchronized List<KubernetesClusterMigration> getMigrations() {
