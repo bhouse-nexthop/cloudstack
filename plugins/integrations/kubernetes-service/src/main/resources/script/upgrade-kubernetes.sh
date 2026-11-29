@@ -45,6 +45,22 @@ if [[ "$PATH" != *:/usr/sbin && "$PATH" != *:/usr/sbin:* ]]; then
   export PATH=$PATH:/usr/sbin
 fi
 
+# Restarting containerd and kubelet can restart the API server: retry while it is down or refuses requests
+APPLY_ATTEMPT_TIMEOUT=90
+APPLY_RETRY_TIMEOUT=180
+APPLY_RETRY_SLEEP=10
+apply_manifest() {
+  local deadline=$((SECONDS + APPLY_RETRY_TIMEOUT))
+  until timeout -k 10 ${APPLY_ATTEMPT_TIMEOUT} /opt/bin/kubectl apply -f "$1"; do
+    if [ $((SECONDS + APPLY_RETRY_SLEEP)) -ge $deadline ]; then
+      echo "ERROR: Unable to apply $1"
+      return 1
+    fi
+    echo "Unable to apply $1, retrying in ${APPLY_RETRY_SLEEP} seconds"
+    sleep ${APPLY_RETRY_SLEEP}
+  done
+}
+
 ISO_MOUNT_DIR=/mnt/k8sdisk
 BINARIES_DIR=${ISO_MOUNT_DIR}/
 
@@ -170,12 +186,12 @@ if [ -d "$BINARIES_DIR" ]; then
 
   if [ "${IS_MAIN_CONTROL}" == 'true' ]; then
     if [[ ${EXTERNAL_CNI} == true ]]; then
-      /opt/bin/kubectl apply -f ${BINARIES_DIR}/network.yaml
+      apply_manifest ${BINARIES_DIR}/network.yaml
     fi
     if [ -f "${BINARIES_DIR}/headlamp.yaml" ]; then
-      /opt/bin/kubectl apply -f ${BINARIES_DIR}/headlamp.yaml
+      apply_manifest ${BINARIES_DIR}/headlamp.yaml
     elif [ -f "${BINARIES_DIR}/dashboard.yaml" ]; then
-      /opt/bin/kubectl apply -f ${BINARIES_DIR}/dashboard.yaml
+      apply_manifest ${BINARIES_DIR}/dashboard.yaml
     else
       echo "Warning: No dashboard YAML found in ISO (neither headlamp.yaml nor dashboard.yaml)"
     fi
