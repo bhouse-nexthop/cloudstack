@@ -62,6 +62,9 @@ import com.cloud.dc.dao.DataCenterDao;
 import com.cloud.dc.dao.HostPodDao;
 import com.cloud.deploy.DeploymentPlanner;
 import com.cloud.deploy.HAPlanner;
+import com.cloud.event.ActionEventUtils;
+import com.cloud.event.EventTypes;
+import com.cloud.event.EventVO;
 import com.cloud.exception.AgentUnavailableException;
 import com.cloud.exception.ConcurrentOperationException;
 import com.cloud.exception.InsufficientCapacityException;
@@ -77,6 +80,7 @@ import com.cloud.host.dao.HostDao;
 import com.cloud.hypervisor.Hypervisor.HypervisorType;
 import com.cloud.network.VpcVirtualNetworkApplianceService;
 import com.cloud.resource.ResourceManager;
+import com.cloud.resource.ResourceState;
 import com.cloud.server.ManagementServer;
 import com.cloud.service.dao.ServiceOfferingDao;
 import com.cloud.storage.Storage.StoragePoolType;
@@ -87,6 +91,7 @@ import com.cloud.storage.dao.GuestOSDao;
 import com.cloud.storage.dao.VolumeDao;
 import com.cloud.storage.secondary.SecondaryStorageVmManager;
 import com.cloud.user.AccountManager;
+import com.cloud.user.User;
 import com.cloud.utils.component.ManagerBase;
 import com.cloud.utils.concurrency.NamedThreadFactory;
 import com.cloud.utils.exception.CloudRuntimeException;
@@ -907,6 +912,7 @@ public class HighAvailabilityManagerImpl extends ManagerBase implements Configur
             return null;
         }
 
+        VirtualMachine.State stateBefore = vm.getState();
         try {
             work.setStep(Step.Migrating);
             _haDao.update(work.getId(), work);
@@ -920,7 +926,33 @@ public class HighAvailabilityManagerImpl extends ManagerBase implements Configur
             return (System.currentTimeMillis() >> 10) + _migrateRetryInterval;
         } catch (Exception e) {
             logger.warn("Migration attempt: Unexpected exception occurred when attempting migration of {} {}", vm, e.getMessage());
+            recordIfStoppedByHostMaintenance(work, stateBefore);
             throw e;
+        }
+    }
+
+    protected void recordIfStoppedByHostMaintenance(HaWorkVO work, VirtualMachine.State stateBefore) {
+        if (!VirtualMachine.State.Running.equals(stateBefore) && !VirtualMachine.State.Migrating.equals(stateBefore)) {
+            return;
+        }
+        try {
+            VMInstanceVO vm = _instanceDao.findById(work.getInstanceId());
+            if (vm == null || !VirtualMachine.State.Stopped.equals(vm.getState())) {
+                return;
+            }
+            HostVO host = _hostDao.findByIdIncludingRemoved(work.getHostId());
+            if (!ReasonType.HostMaintenance.equals(work.getReasonType())
+                    && (host == null || !ResourceState.isMaintenanceState(host.getResourceState()))) {
+                return;
+            }
+            String msg = String.format("VM %s (%s) was stopped by host maintenance", vm.getHostName(), vm.getUuid());
+            String alertMsg = String.format("%s of host %s", msg, host != null ? host.getName() : "id " + work.getHostId());
+            logger.warn(alertMsg);
+            sendVMAlert(vm, alertMsg);
+            ActionEventUtils.onCompletedActionEvent(User.UID_SYSTEM, vm.getAccountId(), EventVO.LEVEL_WARN, EventTypes.EVENT_VM_STOP, vm.isDisplay(),
+                    msg, vm.getId(), ApiCommandResourceType.VirtualMachine.toString(), 0);
+        } catch (Exception e) {
+            logger.error("Failed to record a host maintenance stop for {}", work, e);
         }
     }
 
@@ -1043,6 +1075,7 @@ public class HighAvailabilityManagerImpl extends ManagerBase implements Configur
 
                 _itMgr.advanceStop(vm.getUuid(), true);
                 logger.info("Stop for {} was successful", vm);
+                recordIfStoppedByHostMaintenance(work, work.getPreviousState());
                 return null;
             } else {
                 assert false : "Who decided there's other steps but didn't modify the guy who does the work?";
