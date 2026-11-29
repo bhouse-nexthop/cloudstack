@@ -224,6 +224,10 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
     @Param(description = "kube-apiserver audit policy of the cluster", since = "24.0.0")
     private String auditPolicy;
 
+    @SerializedName(ApiConstants.API_SERVER_SANS)
+    @Param(description = "The DNS names and IP addresses added to the API server certificate", since = "24.0.0")
+    private List<String> apiServerSans;
+
     @SerializedName(ApiConstants.CLUSTER_TYPE)
     @Param(description = "The type of the cluster")
     private KubernetesCluster.ClusterType clusterType;
@@ -622,6 +626,10 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
 
     public void setAuditPolicy(String auditPolicy) {
         this.auditPolicy = auditPolicy;
+    }
+
+    public void setApiServerSans(List<String> apiServerSans) {
+        this.apiServerSans = apiServerSans;
     }
 
     public void setControlAffinityGroupIds(String controlAffinityGroupIds) {

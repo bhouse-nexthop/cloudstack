@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -175,6 +176,16 @@ public final class KubeadmConfigBuilder {
     public static String build(String kubernetesVersion, String controlNodeIp, String serverIp, int apiServerPort, List<String> etcdEndpoints,
             String token, String tokenTtl, String certificateKey, boolean haSupported,
             Map<String, String> apiServerArgs, boolean auditPolicy, String kubeletConfig) {
+        return build(kubernetesVersion, controlNodeIp, serverIp, apiServerPort, etcdEndpoints, token, tokenTtl, certificateKey, haSupported,
+                apiServerArgs, auditPolicy, kubeletConfig, Collections.emptyList());
+    }
+
+    /**
+     * @param extraCertSans names and addresses added to the API server certificate after controlNodeIp and serverIp
+     */
+    public static String build(String kubernetesVersion, String controlNodeIp, String serverIp, int apiServerPort, List<String> etcdEndpoints,
+            String token, String tokenTtl, String certificateKey, boolean haSupported,
+            Map<String, String> apiServerArgs, boolean auditPolicy, String kubeletConfig, List<String> extraCertSans) {
         boolean externalEtcd = !etcdEndpoints.isEmpty();
         boolean v1beta4;
         try {
@@ -185,7 +196,9 @@ public final class KubeadmConfigBuilder {
         String kubeadmApiVersion = v1beta4 ? "kubeadm.k8s.io/v1beta4" : "kubeadm.k8s.io/v1beta3";
 
         Map<String, Object> apiServer = new LinkedHashMap<>();
-        apiServer.put("certSANs", controlNodeIp.equals(serverIp) ? List.of(serverIp) : List.of(controlNodeIp, serverIp));
+        List<String> certSans = new ArrayList<>(controlNodeIp.equals(serverIp) ? List.of(serverIp) : List.of(controlNodeIp, serverIp));
+        certSans.addAll(extraCertSans);
+        apiServer.put("certSANs", certSans);
         Map<String, String> extraArgs = new LinkedHashMap<>();
         if (auditPolicy) {
             extraArgs.put("audit-policy-file", AUDIT_POLICY_PATH);
