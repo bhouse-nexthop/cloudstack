@@ -45,6 +45,9 @@ import org.apache.cloudstack.context.CallContext;
 import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.lang3.StringUtils;
 
+import com.cloud.exception.InsufficientServerCapacityException;
+import com.cloud.exception.ManagementServerException;
+import com.cloud.exception.ResourceUnavailableException;
 import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
 import com.cloud.kubernetes.cluster.KubernetesClusterService;
@@ -53,6 +56,13 @@ import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
 import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
+import com.cloud.network.Network;
+import com.cloud.network.dao.FirewallRulesCidrsDao;
+import com.cloud.network.dao.LoadBalancerVMMapDao;
+import com.cloud.network.dao.LoadBalancerVMMapVO;
+import com.cloud.network.dao.LoadBalancerVO;
+import com.cloud.network.rules.FirewallRule;
+import com.cloud.network.rules.PortForwardingRuleVO;
 import com.cloud.storage.DiskOfferingVO;
 import com.cloud.storage.LaunchPermissionVO;
 import com.cloud.storage.Snapshot;
@@ -67,8 +77,13 @@ import com.cloud.user.AccountManager;
 import com.cloud.uservm.UserVm;
 import com.cloud.utils.Pair;
 import com.cloud.utils.component.ComponentContext;
+import com.cloud.utils.db.Transaction;
+import com.cloud.utils.db.TransactionCallbackNoReturn;
+import com.cloud.utils.db.TransactionStatus;
 import com.cloud.utils.exception.CloudRuntimeException;
+import com.cloud.utils.net.Ip;
 import com.cloud.utils.net.NetUtils;
+import com.cloud.vm.Nic;
 import com.cloud.vm.UserVmVO;
 import com.cloud.vm.VMInstanceDetailVO;
 import com.cloud.vm.VirtualMachine;
@@ -80,6 +95,9 @@ import com.cloud.vm.snapshot.dao.VMSnapshotDao;
  * Restarts the nodes of a cluster whose service offering, root disk size or affinity groups differ from the settings
  * of their node type, with those settings: the external etcd nodes, then the control nodes, one at a time, then the
  * worker nodes, a batch at a time. A worker node whose template differs is recreated from the template of its type.
+ * A control or etcd node whose template differs, and with surge a worker node whose template differs or a node whose
+ * root disk is larger than the size of its type, is replaced instead, one at a time: a new node is created from the
+ * settings of its type and joins the cluster, then the old one is drained and removed, see {@link #replaceNode}.
  * <p>
  * Each Kubernetes node is annotated with its boot ID before it is drained, unless it was cordoned by someone else. It is
  * then stopped, changed and started, and only taken to be back once it is Ready with another boot ID, as Kubernetes
@@ -92,6 +110,10 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     public static final String BOOT_ID_ANNOTATION = "cloudstack.apache.org/rollout-boot-id";
     /** A detail of a VM that is being recreated, so that a rollout that stopped recreates it again rather than only starting it */
     public static final String RECREATE_DETAIL = "cks.rollout.recreate";
+    /** A detail of a new VM that replaces a node, the id of whose VM it holds, until it takes the place of that node */
+    public static final String REPLACES_DETAIL = "cks.rollout.replaces";
+    /** A detail of a new VM that joined the cluster, after which the node it replaces is moved over to it, so that it is never removed */
+    public static final String JOINED_DETAIL = "cks.rollout.joined";
     protected static final String KUBECTL = "sudo /opt/bin/kubectl ";
     /** One line per node: its name, Ready condition, boot ID, rollout annotation and whether it is cordoned, tab separated */
     protected static final String NODE_STATUSES_COMMAND = KUBECTL + "get nodes -o jsonpath='{range .items[*]}{.metadata.name}{\"\\t\"}"
@@ -124,6 +146,44 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
      */
     protected static final long NOT_READY_TIMEOUT = 300000;
     protected static final int MAX_ERROR_LENGTH = 1024;
+    /**
+     * Uploads the certificates with a key made on the node, which it prints once they are uploaded, so that the key is
+     * in no command that is logged. The configuration of the cluster is for external etcd, and the key goes in an
+     * InitConfiguration, as kubeadm takes no key flag with a configuration.
+     */
+    protected static final String UPLOAD_CERTIFICATES_COMMAND = "f=$(mktemp) && k=$(sudo /opt/bin/kubeadm certs certificate-key) && " + KUBECTL
+            + "-n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > $f"
+            + " && printf '\\n---\\napiVersion: %s\\nkind: InitConfiguration\\ncertificateKey: %s\\n' \"$(sed -n 's/^apiVersion: //p' $f | head -n 1)\" \"$k\" >> $f"
+            + " && sudo /opt/bin/kubeadm init phase upload-certs --upload-certs --config $f > /dev/null && echo \"$k\"; r=$?; rm -f $f; exit $r";
+    protected static final String DELETE_CERTIFICATES_COMMAND = KUBECTL + "-n kube-system delete secret kubeadm-certs --ignore-not-found";
+    protected static final String DELETE_NODE_COMMAND = KUBECTL + "delete node %s --ignore-not-found";
+    protected static final String UNCORDON_COMMAND = KUBECTL + "uncordon %s";
+    protected static final String API_SERVER_READY_COMMAND = KUBECTL + "-n kube-system get pod kube-apiserver-%s -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}'";
+    protected static final String SCALE_DOWN_DISABLED_COMMAND = KUBECTL + "annotate node %s --overwrite cluster-autoscaler.kubernetes.io/scale-down-disabled=true";
+    protected static final String STACKED_ETCDCTL = KUBECTL + "-n kube-system exec etcd-%s -- etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt"
+            + " --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key --endpoints=%s %s";
+    protected static final String ETCDCTL = "sudo /opt/bin/etcdctl --endpoints=%s %s";
+    protected static final String KUBEADM_CONFIG_ETCD_ENDPOINT_COMMAND = KUBECTL + "-n kube-system get cm kubeadm-config -o yaml | sed 's#%s#%s#g' | " + KUBECTL + "replace -f -";
+    protected static final String API_SERVER_ETCD_ENDPOINT_COMMAND = "sudo sed -i 's#%s#%s#g' /etc/kubernetes/manifests/kube-apiserver.yaml";
+    /** Prints ok once the API server of the control node runs with the etcd endpoint and is ready */
+    protected static final String API_SERVER_ETCD_ENDPOINT_CHECK_COMMAND = "pgrep -ax kube-apiserver | grep -qF -- '%s' && curl -sk https://127.0.0.1:6443/readyz";
+    private static final Pattern ETCD_INITIAL_CLUSTER = Pattern.compile("ETCD_INITIAL_CLUSTER=\"([^\"]+)\"");
+    private static final Pattern ETCD_HEALTHY_ENDPOINT = Pattern.compile("^(\\S+) is healthy", Pattern.MULTILINE);
+
+    /** An etcd member as etcdctl member list reports it */
+    protected static class EtcdMember {
+        final String id;
+        final String peerUrls;
+        final String clientUrls;
+        final boolean learner;
+
+        EtcdMember(String id, String peerUrls, String clientUrls, boolean learner) {
+            this.id = id;
+            this.peerUrls = peerUrls;
+            this.clientUrls = clientUrls;
+            this.learner = learner;
+        }
+    }
 
     /** A Kubernetes node as kubectl reports it */
     protected static class NodeStatus {
@@ -137,6 +197,13 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             this.bootId = bootId;
             this.annotation = annotation;
             this.unschedulable = unschedulable;
+        }
+    }
+
+    /** A node that can never be replaced, which is reported rather than failing the rollout */
+    protected static class NodeNotReplacedException extends CloudRuntimeException {
+        NodeNotReplacedException(final String message) {
+            super(message);
         }
     }
 
@@ -161,6 +228,8 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         boolean isoAttached;
         /** Whether this batch saw the node back */
         boolean back;
+        /** The id of the VM of the new node that replaces it, if one was added */
+        Long replacement;
 
         Node(KubernetesClusterVmMapVO vmMap, UserVmVO vm) {
             this.vmMap = vmMap;
@@ -184,7 +253,14 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     @Inject
     protected AccountManager accountManager;
 
+    @Inject
+    protected LoadBalancerVMMapDao loadBalancerVMMapDao;
+    @Inject
+    protected FirewallRulesCidrsDao firewallRulesCidrsDao;
+
     protected final int maxUnavailable;
+    /** Whether worker nodes whose template differs, and nodes whose root disk is larger than the size of their type, are replaced with new nodes */
+    protected boolean surge;
     private boolean begun;
     /** The SSH address of the control node kubectl runs on */
     protected Pair<String, Integer> kubectlAddress;
@@ -203,6 +279,10 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
                                                 final KubernetesClusterManagerImpl clusterManager) {
         super(kubernetesCluster, clusterManager);
         this.maxUnavailable = maxUnavailable;
+    }
+
+    public void setSurge(final boolean surge) {
+        this.surge = surge;
     }
 
     // pure decisions
@@ -229,6 +309,19 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     /** Whether the nodes of a type can be restarted one at a time, with the others keeping the cluster running */
     public static boolean canRestartOneAtATime(final KubernetesClusterNodeType type, final int members, final boolean etcdOnOwnNodes) {
         return type == WORKER || members - 1 >= healthyOthersNeeded(type, members, etcdOnOwnNodes);
+    }
+
+    /**
+     * Why the nodes of a type can not be replaced with new ones, or null if they can: nodes behind an external load
+     * balancer, which CloudStack does not manage and which has no SSH port for etcd nodes, and the only control or
+     * etcd node, as the rollout runs kubectl or etcdctl on another
+     */
+    public static String getReplaceRefusal(final KubernetesClusterNodeType type, final int members, final boolean externalLoadBalancer) {
+        if (externalLoadBalancer) {
+            return type == ETCD ? "they can not be reached over SSH behind the external load balancer"
+                    : "the external load balancer, which CloudStack does not manage, would have to send to the new ones";
+        }
+        return type != WORKER && members < 2 ? String.format("the cluster has no other %s node to work from while one is replaced", type.name().toLowerCase()) : null;
     }
 
     /** Whether a node is Ready since a boot other than the one it had before its restart */
@@ -259,6 +352,19 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
                     StringUtils.trimToNull(fields[3]), "true".equals(fields[4].trim())));
         }
         return statuses;
+    }
+
+    /** Reads the output of etcdctl member list: one member a line, its id, status, name, peer URLs, client URLs and whether it is a learner */
+    public static List<EtcdMember> parseEtcdMembers(final String output) {
+        List<EtcdMember> members = new ArrayList<>();
+        for (String line : StringUtils.defaultString(output).split("\\R")) {
+            // the fields are separated by a comma and a space, the URLs of a field by a comma alone
+            String[] fields = line.trim().split(", ", -1);
+            if (fields.length == 6 && fields[0].matches("[0-9a-f]+")) {
+                members.add(new EtcdMember(fields[0], fields[3], fields[4], "true".equals(fields[5])));
+            }
+        }
+        return members;
     }
 
     // the rollout
@@ -314,8 +420,8 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         final String summary = problems.isEmpty() ? null : String.join("; ", problems);
         release(summary);
         if (error != null) {
-            throw new CloudRuntimeException(String.format("The rollout of Kubernetes cluster %s stopped: %s. Call updateKubernetesCluster with rollout=true " +
-                    "to resume it", kubernetesCluster.getName(), summary));
+            throw new CloudRuntimeException(String.format("The rollout of Kubernetes cluster %s stopped: %s. Call updateKubernetesCluster with rollout=true%s " +
+                    "to resume it", kubernetesCluster.getName(), summary, surge ? " and surge=true" : ""));
         }
         logger.info("Rollout of Kubernetes cluster {} completed{}", kubernetesCluster, summary == null ? "" : ", but " + summary);
         return true;
@@ -326,10 +432,36 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
      * types added to skipped
      */
     protected String rollNodes(final List<String> skipped) {
+        finishReplacements();
         for (KubernetesClusterNodeType type : NODE_TYPE_ORDER) {
             resolveKubectlAddress(Set.of());
             List<Node> nodes = selectNodes(type, getNodeStatuses());
-            int members = countManagedNodes(type);
+            // the new nodes of replacements that did not finish are not counted
+            int members = countManagedNodes(type) - (int) nodes.stream().filter(node -> node.replacement != null).count();
+            List<Node> replaced = nodes.stream().filter(this::isReplaceNeeded).collect(Collectors.toList());
+            nodes.removeAll(replaced);
+            String refusal = replaced.isEmpty() ? null : getReplaceRefusal(type, members, manager.hasExternalLoadBalancer(kubernetesCluster.getId()));
+            if (refusal != null) {
+                String reason = String.format("the %d %s node(s) were not replaced, as %s", replaced.size(), type.name().toLowerCase(), refusal);
+                logger.warn("Not replacing the {} nodes of Kubernetes cluster {}: {}", type.name().toLowerCase(), kubernetesCluster, reason);
+                skipped.add(reason);
+                replaced.clear();
+            }
+            for (Node node : replaced) {
+                if (type == CONTROL && Objects.equals(publicIpAddress, getNodeIp(node.vm))) {
+                    // a control node of a cluster on a shared network, whose address the cluster and its nodes use
+                    skipped.add(String.format("control node %s was not replaced, as the address of the cluster is its own", getNodeName(node.vm)));
+                    continue;
+                }
+                if (isCancelRequested()) {
+                    return "it was cancelled";
+                }
+                try {
+                    replaceNode(node);
+                } catch (NodeNotReplacedException e) {
+                    skipped.add(e.getMessage());
+                }
+            }
             if (!nodes.isEmpty() && !canRestartOneAtATime(type, members, isEtcdOnOwnNodes())) {
                 // the others are left to roll; this one can never be, so it is reported rather than retried
                 String reason = String.format("the %d %s node(s) were not restarted, as a cluster with %d of them can not keep running without one",
@@ -361,14 +493,16 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     }
 
     /**
-     * The nodes of the type to restart: those that differ from the settings of their type, are stopped, or carry the
-     * annotation or recreate detail of a rollout that did not finish with them, which go first. External nodes are left out.
+     * The nodes of the type to restart or replace: those that differ from the settings of their type, or have a larger
+     * root disk with surge, are stopped, or carry the annotation, recreate detail or new node of a rollout that did not
+     * finish with them, which go first. External nodes, and the new nodes that replace others, are left out.
      */
     protected List<Node> selectNodes(final KubernetesClusterNodeType type, final Map<String, NodeStatus> statuses) {
         List<Node> nodes = new ArrayList<>();
         Set<Long> unfinished = new HashSet<>();
+        Map<Long, Long> replacements = getReplacements();
         for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
-            if (vmMap.isExternalNode() || KubernetesClusterUtil.getNodeType(vmMap) != type) {
+            if (vmMap.isExternalNode() || KubernetesClusterUtil.getNodeType(vmMap) != type || replacements.containsValue(vmMap.getVmId())) {
                 continue;
             }
             UserVmVO vm = userVmDao.findById(vmMap.getVmId());
@@ -378,12 +512,14 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             NodeStatus status = type == ETCD ? null : statuses.get(getNodeName(vm));
             boolean stopped = !VirtualMachine.State.Running.equals(vm.getState());
             boolean recreating = type == WORKER && vmInstanceDetailsDao.findDetail(vm.getId(), RECREATE_DETAIL) != null;
-            if (stopped || recreating || status != null && status.annotation != null) {
+            if (stopped || recreating || replacements.containsKey(vm.getId()) || status != null && status.annotation != null) {
                 unfinished.add(vm.getId());
-            } else if (manager.getNodeOutOfDateReason(kubernetesCluster, vmMap, vm) == null) {
+            } else if (manager.getNodeOutOfDateReason(kubernetesCluster, vmMap, vm) == null && !(surge && isRootDiskShrinkNeeded(vm, type))) {
                 continue;
             }
-            nodes.add(new Node(vmMap, vm));
+            Node node = new Node(vmMap, vm);
+            node.replacement = replacements.get(vm.getId());
+            nodes.add(node);
         }
         nodes.sort(Comparator.comparing(node -> !unfinished.contains(node.vm.getId())));
         return nodes;
@@ -579,6 +715,640 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             return oldSizeGb;
         }
         return Math.max(oldSizeGb, Math.max(KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, node.type), toGb(template.getSize())));
+    }
+
+    // replacement
+
+    /**
+     * Whether a node is replaced with a new one rather than restarted: one whose new node was added by a rollout that
+     * did not finish with it, a control or etcd node whose template differs from that of its type, and with surge, a
+     * worker node whose template differs or a node whose root disk is larger than the size of its type
+     */
+    protected boolean isReplaceNeeded(final Node node) {
+        if (node.replacement != null) {
+            return true;
+        }
+        if (node.type == WORKER && vmInstanceDetailsDao.findDetail(node.vm.getId(), RECREATE_DETAIL) != null) {
+            return false;
+        }
+        Long templateId = manager.getNodeTypeTemplateId(kubernetesCluster, node.type);
+        boolean templateDiffers = templateId != null && templateId != node.vm.getTemplateId();
+        return templateDiffers && (node.type != WORKER || surge) || surge && isRootDiskShrinkNeeded(node.vm, node.type);
+    }
+
+    /** Whether the root disk of a VM is larger than the size of its node type, and than the template it would be replaced from */
+    protected boolean isRootDiskShrinkNeeded(final UserVm vm, final KubernetesClusterNodeType type) {
+        long sizeGb = KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, type);
+        List<VolumeVO> roots = sizeGb > 0 ? volumeDao.findByInstanceAndType(vm.getId(), Volume.Type.ROOT) : List.of();
+        if (roots.isEmpty() || roots.get(0).getSize() == null) {
+            return false;
+        }
+        Long typeTemplateId = manager.getNodeTypeTemplateId(kubernetesCluster, type);
+        return isRootDiskLarger(roots.get(0).getSize(), sizeGb, templateDao.findById(typeTemplateId != null ? typeTemplateId : vm.getTemplateId()));
+    }
+
+    /** Whether a root disk is larger than the size of its node type, and than the template a new node would have */
+    public static boolean isRootDiskLarger(final Long size, final long sizeGb, final VMTemplateVO template) {
+        return sizeGb > 0 && size != null && size > (Math.max(sizeGb, template == null ? 0 : toGb(template.getSize())) << 30);
+    }
+
+    /** The VM of each node a new node replaces, mapped to the VM of the new node, for the replacements that have not finished */
+    protected Map<Long, Long> getReplacements() {
+        Map<Long, Long> replacements = new HashMap<>();
+        for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
+            VMInstanceDetailVO replaces = vmInstanceDetailsDao.findDetail(vmMap.getVmId(), REPLACES_DETAIL);
+            if (replaces != null && kubernetesClusterVmMapDao.findByVmId(Long.parseLong(replaces.getValue())) != null) {
+                replacements.put(Long.parseLong(replaces.getValue()), vmMap.getVmId());
+            }
+        }
+        return replacements;
+    }
+
+    /**
+     * Replaces a node with a new one, created from the settings of its type, which joins the cluster before the node
+     * is drained and removed. The new node takes the place of the old one in the cluster, and its port forwarding
+     * rules, so that the addresses the nodes are reached on stay the same. A new node that has not joined when a
+     * rollout resumes is removed and added again; every step after the join can be run again.
+     */
+    protected void replaceNode(final Node node) {
+        final long deadline = System.currentTimeMillis() + getNodeTimeout() * 1000;
+        final Set<Long> exempt = node.replacement == null ? Set.of(node.vm.getId()) : Set.of(node.vm.getId(), node.replacement);
+        logger.info("Replacing {} node {} of Kubernetes cluster {} with a new node", node.type.name().toLowerCase(), getNodeName(node.vm), kubernetesCluster);
+        resolveKubectlAddress(exempt);
+        String unhealthy = getUnhealthyReason(exempt, getNodeStatuses());
+        if (unhealthy != null) {
+            throw new CloudRuntimeException(String.format("the cluster is not healthy: %s", unhealthy));
+        }
+        UserVmVO replacement = node.replacement == null ? null : userVmDao.findById(node.replacement);
+        if (replacement != null && vmInstanceDetailsDao.findDetail(replacement.getId(), JOINED_DETAIL) != null) {
+            // what was moved over to it already stays: it is waited for, never removed
+            waitUntilReplacementJoined(node, replacement, deadline);
+        } else {
+            if (node.replacement != null) {
+                logger.info("The new node that replaces node {} of Kubernetes cluster {} did not join, adding it again", getNodeName(node.vm), kubernetesCluster);
+                removeReplacement(node, node.replacement, null);
+            }
+            replacement = addReplacement(node, deadline);
+        }
+        // the drain and the moves have the time a node has, however long the new one took to join
+        removeReplaced(node, replacement, System.currentTimeMillis() + getNodeTimeout() * 1000);
+        resolveNodeSshAddresses();
+    }
+
+    /**
+     * Refuses to add a node that could not join or take the place of the old one: one whose template or binaries ISO
+     * is not ready, for a node that can not be removed, while etcd is not healthy, or for which no host has room,
+     * after its affinity groups. Returns the template.
+     */
+    protected VMTemplateVO checkReplaceable(final Node node) {
+        final String name = getNodeName(node.vm);
+        final VMTemplateVO template = templateDao.findById(getRecreateTemplateId(node));
+        if (template == null || !isReadyInZone(template)) {
+            throw new CloudRuntimeException(String.format("the template to replace node %s from is not active and ready in the zone", name));
+        }
+        final long sizeGb = KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, node.type);
+        if (sizeGb > 0 && toGb(template.getSize()) > sizeGb) {
+            throw new NodeNotReplacedException(String.format("node %s was not replaced, as its template is larger than the root disk size of its type, %d GB", name, sizeGb));
+        }
+        final KubernetesSupportedVersion version = kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId());
+        final VMTemplateVO iso = version == null ? null : templateDao.findById(version.getIsoId());
+        if (iso == null || !isReadyInZone(iso)) {
+            throw new CloudRuntimeException(String.format("the binaries ISO of the Kubernetes version of cluster %s is not active and ready in the zone",
+                    kubernetesCluster.getName()));
+        }
+        if (node.vm.isDeleteProtection() || volumeDao.findByInstanceAndType(node.vm.getId(), Volume.Type.ROOT).stream().anyMatch(VolumeVO::isDeleteProtection)) {
+            throw new CloudRuntimeException(String.format("node %s or its root disk has delete protection, so it can not be removed once replaced", name));
+        }
+        if (isEtcdMember(node.type)) {
+            checkEtcdHealthy(getNodeIp(node.vm));
+        }
+        try {
+            plan(1, dataCenterDao.findById(kubernetesCluster.getZoneId()), getServiceOfferingForNodeTypeOnCluster(node.type, kubernetesCluster),
+                    kubernetesCluster.getDomainId(), kubernetesCluster.getAccountId(), template.getHypervisorType(), template.getArch(), node.type);
+        } catch (InsufficientServerCapacityException e) {
+            throw new CloudRuntimeException(String.format("there is no room for a new %s node to replace %s: %s", node.type.name().toLowerCase(), name, e.getMessage()), e);
+        }
+        return template;
+    }
+
+    /**
+     * Adds the new node that replaces a node and waits for it to join: a Kubernetes node with a join token of its own,
+     * and a control node with the cluster certificates uploaded for it, or an etcd node as a learner of the etcd
+     * cluster, promoted once it caught up. A new node that does not join is removed.
+     */
+    protected UserVmVO addReplacement(final Node node, final long deadline) {
+        final VMTemplateVO template = checkReplaceable(node);
+        String certificateKey = null;
+        String etcdIp = null;
+        Long replacementId = null;
+        try {
+            String joinIp = null;
+            String etcdName = null;
+            String initialCluster = null;
+            if (node.isKubernetesNode()) {
+                createRecreateJoinToken();
+                if (node.type == CONTROL && Objects.equals(recreateJoinIp, getNodeIp(node.vm))) {
+                    throw new NodeNotReplacedException(String.format("control node %s was not replaced, as it is the control plane endpoint of the cluster",
+                            getNodeName(node.vm)));
+                }
+                joinIp = recreateJoinIp != null ? recreateJoinIp : publicIpAddress;
+                if (node.type == CONTROL) {
+                    certificateKey = uploadCertificates();
+                }
+            } else {
+                etcdIp = ipAddressManager.acquireGuestIpAddress(networkDao.findById(kubernetesCluster.getNetworkId()), null);
+                if (etcdIp == null) {
+                    throw new CloudRuntimeException(String.format("no free address is left in the network of Kubernetes cluster %s", kubernetesCluster.getName()));
+                }
+                // a learner is only left by a replacement whose removal failed, and etcd takes one at a time
+                for (EtcdMember member : getEtcdMembers(null)) {
+                    if (member.learner && runEtcdctl(null, "member remove " + member.id, null) == null) {
+                        throw new CloudRuntimeException(String.format("unable to remove the etcd learner %s a replacement left", member.peerUrls));
+                    }
+                }
+                etcdName = String.format("%s-%s", getEtcdNodeNameForCluster(), Long.toHexString(System.currentTimeMillis()));
+                initialCluster = addEtcdLearner(etcdName, etcdIp);
+            }
+            Node added = createReplacementVm(node, template, joinIp, etcdIp, etcdName);
+            replacementId = added.vm.getId();
+            prepareReplacementVm(added, certificateKey, initialCluster);
+            startVm(added);
+            waitUntilReplacementJoined(node, added.vm, deadline);
+            vmInstanceDetailsDao.addDetail(added.vm.getId(), JOINED_DETAIL, "true", false);
+            return added.vm;
+        } catch (RuntimeException e) {
+            try {
+                removeReplacement(node, replacementId, etcdIp);
+            } catch (RuntimeException removeError) {
+                e.addSuppressed(removeError);
+            }
+            throw e;
+        } finally {
+            deleteRecreateJoinToken();
+            if (certificateKey != null && runKubectl(DELETE_CERTIFICATES_COMMAND) == null) {
+                logger.warn("Unable to delete the certificates uploaded for the new control node of Kubernetes cluster {}, they expire on their own", kubernetesCluster);
+            }
+        }
+    }
+
+    /** Uploads the cluster certificates for a new control node to fetch, encrypted with a new key, which it returns */
+    protected String uploadCertificates() {
+        final String certificateKey = StringUtils.trimToEmpty(runKubectl(UPLOAD_CERTIFICATES_COMMAND));
+        if (!certificateKey.matches("[0-9a-f]{64}")) {
+            throw new CloudRuntimeException(String.format("unable to upload the certificates of Kubernetes cluster %s for a new control node", kubernetesCluster.getName()));
+        }
+        return certificateKey;
+    }
+
+    /** Adds an etcd member as a learner; returns the initial cluster it is to start with */
+    protected String addEtcdLearner(final String name, final String ip) {
+        String output = runEtcdctl(null, String.format("member add %s --peer-urls=http://%s:%d --learner", name, ip, ETCD_NODE_PEER_COMM_PORT), null);
+        Matcher initialCluster = output == null ? null : ETCD_INITIAL_CLUSTER.matcher(output);
+        if (initialCluster == null || !initialCluster.find()) {
+            throw new CloudRuntimeException(String.format("unable to add an etcd member for a new etcd node of Kubernetes cluster %s", kubernetesCluster.getName()));
+        }
+        return initialCluster.group(1);
+    }
+
+    /** Creates the VM of the new node that replaces a node, with the settings of its type, and records it in the cluster with the id of the VM it replaces */
+    protected Node createReplacementVm(final Node node, final VMTemplateVO template, final String joinIp, final String etcdIp, final String etcdName) {
+        final long ownerId = kubernetesCluster.getAccountId();
+        // as for new nodes, the owner is only let use the system VM template while the node is deployed from it
+        final boolean grant = isSystemTemplate(template) && !template.isPublicTemplate() && template.getAccountId() != ownerId
+                && launchPermissionDao.findByTemplateAndAccount(template.getId(), ownerId) == null;
+        UserVm vm;
+        try {
+            if (grant) {
+                launchPermissionDao.persist(new LaunchPermissionVO(template.getId(), ownerId));
+            }
+            vm = createNodeVm(node.type, template, joinIp, etcdIp, etcdName);
+        } catch (CloudRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new CloudRuntimeException(String.format("unable to create a new node to replace node %s: %s", getNodeName(node.vm),
+                    StringUtils.defaultIfEmpty(e.getMessage(), e.getClass().getSimpleName())), e);
+        } finally {
+            if (grant) {
+                launchPermissionDao.removePermissions(template.getId(), List.of(ownerId));
+            }
+        }
+        KubernetesClusterVmMapVO vmMap;
+        try {
+            vmInstanceDetailsDao.addDetail(vm.getId(), REPLACES_DETAIL, String.valueOf(node.vm.getId()), false);
+            vmMap = addKubernetesClusterVm(kubernetesCluster.getId(), vm.getId(), node.type == CONTROL, false, node.type == ETCD, node.type == ETCD);
+        } catch (RuntimeException e) {
+            // nothing records the VM yet for another rollout to find
+            try {
+                destroyNodeVm(userVmDao.findById(vm.getId()));
+            } catch (RuntimeException destroyError) {
+                e.addSuppressed(destroyError);
+            }
+            throw e;
+        }
+        logger.info("Created VM {} to replace node {} of Kubernetes cluster {}", vm, getNodeName(node.vm), kubernetesCluster);
+        return new Node(vmMap, userVmDao.findById(vm.getId()));
+    }
+
+    /**
+     * Readies the VM of a new node to start: its root disk, and user data that joins it with the join token, CA hash and
+     * certificate key, or starts its etcd member in the existing etcd cluster, and the binaries ISO to install from
+     */
+    protected void prepareReplacementVm(final Node added, final String certificateKey, final String initialCluster) {
+        updateLoginUserDetails(List.of(added.vm.getId()));
+        if (KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, added.type) > 0) {
+            try {
+                resizeNodeVolume(added.vm, added.type);
+            } catch (ManagementServerException e) {
+                throw new CloudRuntimeException(String.format("unable to resize the root disk of new node %s: %s", getNodeName(added.vm), e.getMessage()), e);
+            }
+        }
+        if (added.isKubernetesNode()) {
+            setUserData(added, getReplacementUserData(added.vm, recreateJoin.first(), recreateJoin.second(), certificateKey));
+        } else {
+            setUserData(added, getReplacementEtcdUserData(added.vm, initialCluster));
+        }
+        attachBinariesIso(added, kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId()));
+    }
+
+    /** Creates the VM of a new node of the type from the template, as the cluster creates those of its nodes */
+    protected UserVm createNodeVm(final KubernetesClusterNodeType type, final VMTemplateVO template, final String joinIp, final String etcdIp,
+                                  final String etcdName) throws Exception {
+        final Long domainId = kubernetesCluster.getDomainId();
+        final Long accountId = kubernetesCluster.getAccountId();
+        UserVm vm;
+        CallContext vmContext = CallContext.register(CallContext.current(), ApiCommandResourceType.VirtualMachine);
+        try {
+            if (type == WORKER) {
+                workerNodeTemplate = template;
+                vm = createKubernetesNode(joinIp, domainId, accountId);
+            } else {
+                KubernetesClusterStartWorker creator = createNodeCreator();
+                if (type == CONTROL) {
+                    creator.controlNodeTemplate = template;
+                    vm = creator.createKubernetesAdditionalControlNode(joinIp, 0, domainId, accountId);
+                } else {
+                    creator.etcdTemplate = template;
+                    vm = creator.createEtcdNode(List.of(new Network.IpAddresses(etcdIp, null)), List.of(etcdName), 0, domainId, accountId);
+                }
+            }
+            vmContext.setEventResourceId(vm.getId());
+        } finally {
+            CallContext.unregister();
+        }
+        return vm;
+    }
+
+    protected KubernetesClusterStartWorker createNodeCreator() {
+        KubernetesClusterStartWorker creator = ComponentContext.inject(new KubernetesClusterStartWorker(kubernetesCluster, manager));
+        creator.init();
+        return creator;
+    }
+
+    /** The user data of a new Kubernetes node, base64 encoded, with its kubeadm join given a token, the CA hash to pin and, for a control node, the certificate key */
+    protected static String getReplacementUserData(final UserVm vm, final String token, final String caCertHash, final String certificateKey) {
+        String userData = StringUtils.defaultString(decodeUserData(vm))
+                .replaceAll("(kubeadm join \\S+ --token )\\S+", "$1" + Matcher.quoteReplacement(token))
+                .replaceAll("--discovery-token-unsafe-skip-ca-verification|--discovery-token-ca-cert-hash \\S+",
+                        Matcher.quoteReplacement("--discovery-token-ca-cert-hash " + caCertHash));
+        if (certificateKey != null) {
+            userData = userData.replaceAll("--certificate-key \\S+", "--certificate-key " + certificateKey);
+        }
+        return Base64.encodeBase64String(userData.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The user data of a new etcd node, base64 encoded, starting its member in the existing etcd cluster */
+    protected static String getReplacementEtcdUserData(final UserVm vm, final String initialCluster) {
+        String userData = StringUtils.defaultString(decodeUserData(vm))
+                .replaceAll("--initial-cluster \\S+", "--initial-cluster " + Matcher.quoteReplacement(initialCluster))
+                .replace("--initial-cluster-state new", "--initial-cluster-state existing");
+        return Base64.encodeBase64String(userData.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Waits for a new node to join: a Kubernetes node to be Ready, with the API server and, if it holds etcd, its etcd
+     * member healthy for a control node, or the etcd member of an etcd node to be promoted and healthy
+     */
+    protected void waitUntilReplacementJoined(final Node node, final UserVmVO replacement, final long deadline) {
+        final String name = getNodeName(replacement);
+        if (node.type == ETCD) {
+            final String ip = getNodeIp(replacement);
+            if (!pollUntil(deadline, () -> holdsQuietly(() -> promoteEtcdLearner(ip)))) {
+                throw new CloudRuntimeException(String.format("the etcd member of new node %s did not catch up with the etcd cluster", name));
+            }
+        }
+        if (!pollUntil(deadline, () -> holdsQuietly(() -> isReplacementJoined(node, replacement)))) {
+            throw new CloudRuntimeException(String.format("new node %s did not join the cluster", name));
+        }
+        if (node.type == CONTROL && runKubectl(String.format(SCALE_DOWN_DISABLED_COMMAND, name)) == null) {
+            logger.warn("Unable to keep the cluster autoscaler from scaling down new control node {} of Kubernetes cluster {}", name, kubernetesCluster);
+        }
+    }
+
+    /** Whether a condition holds, taking one that can not be checked, as while the API server restarts, not to */
+    protected boolean holdsQuietly(final BooleanSupplier condition) {
+        try {
+            return condition.getAsBoolean();
+        } catch (CloudRuntimeException e) {
+            logger.debug("Unable to check a node of Kubernetes cluster {}: {}", kubernetesCluster, e.getMessage());
+            return false;
+        }
+    }
+
+    /** Promotes the etcd member on an address once it caught up; returns whether it is no longer a learner */
+    protected boolean promoteEtcdLearner(final String ip) {
+        EtcdMember member = findEtcdMember(getEtcdMembers(null), ip);
+        if (member == null || !member.learner) {
+            return member != null;
+        }
+        return runEtcdctl(null, "member promote " + member.id, null) != null;
+    }
+
+    protected boolean isReplacementJoined(final Node node, final UserVmVO replacement) {
+        final String name = getNodeName(replacement);
+        if (node.isKubernetesNode()) {
+            NodeStatus status = getNodeStatusesOrEmpty().get(name);
+            if (status == null || !status.ready) {
+                return false;
+            }
+        }
+        if (node.type == CONTROL && !"True".equals(StringUtils.trim(runKubectl(String.format(API_SERVER_READY_COMMAND, name))))) {
+            return false;
+        }
+        if (!isEtcdMember(node.type)) {
+            return true;
+        }
+        EtcdMember member = findEtcdMember(getEtcdMembers(null), getNodeIp(replacement));
+        return member != null && !member.learner && getHealthyEtcdEndpoints(member.clientUrls).containsAll(List.of(member.clientUrls.split(",")));
+    }
+
+    /** Removes a new node that did not join: its etcd member, Kubernetes node, VM and place in the cluster */
+    protected void removeReplacement(final Node node, final Long replacementId, final String etcdIp) {
+        UserVmVO replacement = replacementId == null ? null : userVmDao.findById(replacementId);
+        String ip = etcdIp != null ? etcdIp : replacement == null ? null : getNodeIp(replacement);
+        if (isEtcdMember(node.type) && ip != null) {
+            removeEtcdMember(ip, null);
+        }
+        if (replacement != null) {
+            if (node.isKubernetesNode() && runKubectl(String.format(DELETE_NODE_COMMAND, getNodeName(replacement))) == null) {
+                throw new CloudRuntimeException(String.format("unable to delete new node %s from the Kubernetes cluster", getNodeName(replacement)));
+            }
+            destroyNodeVm(replacement);
+        }
+        if (replacementId != null) {
+            KubernetesClusterVmMapVO vmMap = kubernetesClusterVmMapDao.findByVmId(replacementId);
+            if (vmMap != null) {
+                kubernetesClusterVmMapDao.expunge(vmMap.getId());
+            }
+            vmInstanceDetailsDao.removeDetail(replacementId, REPLACES_DETAIL);
+            vmInstanceDetailsDao.removeDetail(replacementId, JOINED_DETAIL);
+        }
+    }
+
+    /**
+     * Removes the node a new node replaces, once the new one joined: moves the etcd endpoint of the API servers for an
+     * etcd node to the new node, drains the node, moves its load balancing to the new node, removes its etcd member,
+     * stops it and deletes it from Kubernetes, gives its port forwarding rules and place in the cluster to the new
+     * node, and destroys its VM. A failure before the stop uncordons the node, which keeps running with the new one.
+     */
+    protected void removeReplaced(final Node node, final UserVmVO replacement, final long deadline) {
+        final String name = getNodeName(node.vm);
+        final String ip = getNodeIp(node.vm);
+        final String newIp = getNodeIp(replacement);
+        if (node.type == ETCD) {
+            replaceEtcdEndpoint(ip, newIp, deadline);
+        }
+        NodeStatus status = node.isKubernetesNode() ? getNodeStatuses().get(name) : null;
+        try {
+            if (status != null) {
+                drain(node, deadline);
+            }
+            moveLoadBalancing(node.vm, replacement, newIp);
+            if (isEtcdMember(node.type)) {
+                checkEtcdHealthy(ip);
+                removeEtcdMember(ip, node.vm);
+            }
+        } catch (RuntimeException e) {
+            if (status != null && !status.unschedulable && runKubectl(String.format(UNCORDON_COMMAND, name)) == null) {
+                logger.warn("Unable to uncordon node {} of Kubernetes cluster {}, which was not removed", name, kubernetesCluster);
+            }
+            throw e;
+        }
+        stopVm(node);
+        if (node.isKubernetesNode() && runKubectl(String.format(DELETE_NODE_COMMAND, name)) == null) {
+            throw new CloudRuntimeException(String.format("unable to delete node %s from the Kubernetes cluster", name));
+        }
+        takeOverPortForwardingRules(node.vm, replacement, newIp);
+        takePlace(node.vmMap, replacement.getId());
+        finishReplacement(replacement.getId(), node.vm.getId());
+        logger.info("Replaced node {} of Kubernetes cluster {} with new node {}", name, kubernetesCluster, getNodeName(replacement));
+    }
+
+    /** Adds a new node to the load balancing rules of the node it replaces, such as the API one of a control node, and removes that node from them */
+    protected void moveLoadBalancing(final UserVm vm, final UserVm replacement, final String newIp) {
+        for (LoadBalancerVMMapVO member : loadBalancerVMMapDao.listByInstanceId(vm.getId())) {
+            LoadBalancerVO rule = loadBalancerDao.findById(member.getLoadBalancerId());
+            if (rule == null) {
+                continue;
+            }
+            if (loadBalancerVMMapDao.listByLoadBalancerIdAndVmId(rule.getId(), replacement.getId()).isEmpty()
+                    && !lbService.assignToLoadBalancer(rule.getId(), null, new HashMap<>(Map.of(replacement.getId(), List.of(newIp))), null, false)) {
+                throw new CloudRuntimeException(String.format("unable to add new node %s to load balancing rule %s", getNodeName(replacement), rule.getUuid()));
+            }
+            if (!lbService.removeFromLoadBalancer(rule.getId(), List.of(vm.getId()), new HashMap<>(), false)) {
+                throw new CloudRuntimeException(String.format("unable to remove node %s from load balancing rule %s", getNodeName(vm), rule.getUuid()));
+            }
+        }
+    }
+
+    /**
+     * Points the API servers from the etcd endpoint of an etcd node to that of the new node replacing it, in the kubeadm
+     * configuration of the cluster, for control nodes to join with, and in the manifest of each API server, one at a
+     * time, each restarted and ready before the next
+     */
+    protected void replaceEtcdEndpoint(final String ip, final String newIp, final long deadline) {
+        final String endpoint = String.format("http://%s:%d", ip, ETCD_NODE_CLIENT_REQUEST_PORT);
+        final String newEndpoint = String.format("http://%s:%d", newIp, ETCD_NODE_CLIENT_REQUEST_PORT);
+        final String pattern = endpoint.replace(".", "\\.");
+        if (runKubectl(String.format(KUBEADM_CONFIG_ETCD_ENDPOINT_COMMAND, pattern, newEndpoint)) == null) {
+            throw new CloudRuntimeException("unable to change the etcd endpoints of the kubeadm configuration");
+        }
+        for (UserVm vm : getReachableNodes(CONTROL)) {
+            Pair<String, Integer> address = getSshAddress(vm);
+            BooleanSupplier ready = () -> StringUtils.trimToEmpty(runSshCommand(address, String.format(API_SERVER_ETCD_ENDPOINT_CHECK_COMMAND, newEndpoint))).endsWith("ok");
+            if (runSshCommand(address, String.format(API_SERVER_ETCD_ENDPOINT_COMMAND, pattern, newEndpoint)) == null || !pollUntil(deadline, ready)) {
+                throw new CloudRuntimeException(String.format("the API server of node %s is not ready with etcd endpoint %s", getNodeName(vm), newEndpoint));
+            }
+        }
+    }
+
+    /**
+     * Gives the port forwarding rules of a VM to another, revoking them before they are applied again. A rule is only
+     * moved once it is revoked, and the rules of the new VM that are not applied yet are applied, so that it can be run again.
+     */
+    protected void takeOverPortForwardingRules(final UserVm vm, final UserVm replacement, final String newIp) {
+        try {
+            for (PortForwardingRuleVO rule : portForwardingRulesDao.listByVm(vm.getId())) {
+                if (rule.getState() != FirewallRule.State.Revoke) {
+                    rule.setState(FirewallRule.State.Revoke);
+                    portForwardingRulesDao.update(rule.getId(), rule);
+                }
+                rule.setSourceCidrList(firewallRulesCidrsDao.getSourceCidrs(rule.getId()));
+                if (!firewallManager.applyRules(List.of(rule), false, false)) {
+                    throw new CloudRuntimeException(String.format("unable to revoke port forwarding rule %s of node %s", rule.getUuid(), getNodeName(vm)));
+                }
+                rule.setVirtualMachineId(replacement.getId());
+                rule.setDestinationIpAddress(new Ip(newIp));
+                rule.setState(FirewallRule.State.Add);
+                portForwardingRulesDao.update(rule.getId(), rule);
+            }
+            Set<Long> ipIds = portForwardingRulesDao.listByVm(replacement.getId()).stream().filter(rule -> rule.getState() == FirewallRule.State.Add)
+                    .map(PortForwardingRuleVO::getSourceIpAddressId).collect(Collectors.toSet());
+            for (Long ipId : ipIds) {
+                rulesService.applyPortForwardingRules(ipId, owner);
+            }
+        } catch (ResourceUnavailableException e) {
+            throw new CloudRuntimeException(String.format("unable to move the port forwarding rules of node %s to new node %s: %s", getNodeName(vm), getNodeName(replacement), e.getMessage()), e);
+        }
+    }
+
+    /** Gives the place of a node in the cluster, which keeps the order of its nodes, to the new node that replaces it */
+    protected void takePlace(final KubernetesClusterVmMapVO vmMap, final long replacementId) {
+        Transaction.execute(new TransactionCallbackNoReturn() {
+            @Override
+            public void doInTransactionWithoutResult(TransactionStatus status) {
+                KubernetesClusterVmMapVO own = kubernetesClusterVmMapDao.findByVmId(replacementId);
+                KubernetesClusterVmMapVO place = kubernetesClusterVmMapDao.findById(vmMap.getId());
+                place.setVmId(replacementId);
+                place.setNodeVersion(own.getNodeVersion());
+                kubernetesClusterVmMapDao.expunge(own.getId());
+                kubernetesClusterVmMapDao.update(place.getId(), place);
+            }
+        });
+    }
+
+    /** Destroys the VM of a node a new node took the place of, detaches the binaries ISO from the new node, and removes its replaces detail */
+    protected void finishReplacement(final long replacementId, final long vmId) {
+        UserVmVO vm = userVmDao.findById(vmId);
+        if (vm != null) {
+            destroyNodeVm(vm);
+        }
+        UserVmVO replacement = userVmDao.findById(replacementId);
+        if (replacement != null && replacement.getIsoId() != null) {
+            detachIsoKubernetesVMs(List.of(replacement));
+        }
+        vmInstanceDetailsDao.removeDetail(replacementId, REPLACES_DETAIL);
+        vmInstanceDetailsDao.removeDetail(replacementId, JOINED_DETAIL);
+    }
+
+    /**
+     * Finishes the replacements a rollout that stopped left after the new node took the place of the old one, and
+     * removes a new node that had not joined when the node it was to replace was removed from the cluster otherwise
+     */
+    protected void finishReplacements() {
+        for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
+            VMInstanceDetailVO replaces = vmInstanceDetailsDao.findDetail(vmMap.getVmId(), REPLACES_DETAIL);
+            if (replaces == null || kubernetesClusterVmMapDao.findByVmId(Long.parseLong(replaces.getValue())) != null) {
+                continue;
+            }
+            if (vmInstanceDetailsDao.findDetail(vmMap.getVmId(), JOINED_DETAIL) != null) {
+                finishReplacement(vmMap.getVmId(), Long.parseLong(replaces.getValue()));
+            } else {
+                removeReplacement(new Node(vmMap, userVmDao.findById(vmMap.getVmId())), vmMap.getVmId(), null);
+            }
+        }
+    }
+
+    protected void destroyNodeVm(final UserVmVO vm) {
+        registerVmContext(vm);
+        try {
+            userVmService.destroyVm(vm.getId(), true);
+            if (!userVmManager.expunge(vm)) {
+                throw new CloudRuntimeException(String.format("unable to expunge the VM of node %s", getNodeName(vm)));
+            }
+        } catch (CloudRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new CloudRuntimeException(String.format("unable to destroy the VM of node %s: %s", getNodeName(vm), e.getMessage()), e);
+        } finally {
+            CallContext.unregister();
+        }
+    }
+
+    // etcd membership
+
+    /**
+     * Runs etcdctl against the given endpoints, or the local member: in the etcd pod of a control node when etcd runs on
+     * them, else on an etcd node, other than the given VM if there is one. Returns its output, or null if it failed.
+     */
+    protected String runEtcdctl(final String endpoints, final String args, final UserVm leaving) {
+        final KubernetesClusterNodeType type = isEtcdOnOwnNodes() ? ETCD : CONTROL;
+        List<UserVm> vms = getReachableNodes(type);
+        UserVm vm = vms.stream().filter(candidate -> leaving == null || candidate.getId() != leaving.getId()).findFirst().orElse(vms.isEmpty() ? null : vms.get(0));
+        if (vm == null) {
+            throw new CloudRuntimeException(String.format("no %s node of Kubernetes cluster %s is running to run etcdctl on", type.name().toLowerCase(), kubernetesCluster.getName()));
+        }
+        if (type == CONTROL) {
+            return runKubectl(String.format(STACKED_ETCDCTL, getNodeName(vm), StringUtils.defaultString(endpoints, "https://127.0.0.1:2379"), args));
+        }
+        return runSshCommand(getSshAddress(vm), String.format(ETCDCTL, StringUtils.defaultString(endpoints, "http://127.0.0.1:2379"), args));
+    }
+
+    protected List<EtcdMember> getEtcdMembers(final UserVm leaving) {
+        String output = runEtcdctl(null, "member list", leaving);
+        if (output == null) {
+            throw new CloudRuntimeException(String.format("unable to list the etcd members of Kubernetes cluster %s", kubernetesCluster.getName()));
+        }
+        return parseEtcdMembers(output);
+    }
+
+    protected static EtcdMember findEtcdMember(final List<EtcdMember> members, final String ip) {
+        final String peer = String.format("//%s:%d", ip, ETCD_NODE_PEER_COMM_PORT);
+        return members.stream().filter(member -> member.peerUrls.contains(peer)).findFirst().orElse(null);
+    }
+
+    /** The endpoints, of those given, that etcdctl endpoint health reports healthy */
+    protected Set<String> getHealthyEtcdEndpoints(final String endpoints) {
+        Set<String> healthy = new HashSet<>();
+        Matcher matcher = ETCD_HEALTHY_ENDPOINT.matcher(StringUtils.defaultString(runEtcdctl(endpoints, "endpoint health 2>&1 || true", null)));
+        while (matcher.find()) {
+            healthy.add(matcher.group(1));
+        }
+        return healthy;
+    }
+
+    /** Refuses to go on unless the etcd members, but learners and the one on the given address, are healthy */
+    protected void checkEtcdHealthy(final String exceptIp) {
+        List<EtcdMember> members = getEtcdMembers(null);
+        EtcdMember except = exceptIp == null ? null : findEtcdMember(members, exceptIp);
+        List<String> endpoints = new ArrayList<>();
+        for (EtcdMember member : members) {
+            if (member == except || member.learner) {
+                continue;
+            }
+            if (StringUtils.isEmpty(member.clientUrls)) {
+                throw new CloudRuntimeException(String.format("etcd member %s has not started", member.peerUrls));
+            }
+            endpoints.addAll(List.of(member.clientUrls.split(",")));
+        }
+        Set<String> healthy = endpoints.isEmpty() ? Set.of() : getHealthyEtcdEndpoints(String.join(",", endpoints));
+        List<String> unhealthy = endpoints.stream().filter(endpoint -> !healthy.contains(endpoint)).collect(Collectors.toList());
+        if (endpoints.isEmpty() || !unhealthy.isEmpty()) {
+            throw new CloudRuntimeException(String.format("etcd is not healthy: %s", unhealthy.isEmpty() ? "it has no member" : "member(s) " + unhealthy + " do not report healthy"));
+        }
+    }
+
+    /** Removes the etcd member on an address, if there is one, running etcdctl on a node other than the given one */
+    protected void removeEtcdMember(final String ip, final UserVm leaving) {
+        EtcdMember member = findEtcdMember(getEtcdMembers(leaving), ip);
+        if (member != null && runEtcdctl(null, "member remove " + member.id, leaving) == null) {
+            throw new CloudRuntimeException(String.format("unable to remove the etcd member on %s", ip));
+        }
+    }
+
+    /** The address of a VM in the network of the cluster, or null */
+    protected String getNodeIp(final UserVm vm) {
+        Nic nic = networkModel.getNicInNetwork(vm.getId(), kubernetesCluster.getNetworkId());
+        return nic == null ? null : nic.getIPv4Address();
     }
 
     /**
@@ -1009,11 +1779,17 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
      * Kubernetes node that is not Ready
      */
     protected String getUnhealthyReason(final Set<Long> exemptVmIds, final Map<String, NodeStatus> statuses) {
+        // a new node that has not taken the place of the one it replaces does not serve yet
+        Map<Long, Long> replacements = getReplacements();
         for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
-            if (exemptVmIds.contains(vmMap.getVmId())) {
+            if (exemptVmIds.contains(vmMap.getVmId()) || replacements.containsValue(vmMap.getVmId())) {
                 continue;
             }
             UserVmVO vm = userVmDao.findById(vmMap.getVmId());
+            if (vm != null && replacements.containsKey(vm.getId()) && !VirtualMachine.State.Running.equals(vm.getState())) {
+                // a replaced node is only stopped once it is out of the cluster
+                continue;
+            }
             if (vm == null || !VirtualMachine.State.Running.equals(vm.getState())) {
                 return String.format("the VM of node %s is %s", vm == null ? vmMap.getVmId() : getNodeName(vm), vm == null ? "missing" : vm.getState());
             }
@@ -1135,12 +1911,15 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         sshPort = address.second();
         etcdReachable = !manager.hasExternalLoadBalancer(kubernetesCluster.getId());
         List<UserVm> vms = new ArrayList<>();
+        // a new node gets the address of the node it replaces once it takes its place
+        Map<Long, Long> replacements = getReplacements();
         for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
-            if (!vmMap.isControlNode() && !(vmMap.isEtcdNode() && etcdReachable)) {
+            if (!vmMap.isControlNode() && !(vmMap.isEtcdNode() && etcdReachable) || replacements.containsValue(vmMap.getVmId())) {
                 continue;
             }
             UserVmVO vm = userVmDao.findById(vmMap.getVmId());
-            if (vm != null) {
+            // a replaced node that was stopped may have given its port forwarding rules to the new node already
+            if (vm != null && (!replacements.containsKey(vm.getId()) || VirtualMachine.State.Running.equals(vm.getState()))) {
                 vms.add(vm);
             }
         }
@@ -1161,20 +1940,31 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
 
     /**
      * Runs kubectl on the first running control node that is not one of the given VMs: the first control node, which
-     * the address of the cluster reaches, unless it is being restarted
+     * the address of the cluster reaches, unless it is being restarted or replaced
      */
     protected void resolveKubectlAddress(final Set<Long> excludedVmIds) {
-        for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
-            if (!vmMap.isControlNode() || excludedVmIds.contains(vmMap.getVmId())) {
-                continue;
-            }
-            UserVmVO vm = userVmDao.findById(vmMap.getVmId());
-            if (vm != null && VirtualMachine.State.Running.equals(vm.getState())) {
+        for (UserVm vm : getReachableNodes(CONTROL)) {
+            if (!excludedVmIds.contains(vm.getId())) {
                 kubectlAddress = getSshAddress(vm);
                 return;
             }
         }
         throw new CloudRuntimeException(String.format("no control node of Kubernetes cluster %s is running", kubernetesCluster.getName()));
+    }
+
+    /** The running nodes of a type whose SSH address is known, which leaves out the new nodes that replace others */
+    protected List<UserVm> getReachableNodes(final KubernetesClusterNodeType type) {
+        List<UserVm> vms = new ArrayList<>();
+        for (KubernetesClusterVmMapVO vmMap : getKubernetesClusterVMMaps()) {
+            if (KubernetesClusterUtil.getNodeType(vmMap) != type || !nodeSshAddresses.containsKey(vmMap.getVmId())) {
+                continue;
+            }
+            UserVmVO vm = userVmDao.findById(vmMap.getVmId());
+            if (vm != null && VirtualMachine.State.Running.equals(vm.getState())) {
+                vms.add(vm);
+            }
+        }
+        return vms;
     }
 
     /** The SSH address of a control or etcd node, as resolved when the rollout began */
@@ -1188,8 +1978,13 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
 
     /** The output of a kubectl command, or null if it failed */
     protected String runKubectl(final String command) {
+        return runSshCommand(kubectlAddress, command);
+    }
+
+    /** The output of a command run on a node over SSH, or null if it failed */
+    protected String runSshCommand(final Pair<String, Integer> address, final String command) {
         try {
-            Pair<Boolean, String> result = executeSshCommand(kubectlAddress.first(), kubectlAddress.second(), command, 10000, 10000, 60000);
+            Pair<Boolean, String> result = executeSshCommand(address.first(), address.second(), command, 10000, 10000, 60000);
             return Boolean.TRUE.equals(result.first()) && result.second() != null ? result.second() : null;
         } catch (Exception e) {
             logger.debug("Unable to run {} on Kubernetes cluster {}", command, kubernetesCluster, e);

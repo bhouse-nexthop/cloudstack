@@ -51,8 +51,9 @@ import com.cloud.vm.VmDetailConstants;
         description = "Updates the template, service offering, root disk size and affinity groups of the node types of a CloudManaged Kubernetes cluster. " +
                 "The new settings are used for the nodes created from then on. With rollout=true, the existing nodes that differ from them are " +
                 "drained, stopped, changed and started again, one at a time, or maxunavailable worker nodes at a time. A worker node with " +
-                "another template is recreated from the new one, keeping its name and addresses. A rollout that fails " +
-                "is resumed by calling this API again with rollout=true",
+                "another template is recreated from the new one, keeping its name and addresses. A control or etcd node with another template, " +
+                "and with surge=true a worker node too, is replaced: a new node is created with the settings of its type, joins the cluster, " +
+                "and the old one is drained and removed. A rollout that fails is resumed by calling this API again with rollout=true",
         responseObject = KubernetesClusterResponse.class,
         responseView = ResponseObject.ResponseView.Restricted,
         entityType = {KubernetesCluster.class},
@@ -85,14 +86,14 @@ public class UpdateKubernetesClusterCmd extends BaseAsyncCmd {
     @Parameter(name = ApiConstants.NODE_TYPE_TEMPLATE_MAP, type = CommandType.MAP,
             description = "Node type to template ID mapping, for the node types control, worker and etcd. " +
                     "A rollout recreates the worker nodes from it, which replaces their root disks: what is on them, such as hostPath " +
-                    "or local path volumes, is lost. Control and etcd nodes are not recreated, so for those it must be " +
-                    "the template they have, or the cluster must have no nodes yet. " +
+                    "or local path volumes, is lost. Control and etcd nodes are replaced by new nodes, one at a time. " +
                     "Example: nodetemplates[0].node=worker&nodetemplates[0].template=<template ID>")
     private Map<String, Map<String, String>> templateNodeTypeMap;
 
     @Parameter(name = ApiConstants.NODE_TYPE_ROOT_DISK_SIZE_MAP, type = CommandType.MAP,
             description = "Node type to root disk size in GB mapping, for the node types control, worker and etcd. " +
-                    "Example: noderootdisksizes[0].node=worker&noderootdisksizes[0].size=50. A rollout only grows root disks")
+                    "Example: noderootdisksizes[0].node=worker&noderootdisksizes[0].size=50. A rollout only grows root disks, " +
+                    "but with surge=true it replaces the nodes whose root disk is larger")
     private Map<String, Map<String, String>> rootDiskSizeNodeTypeMap;
 
     @ACL(accessType = SecurityChecker.AccessType.UseEntry)
@@ -117,6 +118,14 @@ public class UpdateKubernetesClusterCmd extends BaseAsyncCmd {
                     "A cluster with a single worker node has no worker left running while it restarts. " +
                     "Control and etcd nodes are always restarted one at a time, and only if the others keep the cluster running")
     private Integer maxUnavailable;
+
+    @Parameter(name = ApiConstants.SURGE, type = CommandType.BOOLEAN,
+            description = "With rollout=true, whether to replace the worker nodes with another template by new nodes rather than recreating them, " +
+                    "and the nodes whose root disk is larger than the root disk size of their type. A new node is created and joins the cluster " +
+                    "before the one it replaces is drained and removed, one node at a time, so there must be room for one more node of the type. " +
+                    "A new node does not get the labels or taints set by hand on the node it replaces. " +
+                    "False by default; control and etcd nodes with another template are always replaced")
+    private Boolean surge;
 
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
@@ -172,6 +181,10 @@ public class UpdateKubernetesClusterCmd extends BaseAsyncCmd {
 
     public Integer getMaxUnavailable() {
         return maxUnavailable;
+    }
+
+    public boolean isSurge() {
+        return Boolean.TRUE.equals(surge);
     }
 
     @Override

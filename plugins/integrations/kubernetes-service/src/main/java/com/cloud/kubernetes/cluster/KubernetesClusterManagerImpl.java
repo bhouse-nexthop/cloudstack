@@ -2560,6 +2560,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         final KubernetesClusterRollingUpdateWorker worker = cmd.isRollout()
                 ? createRollingUpdateWorker(kubernetesCluster, cmd.getMaxUnavailable() == null ? 1 : cmd.getMaxUnavailable()) : null;
         if (worker != null) {
+            worker.setSurge(cmd.isSurge());
             worker.begin();
         }
         try {
@@ -2574,13 +2575,13 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                                 cluster.getName(), cluster.getState()));
                     }
                     Set<KubernetesClusterNodeType> unrollable = worker == null ? Set.of() : getUnrollableNodeTypes(cluster);
-                    Set<Long> outOfDateBefore = unrollable.isEmpty() ? Set.of() : getOutOfDateNodeIds(cluster, unrollable);
+                    Set<Long> outOfDateBefore = worker == null ? Set.of() : getOutOfDateNodeIds(cluster, Set.of(CONTROL, ETCD, WORKER));
                     convertToNodeTypeSettings(cluster);
                     // the templates are checked against the node types as another update may have left them
                     checkNodeTemplates(cluster, cmd.getTemplateNodeTypeMap(), kubernetesClusterVmMapDao.listByClusterId(cluster.getId()));
                     storeNodeTypeSettings(cluster, cmd);
-                    if (!unrollable.isEmpty()) {
-                        checkUnrollableNodeTypes(cluster, unrollable, outOfDateBefore);
+                    if (worker != null) {
+                        checkUnrollableNodeTypes(cluster, unrollable, outOfDateBefore, cmd.isSurge());
                     }
                 }
             });
@@ -2614,7 +2615,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
 
     /** Asks the rollout in progress to stop between two batches of nodes */
     protected boolean cancelRollout(UpdateKubernetesClusterCmd cmd, KubernetesClusterVO cluster) {
-        if (cmd.isRollout() || cmd.getMaxUnavailable() != null || MapUtils.isNotEmpty(cmd.getServiceOfferingNodeTypeMap())
+        if (cmd.isRollout() || cmd.getMaxUnavailable() != null || cmd.isSurge() || MapUtils.isNotEmpty(cmd.getServiceOfferingNodeTypeMap())
                 || MapUtils.isNotEmpty(cmd.getRootDiskSizeNodeTypeMap()) || MapUtils.isNotEmpty(cmd.getAffinityGroupNodeTypeMap())
                 || MapUtils.isNotEmpty(cmd.getTemplateNodeTypeMap())) {
             throw new InvalidParameterValueException(String.format("%s takes no other parameter", ApiConstants.CANCEL_ROLLOUT));
@@ -2636,6 +2637,9 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             throw new InvalidParameterValueException(String.format("Nothing to update for Kubernetes cluster %s: pass %s, %s, %s, %s or %s=true", kubernetesCluster.getName(),
                     ApiConstants.NODE_TYPE_OFFERING_MAP, ApiConstants.NODE_TYPE_ROOT_DISK_SIZE_MAP, ApiConstants.NODE_TYPE_AFFINITY_GROUP_MAP,
                     ApiConstants.NODE_TYPE_TEMPLATE_MAP, ApiConstants.ROLLOUT));
+        }
+        if (cmd.isSurge() && !cmd.isRollout()) {
+            throw new InvalidParameterValueException(String.format("%s can only be passed with %s=true", ApiConstants.SURGE, ApiConstants.ROLLOUT));
         }
         final List<KubernetesClusterVmMapVO> vmMaps = kubernetesClusterVmMapDao.listByClusterId(kubernetesCluster.getId());
         if (cmd.getMaxUnavailable() != null) {
@@ -2670,7 +2674,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                         MIN_NODE_ROOT_DISK_SIZE, MAX_NODE_ROOT_DISK_SIZE));
             }
             if (cmd.isRollout()) {
-                checkRootDiskSizeRollout(vmMaps, nodeType, entry.getValue());
+                checkRootDiskSizeRollout(vmMaps, nodeType, entry.getValue(), cmd.isSurge() && KubernetesClusterRollingUpdateWorker.getReplaceRefusal(nodeType,
+                        KubernetesClusterUtil.countManagedNodes(vmMaps, nodeType), hasExternalLoadBalancer(kubernetesCluster.getId())) == null);
             }
         }
         if (MapUtils.isNotEmpty(affinityGroups)) {
@@ -2698,9 +2703,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      * Refuses a template that can not run the nodes of a type: one that is not ready in the zone, is for another
      * hypervisor than the cluster, or another architecture than the binaries ISO of its Kubernetes version, or is
      * neither marked for CKS, nor the system VM template CKS deploys new nodes from, nor one the cluster uses already. The caller and the owner of the
-     * cluster must be able to use it, as CKS only gives the owner access to that system VM template. Only worker nodes are recreated from a new template: a control or
-     * etcd node holds etcd data, and the first control node is set up by kubeadm init, so those types only take a
-     * template their nodes have already, which is how a cluster that has no nodes yet gets one.
+     * cluster must be able to use it, as CKS only gives the owner access to that system VM template.
      */
     protected void checkNodeTemplate(KubernetesClusterVO cluster, KubernetesClusterNodeType nodeType, VMTemplateVO template, List<KubernetesClusterVmMapVO> vmMaps,
                                      Map<String, Long> templates) {
@@ -2740,16 +2743,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             accountManager.checkAccess(CallContext.current().getCallingAccount(), null, false, template);
             accountManager.checkAccess(accountDao.findById(cluster.getAccountId()), null, false, template);
         }
-        if (WORKER == nodeType) {
-            return;
-        }
-        for (KubernetesClusterVmMapVO vmMap : vmMaps) {
-            VMInstanceVO vm = vmMap.isExternalNode() || KubernetesClusterUtil.getNodeType(vmMap) != nodeType ? null : vmInstanceDao.findById(vmMap.getVmId());
-            if (vm != null && vm.getTemplateId() != template.getId()) {
-                throw new InvalidParameterValueException(String.format("The %s nodes of Kubernetes cluster %s can not be recreated from another template, as only " +
-                        "worker nodes are", nodeType.name().toLowerCase(), cluster.getName()));
-            }
-        }
     }
 
     /**
@@ -2776,21 +2769,34 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     /**
-     * Refuses settings that make a node of a type that can not be restarted one at a time differ from them, as a
-     * rollout would have to restart it for them. Run once the settings are stored, before they are committed. A node
-     * that differed already, or whose VM is not running, is left to the rollout, which skips its type and reports it.
+     * Refuses settings that make a node differ from them that a rollout can neither restart nor replace: one to be
+     * replaced for its template, if its type can not be, or else a control or etcd node of a type that can not be
+     * restarted one at a time. Run once the settings are stored, before they are committed. A node that differed
+     * already, or whose VM is not running, is left to the rollout, which skips its type and reports it.
      */
-    protected void checkUnrollableNodeTypes(KubernetesClusterVO cluster, Set<KubernetesClusterNodeType> unrollable, Set<Long> outOfDateBefore) {
+    protected void checkUnrollableNodeTypes(KubernetesClusterVO cluster, Set<KubernetesClusterNodeType> unrollable, Set<Long> outOfDateBefore, boolean surge) {
         List<KubernetesClusterVmMapVO> vmMaps = kubernetesClusterVmMapDao.listByClusterId(cluster.getId());
-        for (KubernetesClusterNodeType nodeType : unrollable) {
+        boolean etcdOnOwnNodes = cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0;
+        for (KubernetesClusterNodeType nodeType : List.of(CONTROL, ETCD, WORKER)) {
             int members = KubernetesClusterUtil.countManagedNodes(vmMaps, nodeType);
+            String refusal = KubernetesClusterRollingUpdateWorker.getReplaceRefusal(nodeType, members, hasExternalLoadBalancer(cluster.getId()));
             for (KubernetesClusterVmMapVO vmMap : vmMaps) {
                 VMInstanceVO vm = vmMap.isExternalNode() || KubernetesClusterUtil.getNodeType(vmMap) != nodeType ? null : vmInstanceDao.findById(vmMap.getVmId());
-                if (vm != null && VirtualMachine.State.Running.equals(vm.getState()) && !outOfDateBefore.contains(vm.getId())
-                        && getNodeOutOfDateReason(cluster, vmMap, vm) != null) {
-                    String reason = KubernetesClusterRollingUpdateWorker.canRestartOneAtATime(nodeType, members, cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0)
+                if (vm == null || !VirtualMachine.State.Running.equals(vm.getState()) || outOfDateBefore.contains(vm.getId())
+                        || getNodeOutOfDateReason(cluster, vmMap, vm) == null) {
+                    continue;
+                }
+                String reason;
+                if (isReplacedInRollout(cluster, nodeType, vm, surge)) {
+                    reason = refusal == null ? null : "can not be replaced with new ones, as " + refusal;
+                } else if (!unrollable.contains(nodeType)) {
+                    reason = null;
+                } else {
+                    reason = KubernetesClusterRollingUpdateWorker.canRestartOneAtATime(nodeType, members, etcdOnOwnNodes)
                             ? "can not be reached over SSH behind the external load balancer"
                             : "can not be restarted one at a time, as the cluster can not keep running without one";
+                }
+                if (reason != null) {
                     throw new InvalidParameterValueException(String.format("The %d %s node(s) of Kubernetes cluster %s %s, so a rollout can not change their settings. " +
                             "Use rollout=false to store them without restarting the nodes", members, nodeType.name().toLowerCase(), cluster.getName(), reason));
                 }
@@ -2820,8 +2826,25 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         return nodeType;
     }
 
-    /** Refuses a rollout of a root disk size that would shrink the root disk of a node, or that its disk offering does not allow */
-    protected void checkRootDiskSizeRollout(List<KubernetesClusterVmMapVO> vmMaps, KubernetesClusterNodeType nodeType, long sizeGb) {
+    /**
+     * Whether a rollout replaces a node with a new one: a control or etcd node whose template differs from that of its
+     * type, and with surge, a worker node whose template differs or a node whose root disk is to shrink
+     */
+    protected boolean isReplacedInRollout(KubernetesClusterVO cluster, KubernetesClusterNodeType nodeType, VMInstanceVO vm, boolean surge) {
+        Long templateId = getNodeTypeTemplateId(cluster, nodeType);
+        if (templateId != null && templateId != vm.getTemplateId() && (WORKER != nodeType || surge)) {
+            return true;
+        }
+        List<VolumeVO> roots = surge ? volumeDao.findByInstanceAndType(vm.getId(), Volume.Type.ROOT) : List.of();
+        return !roots.isEmpty() && KubernetesClusterRollingUpdateWorker.isRootDiskLarger(roots.get(0).getSize(),
+                KubernetesClusterUtil.getNodeRootDiskSize(cluster, nodeType), templateDao.findById(templateId != null ? templateId : vm.getTemplateId()));
+    }
+
+    /**
+     * Refuses a rollout of a root disk size that would shrink the root disk of a node, unless the rollout replaces the
+     * nodes of the type, or that its disk offering does not allow
+     */
+    protected void checkRootDiskSizeRollout(List<KubernetesClusterVmMapVO> vmMaps, KubernetesClusterNodeType nodeType, long sizeGb, boolean replaced) {
         for (KubernetesClusterVmMapVO vmMap : vmMaps) {
             if (vmMap.isExternalNode() || KubernetesClusterUtil.getNodeType(vmMap) != nodeType) {
                 continue;
@@ -2833,8 +2856,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             VMInstanceVO vm = vmInstanceDao.findById(vmMap.getVmId());
             String name = vm == null ? String.valueOf(vmMap.getVmId()) : vm.getHostName();
             if (roots.get(0).getSize() > (sizeGb << 30)) {
-                throw new InvalidParameterValueException(String.format("The root disk of node %s is larger than %d GB, and a rollout only grows root disks. " +
-                        "Use rollout=false to only store the size for new nodes", name, sizeGb));
+                if (replaced) {
+                    continue;
+                }
+                throw new InvalidParameterValueException(String.format("The root disk of node %s is larger than %d GB, and a rollout only grows root disks, " +
+                        "but with surge=true for the nodes it can replace. Use rollout=false to only store the size for new nodes", name, sizeGb));
             }
             DiskOfferingVO diskOffering = roots.get(0).getSize() < (sizeGb << 30) ? diskOfferingDao.findById(roots.get(0).getDiskOfferingId()) : null;
             if (diskOffering != null && diskOffering.getDiskSizeStrictness()) {
@@ -3051,12 +3077,12 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     /**
-     * Why a node differs from the settings of its node type, or null if it does not: the template of a worker node, its
-     * service offering, a root disk smaller than the size of the type (a rollout only grows disks), or its affinity groups
+     * Why a node differs from the settings of its node type, or null if it does not: its template, its service offering,
+     * a root disk smaller than the size of the type (only a rollout with surge shrinks disks), or its affinity groups
      */
     public String getNodeOutOfDateReason(KubernetesCluster cluster, KubernetesClusterVmMapVO vmMap, VMInstanceVO vm) {
         KubernetesClusterNodeType nodeType = KubernetesClusterUtil.getNodeType(vmMap);
-        Long templateId = WORKER == nodeType ? getNodeTypeTemplateId(cluster, nodeType) : null;
+        Long templateId = getNodeTypeTemplateId(cluster, nodeType);
         if (templateId != null && templateId != vm.getTemplateId()) {
             return "its template differs";
         }
