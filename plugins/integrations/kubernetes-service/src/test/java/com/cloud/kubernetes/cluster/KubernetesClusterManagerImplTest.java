@@ -28,6 +28,8 @@ import com.cloud.exception.PermissionDeniedException;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterActionWorker;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterAffinityGroupMapDao;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterUpgradeWorker;
+import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterScaleWorker;
+import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterScaleWorker.InterruptedScaleUpCleanup;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
@@ -1725,6 +1727,81 @@ public class KubernetesClusterManagerImplTest {
 
         Mockito.verify(kubernetesClusterDao).updateState(KubernetesCluster.State.Starting, KubernetesCluster.Event.OperationFailed,
                 KubernetesCluster.State.Alert, cluster, null);
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).createScaleWorker(Mockito.any());
+    }
+
+    private KubernetesClusterVO mockInterruptedScaleUp(InterruptedScaleUpCleanup cleanup) {
+        KubernetesClusterVO cluster = mockClusterInState(1L, KubernetesCluster.State.Scaling);
+        KubernetesClusterScaleWorker worker = Mockito.mock(KubernetesClusterScaleWorker.class);
+        Mockito.doReturn(worker).when(kubernetesClusterManager).createScaleWorker(cluster);
+        if (cleanup == null) {
+            Mockito.when(worker.removeWorkersOfInterruptedScaleUp()).thenThrow(new CloudRuntimeException("no template"));
+        } else {
+            Mockito.when(worker.removeWorkersOfInterruptedScaleUp()).thenReturn(cleanup);
+        }
+        Mockito.lenient().when(kubernetesClusterDao.updateState(KubernetesCluster.State.Scaling, KubernetesCluster.Event.OperationFailed,
+                KubernetesCluster.State.Running, cluster, null)).thenReturn(true);
+        return cluster;
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateRemovesWorkersOfInterruptedScaleUpThenFailsIt() throws Exception {
+        KubernetesClusterVO cluster = mockInterruptedScaleUp(InterruptedScaleUpCleanup.DONE);
+
+        kubernetesClusterManager.recoverOrphanedOperationState(1L);
+
+        Mockito.verify(kubernetesClusterDao).updateState(KubernetesCluster.State.Scaling, KubernetesCluster.Event.OperationFailed,
+                KubernetesCluster.State.Running, cluster, null);
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateWaitsWhileWorkerOfInterruptedScaleUpChangesState() throws Exception {
+        mockInterruptedScaleUp(InterruptedScaleUpCleanup.WAIT);
+
+        kubernetesClusterManager.recoverOrphanedOperationState(1L);
+
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    // a failed scaling returns the cluster to Running; workers left over then move it to Alert
+    private void assertInterruptedScaleUpLeftInAlert(KubernetesClusterVO cluster) throws Exception {
+        KubernetesCluster.State[] state = {KubernetesCluster.State.Scaling};
+        Mockito.when(cluster.getState()).thenAnswer(invocation -> state[0]);
+        Mockito.when(kubernetesClusterDao.updateState(KubernetesCluster.State.Scaling, KubernetesCluster.Event.OperationFailed,
+                KubernetesCluster.State.Running, cluster, null)).thenAnswer(invocation -> {
+                    state[0] = KubernetesCluster.State.Running;
+                    return true;
+                });
+        Mockito.when(kubernetesClusterDao.updateState(KubernetesCluster.State.Running, KubernetesCluster.Event.FaultsDetected,
+                KubernetesCluster.State.Alert, cluster, null)).thenReturn(true);
+
+        kubernetesClusterManager.recoverOrphanedOperationState(1L);
+
+        Mockito.verify(kubernetesClusterDao).updateState(KubernetesCluster.State.Running, KubernetesCluster.Event.FaultsDetected,
+                KubernetesCluster.State.Alert, cluster, null);
+        Mockito.verify(kubernetesClusterManager).createScaleWorker(cluster);
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateLeavesInterruptedScaleUpWithWorkersLeftInAlert() throws Exception {
+        assertInterruptedScaleUpLeftInAlert(mockInterruptedScaleUp(InterruptedScaleUpCleanup.LEFT_OVER));
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateLeavesScaleThatEndedBeforeTheCleanup() throws Exception {
+        KubernetesClusterVO cluster = mockClusterInState(1L, KubernetesCluster.State.Scaling);
+        KubernetesClusterVO ended = mockClusterInState(1L, KubernetesCluster.State.Alert);
+        Mockito.when(kubernetesClusterDao.findById(1L)).thenReturn(cluster, ended);
+
+        kubernetesClusterManager.recoverOrphanedOperationState(1L);
+
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).createScaleWorker(Mockito.any());
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateFailsInterruptedScaleUpWhoseCleanupFails() throws Exception {
+        assertInterruptedScaleUpLeftInAlert(mockInterruptedScaleUp(null));
     }
 
     private KubernetesCluster mockClusterForUpgradeRetry(String... nodeVersions) {
