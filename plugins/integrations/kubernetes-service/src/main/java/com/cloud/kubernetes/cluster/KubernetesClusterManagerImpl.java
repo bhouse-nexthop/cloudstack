@@ -1084,6 +1084,10 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         if (apiServerSans != null) {
             response.setApiServerSans(Arrays.asList(apiServerSans.getValue().split(",")));
         }
+        KubernetesClusterDetailsVO cephCsiPool = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), ApiConstants.CEPH_CSI_POOL);
+        if (cephCsiPool != null) {
+            response.setCephCsiPool(cephCsiPool.getValue());
+        }
         response.setCreated(kubernetesCluster.getCreated());
         setNodeSettingsResponse(response, kubernetesCluster.getId());
         setNodeTypeAffinityGroupResponse(response, kubernetesCluster.getId());

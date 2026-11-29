@@ -228,6 +228,10 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
     @Param(description = "The DNS names and IP addresses added to the API server certificate", since = "24.0.0")
     private List<String> apiServerSans;
 
+    @SerializedName(ApiConstants.CEPH_CSI_POOL)
+    @Param(description = "The Ceph RBD pool given for the Ceph CSI driver when the cluster was created", since = "24.0.0")
+    private String cephCsiPool;
+
     @SerializedName(ApiConstants.CLUSTER_TYPE)
     @Param(description = "The type of the cluster")
     private KubernetesCluster.ClusterType clusterType;
@@ -630,6 +634,10 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
 
     public void setApiServerSans(List<String> apiServerSans) {
         this.apiServerSans = apiServerSans;
+    }
+
+    public void setCephCsiPool(String cephCsiPool) {
+        this.cephCsiPool = cephCsiPool;
     }
 
     public void setControlAffinityGroupIds(String controlAffinityGroupIds) {
