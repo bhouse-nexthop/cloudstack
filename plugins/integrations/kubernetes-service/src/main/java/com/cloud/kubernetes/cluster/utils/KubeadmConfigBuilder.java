@@ -32,6 +32,8 @@ import java.util.regex.Pattern;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import org.apache.cloudstack.api.ApiConstants;
+
 import com.cloud.exception.InvalidParameterValueException;
 import com.cloud.kubernetes.version.KubernetesVersionManagerImpl;
 import com.cloud.utils.compression.CompressionUtil;
@@ -49,7 +51,7 @@ import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.MalformedJsonException;
 
 /**
- * Validates the user supplied kube-apiserver and kubelet settings of a CKS cluster and renders
+ * Validates the user supplied control plane, etcd and kubelet settings of a CKS cluster and renders
  * them, together with the cluster topology, into the kubeadm init configuration file.
  * <p>
  * The documents are written as JSON, which kubeadm reads as YAML. User values never reach a
@@ -63,18 +65,13 @@ public final class KubeadmConfigBuilder {
     public static final String AUDIT_LOG_DIR = "/var/log/kubernetes/audit";
     public static final int MAX_KUBELET_CONFIG_LENGTH = 4096;
     public static final int MAX_AUDIT_POLICY_LENGTH = 10240;
-    private static final int MAX_API_SERVER_ARGS_LENGTH = 10240;
+    private static final int MAX_ARGS_LENGTH = 10240;
     private static final String KUBELET_API_VERSION = "kubelet.config.k8s.io/v1beta1";
     private static final String CRI_SOCKET = "/run/containerd/containerd.sock";
     private static final int MAX_VALUE_LENGTH = 1024;
     private static final Pattern ARG_NAME = Pattern.compile("[a-z0-9][a-z0-9-]*");
     private static final Pattern SAFE_KEY = Pattern.compile("[A-Za-z0-9._/-]+");
     private static final Pattern SAFE_VALUE = Pattern.compile("[A-Za-z0-9._:/%+=,@~*-]*");
-    private static final Set<String> MANAGED_API_SERVER_ARGS = Set.of("audit-policy-file", "audit-log-path",
-            "advertise-address", "bind-address", "secure-port", "authorization-mode", "service-cluster-ip-range", "client-ca-file",
-            "tls-cert-file", "tls-private-key-file", "etcd-servers", "etcd-cafile", "etcd-certfile", "etcd-keyfile",
-            "kubelet-client-certificate", "kubelet-client-key", "service-account-key-file", "service-account-signing-key-file",
-            "anonymous-auth", "enable-bootstrap-token-auth", "allow-privileged", "disable-admission-plugins", "admission-control");
     private static final Set<String> MANAGED_KUBELET_FIELDS = Set.of("apiVersion", "kind",
             "authentication", "authorization", "cgroupDriver", "clusterDNS", "clusterDomain", "staticPodPath",
             "staticPodURL", "providerID", "containerRuntimeEndpoint");
@@ -83,37 +80,82 @@ public final class KubeadmConfigBuilder {
             "audit-log-maxbackup", "3",
             "audit-log-maxsize", "100");
 
+    /**
+     * A control plane component that takes extra flags, with the flags CloudStack or kubeadm set and
+     * a cluster needs as they are.
+     */
+    public enum Component {
+        API_SERVER("kube-apiserver", ApiConstants.API_SERVER_ARGS, Set.of("audit-policy-file", "audit-log-path",
+                "advertise-address", "bind-address", "secure-port", "authorization-mode", "service-cluster-ip-range", "client-ca-file",
+                "tls-cert-file", "tls-private-key-file", "etcd-servers", "etcd-cafile", "etcd-certfile", "etcd-keyfile",
+                "kubelet-client-certificate", "kubelet-client-key", "service-account-key-file", "service-account-signing-key-file",
+                "anonymous-auth", "enable-bootstrap-token-auth", "allow-privileged", "disable-admission-plugins", "admission-control",
+                "proxy-client-cert-file", "proxy-client-key-file")),
+        ETCD("etcd", ApiConstants.ETCD_ARGS, Set.of("name", "data-dir", "wal-dir", "config-file", "force-new-cluster",
+                "listen-client-urls", "advertise-client-urls", "listen-peer-urls", "initial-advertise-peer-urls", "listen-metrics-urls",
+                "initial-cluster", "initial-cluster-state", "initial-cluster-token", "client-cert-auth", "cert-file", "key-file",
+                "trusted-ca-file", "peer-client-cert-auth", "peer-cert-file", "peer-key-file", "peer-trusted-ca-file")),
+        CONTROLLER_MANAGER("kube-controller-manager", ApiConstants.CONTROLLER_MANAGER_ARGS, Set.of("kubeconfig",
+                "authentication-kubeconfig", "authorization-kubeconfig", "bind-address", "secure-port", "client-ca-file",
+                "cluster-signing-cert-file", "cluster-signing-key-file", "root-ca-file", "service-account-private-key-file",
+                "use-service-account-credentials", "controllers", "leader-elect", "master", "cluster-name", "service-cluster-ip-range")),
+        SCHEDULER("kube-scheduler", ApiConstants.SCHEDULER_ARGS, Set.of("kubeconfig", "authentication-kubeconfig",
+                "authorization-kubeconfig", "bind-address", "secure-port", "config", "leader-elect", "master"));
+
+        private final String program;
+        private final String parameter;
+        private final Set<String> managedArgs;
+
+        Component(String program, String parameter, Set<String> managedArgs) {
+            this.program = program;
+            this.parameter = parameter;
+            this.managedArgs = managedArgs;
+        }
+
+        public String getProgram() {
+            return program;
+        }
+
+        public String getParameter() {
+            return parameter;
+        }
+
+        private boolean isManaged(String name) {
+            return managedArgs.contains(name) || name.startsWith("requestheader-");
+        }
+    }
+
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
     private KubeadmConfigBuilder() {
     }
 
-    public static void validateApiServerArgs(Map<String, String> args) {
+    public static void validateArgs(Component component, Map<String, String> args) {
         if (MapUtils.isEmpty(args)) {
             return;
         }
         for (Map.Entry<String, String> arg : args.entrySet()) {
             String name = arg.getKey();
             if (name == null || !ARG_NAME.matcher(name).matches()) {
-                throw new InvalidParameterValueException(String.format("Invalid kube-apiserver argument name: %s. Use the flag name without the leading dashes", name));
+                throw new InvalidParameterValueException(String.format("Invalid %s argument name: %s. Use the flag name without the leading dashes", component.program, name));
             }
-            if (MANAGED_API_SERVER_ARGS.contains(name) || name.startsWith("requestheader-")) {
-                throw new InvalidParameterValueException(String.format("kube-apiserver argument %s is managed by CloudStack", name));
+            if (component.isManaged(name)) {
+                throw new InvalidParameterValueException(String.format("%s argument %s is managed by CloudStack", component.program, name));
             }
             if (!isSafeValue(arg.getValue())) {
-                throw new InvalidParameterValueException(String.format("Invalid value for kube-apiserver argument %s, allowed characters are letters, digits and ._:/%%+=,@~*-", name));
+                throw new InvalidParameterValueException(String.format("Invalid value for %s argument %s, allowed characters are letters, digits and ._:/%%+=,@~*-", component.program, name));
             }
         }
-        if (apiServerArgsToJson(args).length() > MAX_API_SERVER_ARGS_LENGTH) {
-            throw new InvalidParameterValueException(String.format("kube-apiserver arguments can not be longer than %d characters in total", MAX_API_SERVER_ARGS_LENGTH));
+        if (argsToJson(args).length() > MAX_ARGS_LENGTH) {
+            throw new InvalidParameterValueException(String.format("%s arguments can not be longer than %d characters in total", component.program, MAX_ARGS_LENGTH));
         }
     }
 
-    public static String apiServerArgsToJson(Map<String, String> args) {
+    public static String argsToJson(Map<String, String> args) {
         return GSON.toJson(new TreeMap<>(args));
     }
 
-    public static Map<String, String> apiServerArgsFromJson(String json) {
+    public static Map<String, String> argsFromJson(String json) {
         if (StringUtils.isEmpty(json)) {
             return new HashMap<>();
         }
@@ -171,13 +213,14 @@ public final class KubeadmConfigBuilder {
      * @param controlNodeIp the control node's own IP on the cluster network
      * @param serverIp the cluster's API endpoint, e.g. its public IP
      * @param etcdEndpoints external etcd client URLs, empty for stacked etcd
+     * @param componentArgs extra flags per component; etcd flags are left out with external etcd
      * @param kubeletConfig normalized kubelet configuration JSON, or null
      */
     public static String build(String kubernetesVersion, String controlNodeIp, String serverIp, int apiServerPort, List<String> etcdEndpoints,
             String token, String tokenTtl, String certificateKey, boolean haSupported,
-            Map<String, String> apiServerArgs, boolean auditPolicy, String kubeletConfig) {
+            Map<Component, Map<String, String>> componentArgs, boolean auditPolicy, String kubeletConfig) {
         return build(kubernetesVersion, controlNodeIp, serverIp, apiServerPort, etcdEndpoints, token, tokenTtl, certificateKey, haSupported,
-                apiServerArgs, auditPolicy, kubeletConfig, Collections.emptyList());
+                componentArgs, auditPolicy, kubeletConfig, Collections.emptyList());
     }
 
     /**
@@ -185,7 +228,7 @@ public final class KubeadmConfigBuilder {
      */
     public static String build(String kubernetesVersion, String controlNodeIp, String serverIp, int apiServerPort, List<String> etcdEndpoints,
             String token, String tokenTtl, String certificateKey, boolean haSupported,
-            Map<String, String> apiServerArgs, boolean auditPolicy, String kubeletConfig, List<String> extraCertSans) {
+            Map<Component, Map<String, String>> componentArgs, boolean auditPolicy, String kubeletConfig, List<String> extraCertSans) {
         boolean externalEtcd = !etcdEndpoints.isEmpty();
         boolean v1beta4;
         try {
@@ -208,6 +251,7 @@ public final class KubeadmConfigBuilder {
                     hostPathMount("audit-policy", AUDIT_POLICY_PATH, true, "File"),
                     hostPathMount("audit-log", AUDIT_LOG_DIR, false, "DirectoryOrCreate")));
         }
+        Map<String, String> apiServerArgs = componentArgs.get(Component.API_SERVER);
         if (MapUtils.isNotEmpty(apiServerArgs)) {
             extraArgs.putAll(new TreeMap<>(apiServerArgs));
             String admissionPlugins = extraArgs.get("enable-admission-plugins");
@@ -225,8 +269,19 @@ public final class KubeadmConfigBuilder {
             clusterConfiguration.put("controlPlaneEndpoint", String.format("%s:%d", serverIp, apiServerPort));
         }
         clusterConfiguration.put("apiServer", apiServer);
+        Map<String, String> controllerManagerArgs = componentArgs.get(Component.CONTROLLER_MANAGER);
+        if (MapUtils.isNotEmpty(controllerManagerArgs)) {
+            clusterConfiguration.put("controllerManager", Map.of("extraArgs", extraArgs(controllerManagerArgs, v1beta4)));
+        }
+        Map<String, String> schedulerArgs = componentArgs.get(Component.SCHEDULER);
+        if (MapUtils.isNotEmpty(schedulerArgs)) {
+            clusterConfiguration.put("scheduler", Map.of("extraArgs", extraArgs(schedulerArgs, v1beta4)));
+        }
+        Map<String, String> etcdArgs = componentArgs.get(Component.ETCD);
         if (externalEtcd) {
             clusterConfiguration.put("etcd", Map.of("external", Map.of("endpoints", etcdEndpoints)));
+        } else if (MapUtils.isNotEmpty(etcdArgs)) {
+            clusterConfiguration.put("etcd", Map.of("local", Map.of("extraArgs", extraArgs(etcdArgs, v1beta4))));
         }
 
         Map<String, Object> initConfiguration = document(kubeadmApiVersion, "InitConfiguration");
@@ -270,6 +325,22 @@ public final class KubeadmConfigBuilder {
         }
         return String.format("- path: %s\n    permissions: '0600'\n    owner: root:root\n    encoding: gz+b64\n    content: %s",
                 AUDIT_POLICY_PATH, Base64.getEncoder().encodeToString(compressed));
+    }
+
+    /**
+     * @return the etcd flags as systemd ExecStart continuation lines, or an empty string
+     */
+    public static String etcdServiceArgs(Map<String, String> etcdArgs) {
+        StringBuilder lines = new StringBuilder();
+        for (Map.Entry<String, String> arg : new TreeMap<>(etcdArgs).entrySet()) {
+            lines.append(String.format(" \\\n        --%s=%s", arg.getKey(), arg.getValue().replace("%", "%%")));
+        }
+        return lines.toString();
+    }
+
+    private static Object extraArgs(Map<String, String> args, boolean v1beta4) {
+        Map<String, String> sortedArgs = new TreeMap<>(args);
+        return v1beta4 ? toArgList(sortedArgs) : sortedArgs;
     }
 
     private static void validateKubeletConfigElement(JsonElement element) {

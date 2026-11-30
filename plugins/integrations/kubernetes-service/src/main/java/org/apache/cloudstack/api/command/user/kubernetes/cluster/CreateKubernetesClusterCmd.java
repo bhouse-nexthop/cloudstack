@@ -17,6 +17,7 @@
 package org.apache.cloudstack.api.command.user.kubernetes.cluster;
 
 import java.security.InvalidParameterException;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -252,6 +253,24 @@ public class CreateKubernetesClusterCmd extends BaseAsyncCreateCmd {
             since = "24.0.0")
     private Map apiServerArgs;
 
+    @Parameter(name = ApiConstants.ETCD_ARGS, type = CommandType.MAP,
+            description = "etcd arguments, without the leading dashes, for the stacked etcd members on the control nodes or for the etcd nodes. " +
+                    "Example: etcdargs[0].key=heartbeat-interval&etcdargs[0].value=500&etcdargs[1].key=election-timeout&etcdargs[1].value=5000",
+            since = "24.0.0")
+    private Map etcdArgs;
+
+    @Parameter(name = ApiConstants.CONTROLLER_MANAGER_ARGS, type = CommandType.MAP,
+            description = "kube-controller-manager arguments, without the leading dashes. " +
+                    "Example: controllermanagerargs[0].key=leader-elect-lease-duration&controllermanagerargs[0].value=60s",
+            since = "24.0.0")
+    private Map controllerManagerArgs;
+
+    @Parameter(name = ApiConstants.SCHEDULER_ARGS, type = CommandType.MAP,
+            description = "kube-scheduler arguments, without the leading dashes. " +
+                    "Example: schedulerargs[0].key=leader-elect-lease-duration&schedulerargs[0].value=60s",
+            since = "24.0.0")
+    private Map schedulerArgs;
+
     @Parameter(name = ApiConstants.KUBELET_CONFIG, type = CommandType.STRING, length = KubeadmConfigBuilder.MAX_KUBELET_CONFIG_LENGTH,
             description = "KubeletConfiguration fields as a JSON object, applied to every node of the cluster. " +
                     "Example: {\"systemReserved\":{\"cpu\":\"500m\",\"memory\":\"1Gi\"},\"kubeReserved\":{\"cpu\":\"250m\",\"memory\":\"512Mi\"}}. " +
@@ -442,19 +461,33 @@ public class CreateKubernetesClusterCmd extends BaseAsyncCreateCmd {
         return cniConfigId;
     }
 
-    public Map<String, String> getApiServerArgs() {
-        Map<String, String> args = new HashMap<>();
-        if (MapUtils.isNotEmpty(apiServerArgs)) {
-            for (Object arg : apiServerArgs.values()) {
-                Map<String, String> entry = (Map<String, String>) arg;
-                String name = entry.get(ApiConstants.KEY);
-                if (args.containsKey(name)) {
-                    throw new InvalidParameterValueException(String.format("kube-apiserver argument %s is given more than once", name));
-                }
-                args.put(name, entry.get(ApiConstants.VALUE));
-            }
+    /**
+     * @return the extra flags given for each component, leaving out components without any
+     */
+    public Map<KubeadmConfigBuilder.Component, Map<String, String>> getComponentArgs() {
+        Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs = new EnumMap<>(KubeadmConfigBuilder.Component.class);
+        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.API_SERVER, apiServerArgs);
+        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.ETCD, etcdArgs);
+        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.CONTROLLER_MANAGER, controllerManagerArgs);
+        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.SCHEDULER, schedulerArgs);
+        return componentArgs;
+    }
+
+    private static void putComponentArgs(Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs,
+            KubeadmConfigBuilder.Component component, Map argsParam) {
+        if (MapUtils.isEmpty(argsParam)) {
+            return;
         }
-        return args;
+        Map<String, String> args = new HashMap<>();
+        for (Object arg : argsParam.values()) {
+            Map<String, String> entry = (Map<String, String>) arg;
+            String name = entry.get(ApiConstants.KEY);
+            if (args.containsKey(name)) {
+                throw new InvalidParameterValueException(String.format("%s argument %s is given more than once", component.getProgram(), name));
+            }
+            args.put(name, entry.get(ApiConstants.VALUE));
+        }
+        componentArgs.put(component, args);
     }
 
     public String getKubeletConfig() {

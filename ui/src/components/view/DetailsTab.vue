@@ -144,7 +144,7 @@
           <div v-else-if="$route.meta.name === 'kubernetes' && item === 'cniconfigname'">
               <router-link :to="{ path: '/cniconfiguration/' + dataResource.cniconfigurationid }">{{ dataResource.cniconfigname }}</router-link>
           </div>
-          <div v-else-if="$route.meta.name === 'kubernetes' && item === 'apiserverargs'">
+          <div v-else-if="$route.meta.name === 'kubernetes' && ['apiserverargs', 'etcdargs', 'controllermanagerargs', 'schedulerargs'].includes(item)">
             <object-list-table :data-map="dataResource[item]" />
           </div>
           <div v-else-if="$route.meta.name === 'kubernetes' && item === 'kubeletconfig'" style="white-space: pre-wrap;">{{ formatJson(dataResource[item]) }}</div>

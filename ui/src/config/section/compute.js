@@ -596,7 +596,7 @@ export default {
         const filters = ['cloud.managed', 'external.managed']
         return filters
       },
-      details: ['name', 'description', 'zonename', 'kubernetesversionname', 'autoscalingenabled', 'csienabled', 'cephcsipool', 'minsize', 'maxsize', 'size', 'controlnodes', 'controlaffinitygroupnames', 'etcdnodes', 'etcdaffinitygroupnames', 'workeraffinitygroupnames', 'cpunumber', 'memory', 'keypair', 'cniconfigname', 'associatednetworkname', 'apiserversans', 'apiserverargs', 'kubeletconfig', 'auditpolicy', 'account', 'domain', 'zonename', 'clustertype', 'created', 'lasterror'],
+      details: ['name', 'description', 'zonename', 'kubernetesversionname', 'autoscalingenabled', 'csienabled', 'cephcsipool', 'minsize', 'maxsize', 'size', 'controlnodes', 'controlaffinitygroupnames', 'etcdnodes', 'etcdaffinitygroupnames', 'workeraffinitygroupnames', 'cpunumber', 'memory', 'keypair', 'cniconfigname', 'associatednetworkname', 'apiserversans', 'apiserverargs', 'etcdargs', 'controllermanagerargs', 'schedulerargs', 'kubeletconfig', 'auditpolicy', 'account', 'domain', 'zonename', 'clustertype', 'created', 'lasterror'],
       tabs: [
         {
           name: 'k8s',
