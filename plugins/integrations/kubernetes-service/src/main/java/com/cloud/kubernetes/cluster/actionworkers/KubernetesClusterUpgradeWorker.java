@@ -39,6 +39,7 @@ import com.cloud.kubernetes.cluster.KubernetesClusterVO;
 import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
 import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.kubernetes.version.KubernetesVersionManagerImpl;
 import com.cloud.network.Network;
@@ -387,20 +388,10 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpda
         if (node.annotated && !releaseNode(node.vm)) {
             throw new CloudRuntimeException(String.format("unable to uncordon node %s", name));
         }
+        // kubeadm rewrote its static pods and kubelet configuration from those of the cluster, so it has the node
+        // settings kubeadm holds
+        vmInstanceDetailsDao.removeDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL);
         logger.info("Upgraded node {} of Kubernetes cluster {} to Kubernetes version {}", name, kubernetesCluster, upgradeVersion);
-    }
-
-    /**
-     * Refuses to upgrade a control node while the others could not keep etcd and the Kubernetes API up without it. A
-     * control plane too small for that has them down while the static pods of the node restart, as kubeadm upgrades
-     * in place, and only needs etcd to be ready.
-     */
-    protected void checkControlPlaneCanLose(final Node node, final Map<String, NodeStatus> statuses) {
-        if (canRestartOneAtATime(CONTROL, countManagedNodes(CONTROL), isEtcdOnOwnNodes())) {
-            checkQuorum(node, statuses);
-        } else if (!isEtcdReady()) {
-            throw new CloudRuntimeException("etcd does not report ready");
-        }
     }
 
     protected void runUpgradeScriptWithRetries(final UserVm vm, final Pair<String, Integer> address, final boolean apply) {

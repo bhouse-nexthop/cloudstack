@@ -89,6 +89,28 @@
             </a-select>
           </a-form-item>
         </div>
+        <template v-if="apiParams.apiserverargs">
+          <a-divider orientation="left">{{ $t('label.cks.cluster.kubernetes.settings') }}</a-divider>
+          <a-alert type="info" :message="$t('message.kubernetes.cluster.update.node.settings')" style="margin-bottom: 12px" />
+          <a-form-item v-for="field in argFields" :key="field.name" :name="field.name" :ref="field.name">
+            <template #label>
+              <tooltip-label :title="$t('label.' + field.name)" :tooltip="$t('label.' + field.name + '.tooltip')"/>
+            </template>
+            <a-textarea
+              v-model:value="form[field.name]"
+              :auto-size="{ minRows: 1, maxRows: 10 }"
+              :placeholder="field.placeholder" />
+          </a-form-item>
+          <a-form-item name="kubeletconfig" ref="kubeletconfig">
+            <template #label>
+              <tooltip-label :title="$t('label.kubeletconfig')" :tooltip="apiParams.kubeletconfig.description"/>
+            </template>
+            <a-textarea
+              v-model:value="form.kubeletconfig"
+              :auto-size="{ minRows: 1, maxRows: 10 }"
+              placeholder='{"systemReserved":{"cpu":"500m","memory":"1Gi"}}' />
+          </a-form-item>
+        </template>
         <a-divider />
         <a-form-item v-if="canRollout" name="rollout" ref="rollout">
           <template #label>
@@ -155,7 +177,13 @@ export default {
       affinityGroups: [],
       affinityGroupLoading: false,
       templateNames: {},
-      initial: {}
+      initial: {},
+      argFields: [
+        { name: 'apiserverargs', placeholder: 'oidc-issuer-url=https://idp.example.com' },
+        { name: 'etcdargs', placeholder: 'heartbeat-interval=500\nelection-timeout=5000' },
+        { name: 'controllermanagerargs', placeholder: 'leader-elect-lease-duration=60s' },
+        { name: 'schedulerargs', placeholder: 'leader-elect-lease-duration=60s' }
+      ]
     }
   },
   beforeCreate () {
@@ -198,9 +226,20 @@ export default {
         values[nodeType + 'rootdisksize'] = this.resource[nodeType + 'rootdisksize']
         values[nodeType + 'affinitygroupids'] = (this.resource[nodeType + 'affinitygroupids'] || '').split(',').filter(id => id.trim() !== '')
       }
+      for (const field of this.argFields) {
+        values[field.name] = Object.entries(this.resource[field.name] || {}).sort(([a], [b]) => a.localeCompare(b))
+          .map(([name, value]) => `${name}=${value}`).join('\n')
+      }
+      values.kubeletconfig = this.formatJson(this.resource.kubeletconfig)
       this.initial = { ...values }
       this.form = reactive({ ...values, rollout: false, surge: false, maxunavailable: 1 })
-      this.rules = reactive({})
+      this.rules = reactive({
+        apiserverargs: [{ validator: this.validateArgs }],
+        etcdargs: [{ validator: this.validateArgs }],
+        controllermanagerargs: [{ validator: this.validateArgs }],
+        schedulerargs: [{ validator: this.validateArgs }],
+        kubeletconfig: [{ validator: this.validateKubeletConfig }]
+      })
       for (const nodeType of this.nodeTypes) {
         // the groups of a node type can be replaced, not removed
         if (values[nodeType + 'affinitygroupids'].length > 0) {
@@ -325,6 +364,9 @@ export default {
           add('nodeaffinitygroups', nodeType, 'affinitygroup', groups.join(','))
         }
       }
+      if (this.apiParams.apiserverargs) {
+        this.addNodeSettings(params, values)
+      }
       if (values.rollout) {
         params.rollout = true
         if (values.surge) {
@@ -335,6 +377,79 @@ export default {
         }
       }
       return params
+    },
+    /** The arguments and kubelet configuration that changed; an emptied one is reset to the defaults */
+    addNodeSettings (params, values) {
+      const reset = []
+      for (const field of this.argFields) {
+        const args = this.parseArgs(values[field.name])
+        if (this.argsKey(args) === this.argsKey(this.parseArgs(this.initial[field.name]))) {
+          continue
+        }
+        if (args.length === 0) {
+          reset.push(field.name)
+        }
+        args.forEach(([name, value], i) => {
+          params[`${field.name}[${i}].key`] = name
+          params[`${field.name}[${i}].value`] = value
+        })
+      }
+      const kubeletconfig = (values.kubeletconfig || '').trim()
+      if (this.formatJson(kubeletconfig) !== this.formatJson(this.initial.kubeletconfig)) {
+        if (kubeletconfig) {
+          params.kubeletconfig = JSON.stringify(JSON.parse(kubeletconfig))
+        } else {
+          reset.push('kubeletconfig')
+        }
+      }
+      if (reset.length > 0) {
+        params.resetnodesettings = reset.join(',')
+      }
+    },
+    parseArgs (text) {
+      return (text || '').split('\n').map(line => line.trim()).filter(line => line).map(line => {
+        const eq = line.indexOf('=')
+        if (eq < 0) {
+          return ['', '', line]
+        }
+        return [line.substring(0, eq).replace(/^-+/, '').trim(), line.substring(eq + 1).trim(), line]
+      })
+    },
+    argsKey (args) {
+      return args.map(([name, value]) => `${name}=${value}`).sort().join('\n')
+    },
+    formatJson (value) {
+      if (!value || !value.trim()) {
+        return ''
+      }
+      try {
+        return JSON.stringify(JSON.parse(value), null, 2)
+      } catch (e) {
+        return value.trim()
+      }
+    },
+    async validateArgs (rule, value) {
+      // an empty value is allowed, as by the API
+      const bad = this.parseArgs(value).find(([name]) => !name)
+      if (bad) {
+        return Promise.reject(this.$t('message.error.extra.args', [bad[2]]))
+      }
+      return Promise.resolve()
+    },
+    async validateKubeletConfig (rule, value) {
+      if (!value || !value.trim()) {
+        return Promise.resolve()
+      }
+      try {
+        const config = JSON.parse(value)
+        // an empty object is refused by the server: emptying the field clears it
+        if (config && typeof config === 'object' && !Array.isArray(config) && Object.keys(config).length > 0) {
+          return Promise.resolve()
+        }
+      } catch (e) {
+        // reported below
+      }
+      return Promise.reject(this.$t('message.error.kubelet.config'))
     },
     handleSubmit (e) {
       if (e) e.preventDefault()

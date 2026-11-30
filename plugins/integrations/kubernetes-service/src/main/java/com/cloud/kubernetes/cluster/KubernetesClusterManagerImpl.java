@@ -200,6 +200,7 @@ import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNod
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterActionWorker;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterAddWorker;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterCertificateWorker;
+import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterNodeSettingsWorker;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterDestroyWorker;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterNodeTaintWorker;
 import com.cloud.kubernetes.cluster.actionworkers.KubernetesClusterRemoveWorker;
@@ -228,6 +229,7 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterMigrationDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.cluster.utils.KubeadmConfigBuilder;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.kubernetes.version.KubernetesSupportedVersionVO;
 import com.cloud.kubernetes.version.KubernetesVersionManagerImpl;
@@ -318,10 +320,12 @@ import com.cloud.utils.fsm.StateMachine2;
 import com.cloud.utils.net.NetUtils;
 import com.cloud.vm.NicVO;
 import com.cloud.vm.UserVmService;
+import com.cloud.vm.VMInstanceDetailVO;
 import com.cloud.vm.VMInstanceVO;
 import com.cloud.vm.VirtualMachine;
 import com.cloud.vm.dao.NicDao;
 import com.cloud.vm.dao.VMInstanceDao;
+import com.cloud.vm.dao.VMInstanceDetailsDao;
 
 public class KubernetesClusterManagerImpl extends ManagerBase implements KubernetesClusterService {
 
@@ -377,6 +381,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     protected static final int KEY_ROTATION_LOCK_TIMEOUT = 1;
     private static final String NODE_SETTINGS_PARAMETERS = String.join(", ", ApiConstants.API_SERVER_ARGS, ApiConstants.ETCD_ARGS,
             ApiConstants.CONTROLLER_MANAGER_ARGS, ApiConstants.SCHEDULER_ARGS, ApiConstants.KUBELET_CONFIG, ApiConstants.AUDIT_POLICY);
+    private static final String NODE_SETTINGS_UPDATE_PARAMETERS = String.join(", ", KubernetesNodeSettings.PARAMETERS);
     private static final String PROJECT_KUBERNETES_ACCOUNT_FIRST_NAME = "Kubernetes";
     private static final String PROJECT_KUBERNETES_ACCOUNT_LAST_NAME = "Service User";
     // The ceph-csi values are written into Kubernetes manifests, so only characters that cannot break them are accepted
@@ -521,6 +526,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     RoleService roleService;
     @Inject
     ResourceLimitService resourceLimitService;
+    @Inject
+    VMInstanceDetailsDao vmInstanceDetailsDao;
 
     private void logMessage(final Level logLevel, final String message, final Exception e) {
         if (logLevel == Level.WARN) {
@@ -999,10 +1006,12 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         response.setWorkerNodeTemplateId(getTemplateUuid(kubernetesCluster.getWorkerNodeTemplateId()));
         response.setEtcdNodeTemplateId(getTemplateUuid(kubernetesCluster.getEtcdNodeTemplateId()));
         if (KubernetesCluster.ClusterType.CloudManaged.equals(kubernetesCluster.getClusterType())) {
-            Map<KubernetesClusterNodeType, Integer> outOfDate = countOutOfDateNodes(kubernetesCluster);
+            Set<Long> settingsOutOfDate = getVmIdsWithOutOfDateSettings(kubernetesCluster);
+            Map<KubernetesClusterNodeType, Integer> outOfDate = countOutOfDateNodes(kubernetesCluster, settingsOutOfDate);
             response.setControlNodesOutOfDate(outOfDate.get(CONTROL));
             response.setWorkerNodesOutOfDate(outOfDate.get(WORKER));
             response.setEtcdNodesOutOfDate(outOfDate.get(ETCD));
+            response.setNodeSettingsOutOfDate(settingsOutOfDate.size());
             KubernetesClusterDetailsVO lastError = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), ROLLOUT_LAST_ERROR_DETAIL);
             response.setLastError(lastError == null ? null : lastError.getValue());
         }
@@ -1248,15 +1257,19 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         cmd.getComponentArgs().forEach(KubeadmConfigBuilder::validateArgs);
         KubeadmConfigBuilder.normalizeKubeletConfig(cmd.getKubeletConfig());
         KubeadmConfigBuilder.validateAuditPolicy(cmd.getAuditPolicy());
+        checkNodeSettingsVersion(clusterKubernetesVersion, NODE_SETTINGS_PARAMETERS);
+    }
+
+    /** Refuses node settings on a Kubernetes version below {@link KubeadmConfigBuilder#MIN_KUBERNETES_VERSION} */
+    protected static void checkNodeSettingsVersion(KubernetesSupportedVersion version, String parameters) {
         boolean supported;
         try {
-            supported = KubernetesVersionManagerImpl.compareSemanticVersions(clusterKubernetesVersion.getSemanticVersion(), KubeadmConfigBuilder.MIN_KUBERNETES_VERSION) >= 0;
+            supported = version != null && KubernetesVersionManagerImpl.compareSemanticVersions(version.getSemanticVersion(), KubeadmConfigBuilder.MIN_KUBERNETES_VERSION) >= 0;
         } catch (IllegalArgumentException e) {
             supported = false;
         }
         if (!supported) {
-            throw new InvalidParameterValueException(String.format("%s need Kubernetes version %s or above",
-                    NODE_SETTINGS_PARAMETERS, KubeadmConfigBuilder.MIN_KUBERNETES_VERSION));
+            throw new InvalidParameterValueException(String.format("%s need Kubernetes version %s or above", parameters, KubeadmConfigBuilder.MIN_KUBERNETES_VERSION));
         }
     }
 
@@ -3417,6 +3430,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                     if (!converted && hasNodeTypeServiceOfferings(cluster)) {
                         markMigrationApplied(cluster.getId(), NodeTypeSettingsMigration.ID);
                     }
+                    storeNodeSettings(cluster, cmd);
                     if (worker != null) {
                         checkUnrollableNodeTypes(cluster, unrollable, outOfDateBefore, cmd.isSurge());
                     }
@@ -3446,7 +3460,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     protected KubernetesClusterRollingUpdateWorker createRollingUpdateWorker(KubernetesCluster cluster, int maxUnavailable) {
-        KubernetesClusterRollingUpdateWorker worker = new KubernetesClusterRollingUpdateWorker(cluster, maxUnavailable, this);
+        KubernetesClusterRollingUpdateWorker worker = new KubernetesClusterNodeSettingsWorker(cluster, maxUnavailable, this);
         return ComponentContext.inject(worker);
     }
 
@@ -3454,7 +3468,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     protected boolean cancelRollout(UpdateKubernetesClusterCmd cmd, KubernetesClusterVO cluster) {
         if (cmd.isRollout() || cmd.getMaxUnavailable() != null || cmd.isSurge() || MapUtils.isNotEmpty(cmd.getServiceOfferingNodeTypeMap())
                 || MapUtils.isNotEmpty(cmd.getRootDiskSizeNodeTypeMap()) || MapUtils.isNotEmpty(cmd.getAffinityGroupNodeTypeMap())
-                || MapUtils.isNotEmpty(cmd.getTemplateNodeTypeMap())) {
+                || MapUtils.isNotEmpty(cmd.getTemplateNodeTypeMap()) || hasNodeSettings(cmd)) {
             throw new InvalidParameterValueException(String.format("%s takes no other parameter", ApiConstants.CANCEL_ROLLOUT));
         }
         if (!KubernetesCluster.State.Updating.equals(cluster.getState())) {
@@ -3470,11 +3484,13 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         final Map<String, Long> rootDiskSizes = cmd.getRootDiskSizeNodeTypeMap();
         final Map<String, List<Long>> affinityGroups = cmd.getAffinityGroupNodeTypeMap();
         final Map<String, Long> templates = cmd.getTemplateNodeTypeMap();
-        if (!cmd.isRollout() && MapUtils.isEmpty(offerings) && MapUtils.isEmpty(rootDiskSizes) && MapUtils.isEmpty(affinityGroups) && MapUtils.isEmpty(templates)) {
-            throw new InvalidParameterValueException(String.format("Nothing to update for Kubernetes cluster %s: pass %s, %s, %s, %s or %s=true", kubernetesCluster.getName(),
+        if (!cmd.isRollout() && MapUtils.isEmpty(offerings) && MapUtils.isEmpty(rootDiskSizes) && MapUtils.isEmpty(affinityGroups) && MapUtils.isEmpty(templates)
+                && !hasNodeSettings(cmd)) {
+            throw new InvalidParameterValueException(String.format("Nothing to update for Kubernetes cluster %s: pass %s, %s, %s, %s, %s, %s or %s=true", kubernetesCluster.getName(),
                     ApiConstants.NODE_TYPE_OFFERING_MAP, ApiConstants.NODE_TYPE_ROOT_DISK_SIZE_MAP, ApiConstants.NODE_TYPE_AFFINITY_GROUP_MAP,
-                    ApiConstants.NODE_TYPE_TEMPLATE_MAP, ApiConstants.ROLLOUT));
+                    ApiConstants.NODE_TYPE_TEMPLATE_MAP, NODE_SETTINGS_UPDATE_PARAMETERS, ApiConstants.RESET_NODE_SETTINGS, ApiConstants.ROLLOUT));
         }
+        validateNodeSettingsUpdate(cmd, kubernetesCluster);
         if (cmd.isSurge() && !cmd.isRollout()) {
             throw new InvalidParameterValueException(String.format("%s can only be passed with %s=true", ApiConstants.SURGE, ApiConstants.ROLLOUT));
         }
@@ -3498,7 +3514,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                         "for some to keep running the workloads", ApiConstants.MAX_UNAVAILABLE, workers, kubernetesCluster.getName()));
             }
         }
-        final boolean hasEtcdNodes = kubernetesCluster.getEtcdNodeCount() != null && kubernetesCluster.getEtcdNodeCount() > 0;
+        final boolean hasEtcdNodes = KubernetesClusterUtil.isEtcdOnOwnNodes(kubernetesCluster);
         if (MapUtils.isNotEmpty(offerings)) {
             final KubernetesSupportedVersion clusterVersion = kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId());
             if (clusterVersion == null) {
@@ -3538,7 +3554,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     protected void checkNodeTemplates(KubernetesClusterVO cluster, Map<String, Long> templates, List<KubernetesClusterVmMapVO> vmMaps) {
-        final boolean hasEtcdNodes = cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0;
+        final boolean hasEtcdNodes = KubernetesClusterUtil.isEtcdOnOwnNodes(cluster);
         for (Map.Entry<String, Long> entry : Objects.requireNonNullElse(templates, Map.<String, Long>of()).entrySet()) {
             KubernetesClusterNodeType nodeType = checkUpdatableNodeType(entry.getKey(), hasEtcdNodes, ApiConstants.NODE_TYPE_TEMPLATE_MAP);
             checkNodeTemplate(cluster, nodeType, templateDao.findById(entry.getValue()), vmMaps, templates);
@@ -3597,7 +3613,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      */
     protected Set<KubernetesClusterNodeType> getUnrollableNodeTypes(KubernetesClusterVO cluster) {
         List<KubernetesClusterVmMapVO> vmMaps = kubernetesClusterVmMapDao.listByClusterId(cluster.getId());
-        boolean hasEtcdNodes = cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0;
+        boolean hasEtcdNodes = KubernetesClusterUtil.isEtcdOnOwnNodes(cluster);
         Set<KubernetesClusterNodeType> types = new HashSet<>();
         for (KubernetesClusterNodeType nodeType : List.of(CONTROL, ETCD)) {
             int members = KubernetesClusterUtil.countManagedNodes(vmMaps, nodeType);
@@ -3622,7 +3638,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      */
     protected void checkUnrollableNodeTypes(KubernetesClusterVO cluster, Set<KubernetesClusterNodeType> unrollable, Set<Long> outOfDateBefore, boolean surge) {
         List<KubernetesClusterVmMapVO> vmMaps = kubernetesClusterVmMapDao.listByClusterId(cluster.getId());
-        boolean etcdOnOwnNodes = cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0;
+        boolean etcdOnOwnNodes = KubernetesClusterUtil.isEtcdOnOwnNodes(cluster);
         for (KubernetesClusterNodeType nodeType : List.of(CONTROL, ETCD, WORKER)) {
             int members = KubernetesClusterUtil.countManagedNodes(vmMaps, nodeType);
             String refusal = KubernetesClusterRollingUpdateWorker.getReplaceRefusal(nodeType, members, hasExternalLoadBalancer(cluster.getId()));
@@ -3970,14 +3986,153 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         return null;
     }
 
+    private boolean hasNodeSettings(UpdateKubernetesClusterCmd cmd) {
+        return !cmd.getComponentArgs().isEmpty() || cmd.getKubeletConfig() != null || !cmd.getResetNodeSettings().isEmpty();
+    }
+
+    /**
+     * Refuses node settings that are not valid, or would be given and reset at once; a cluster needs the Kubernetes
+     * version node settings need at create to take any
+     */
+    protected void validateNodeSettingsUpdate(UpdateKubernetesClusterCmd cmd, KubernetesClusterVO cluster) {
+        if (!hasNodeSettings(cmd)) {
+            return;
+        }
+        Set<String> given = new HashSet<>();
+        cmd.getComponentArgs().forEach((component, args) -> {
+            KubeadmConfigBuilder.validateArgs(component, args);
+            given.add(component.getParameter());
+        });
+        if (cmd.getKubeletConfig() != null) {
+            if (KubeadmConfigBuilder.normalizeKubeletConfig(cmd.getKubeletConfig()) == null) {
+                throw new InvalidParameterValueException(String.format("%s can not be empty; pass it in %s to remove it", ApiConstants.KUBELET_CONFIG,
+                        ApiConstants.RESET_NODE_SETTINGS));
+            }
+            given.add(ApiConstants.KUBELET_CONFIG);
+        }
+        if ((given.contains(ApiConstants.ETCD_ARGS) || cmd.getResetNodeSettings().contains(ApiConstants.ETCD_ARGS))
+                && KubernetesClusterUtil.isEtcdOnOwnNodes(cluster) && hasExternalLoadBalancer(cluster.getId())) {
+            throw new InvalidParameterValueException(String.format("%s can not change on this cluster: its etcd nodes can not be reached over SSH behind the " +
+                    "external load balancer", ApiConstants.ETCD_ARGS));
+        }
+        if (cmd.getKubeletConfig() != null || cmd.getResetNodeSettings().contains(ApiConstants.KUBELET_CONFIG)) {
+            KubernetesClusterDetailsVO stored = kubernetesClusterDetailsDao.findDetail(cluster.getId(), ApiConstants.KUBELET_CONFIG);
+            String field = KubernetesNodeSettings.getChangedCheckpointedField(stored == null ? null : stored.getValue(),
+                    cmd.getKubeletConfig() == null ? null : KubeadmConfigBuilder.normalizeKubeletConfig(cmd.getKubeletConfig()));
+            if (field != null) {
+                throw new InvalidParameterValueException(String.format("%s can only be set when the cluster is created: the kubelet keeps it in a checkpoint and does " +
+                        "not start with another value", field));
+            }
+        }
+        for (String parameter : cmd.getResetNodeSettings()) {
+            if (!KubernetesNodeSettings.PARAMETERS.contains(parameter)) {
+                throw new InvalidParameterValueException(String.format("%s takes %s, not %s", ApiConstants.RESET_NODE_SETTINGS, NODE_SETTINGS_UPDATE_PARAMETERS, parameter));
+            }
+            if (given.contains(parameter)) {
+                throw new InvalidParameterValueException(String.format("%s is both given and in %s", parameter, ApiConstants.RESET_NODE_SETTINGS));
+            }
+        }
+        if (given.isEmpty()) {
+            return;
+        }
+        checkNodeSettingsVersion(kubernetesSupportedVersionDao.findById(cluster.getKubernetesVersionId()), NODE_SETTINGS_UPDATE_PARAMETERS);
+    }
+
+    /**
+     * Stores the node settings of the command. Before the first change, it records what the cluster was created with:
+     * the flags and fields CKS set, which it is to manage from then on, and the settings its nodes and kubeadm
+     * configuration hold, which a rollout brings to the new ones.
+     */
+    protected void storeNodeSettings(KubernetesClusterVO cluster, UpdateKubernetesClusterCmd cmd) {
+        if (!hasNodeSettings(cmd)) {
+            return;
+        }
+        final long clusterId = cluster.getId();
+        Map<String, String> before = getNodeSettings(clusterId);
+        // a cluster with no node yet (created without starting it) builds its nodes with the new settings
+        final boolean hasNodes = !kubernetesClusterVmMapDao.listByClusterId(clusterId).isEmpty();
+        if (hasNodes && kubernetesClusterDetailsDao.findDetail(clusterId, KubernetesNodeSettings.MANAGED_DETAIL) == null) {
+            kubernetesClusterDetailsDao.addDetail(clusterId, KubernetesNodeSettings.MANAGED_DETAIL,
+                    KubernetesNodeSettings.namesToJson(KubernetesNodeSettings.getNames(before, hasAuditPolicy(clusterId))), false);
+        }
+        if (hasNodes && kubernetesClusterDetailsDao.findDetail(clusterId, KubernetesNodeSettings.APPLIED_DETAIL) == null) {
+            kubernetesClusterDetailsDao.addDetail(clusterId, KubernetesNodeSettings.APPLIED_DETAIL,
+                    KubernetesNodeSettings.digestsToJson(KubernetesNodeSettings.digests(before, KubernetesClusterUtil.isEtcdOnOwnNodes(cluster))), false);
+        }
+        cmd.getComponentArgs().forEach((component, args) ->
+                kubernetesClusterDetailsDao.addDetail(clusterId, component.getParameter(), KubeadmConfigBuilder.argsToJson(args), true));
+        if (cmd.getKubeletConfig() != null) {
+            kubernetesClusterDetailsDao.addDetail(clusterId, ApiConstants.KUBELET_CONFIG, KubeadmConfigBuilder.normalizeKubeletConfig(cmd.getKubeletConfig()), true);
+        }
+        for (String parameter : cmd.getResetNodeSettings()) {
+            kubernetesClusterDetailsDao.removeDetail(clusterId, parameter);
+        }
+        logger.info("Stored the node settings {} of Kubernetes cluster {}, reset {}", cmd.getComponentArgs().keySet(), cluster, cmd.getResetNodeSettings());
+    }
+
+    /** The node settings of a cluster that are set, by parameter, see {@link KubernetesNodeSettings#PARAMETERS} */
+    public Map<String, String> getNodeSettings(long clusterId) {
+        Map<String, String> settings = new HashMap<>(kubernetesClusterDetailsDao.listDetailsKeyPairs(clusterId, KubernetesNodeSettings.PARAMETERS));
+        settings.values().removeIf(StringUtils::isEmpty);
+        return settings;
+    }
+
+    public boolean hasAuditPolicy(long clusterId) {
+        KubernetesClusterDetailsVO detail = kubernetesClusterDetailsDao.findDetail(clusterId, ApiConstants.AUDIT_POLICY);
+        return detail != null && StringUtils.isNotEmpty(detail.getValue());
+    }
+
+    /**
+     * The digests, by node type, of the node settings the kubeadm configuration of the cluster holds, which the nodes
+     * that join it get: those it was created with until settings are changed, then those a rollout applied last
+     */
+    public Map<String, String> getAppliedNodeSettingsDigests(KubernetesCluster cluster, Map<String, String> settings) {
+        KubernetesClusterDetailsVO detail = kubernetesClusterDetailsDao.findDetail(cluster.getId(), KubernetesNodeSettings.APPLIED_DETAIL);
+        Map<String, String> applied = detail == null ? null : KubernetesNodeSettings.digestsFromJson(detail.getValue());
+        return applied != null ? applied : KubernetesNodeSettings.digests(settings, KubernetesClusterUtil.isEtcdOnOwnNodes(cluster));
+    }
+
+    /** The digest of the node settings a node runs with: those applied to it, or else those of the kubeadm configuration it joined with */
+    public String getNodeSettingsDigest(KubernetesClusterVmMapVO vmMap, Map<String, String> applied) {
+        VMInstanceDetailVO detail = vmInstanceDetailsDao.findDetail(vmMap.getVmId(), KubernetesNodeSettings.NODE_DETAIL);
+        return detail != null ? detail.getValue() : applied.get(KubernetesClusterUtil.getNodeType(vmMap).name());
+    }
+
+    /** The nodes CKS manages that do not run with the node settings of the cluster */
+    public List<KubernetesClusterVmMapVO> getNodesWithOutOfDateSettings(KubernetesCluster cluster) {
+        if (kubernetesClusterDetailsDao.findDetail(cluster.getId(), KubernetesNodeSettings.APPLIED_DETAIL) == null) {
+            // the settings never changed: every node has those the cluster was created with
+            return List.of();
+        }
+        Map<String, String> settings = getNodeSettings(cluster.getId());
+        Map<String, String> applied = getAppliedNodeSettingsDigests(cluster, settings);
+        Map<String, String> wanted = KubernetesNodeSettings.digests(settings, KubernetesClusterUtil.isEtcdOnOwnNodes(cluster));
+        List<KubernetesClusterVmMapVO> outOfDate = new ArrayList<>();
+        for (KubernetesClusterVmMapVO vmMap : kubernetesClusterVmMapDao.listByClusterId(cluster.getId())) {
+            if (!vmMap.isExternalNode() && !Objects.equals(getNodeSettingsDigest(vmMap, applied), wanted.get(KubernetesClusterUtil.getNodeType(vmMap).name()))) {
+                outOfDate.add(vmMap);
+            }
+        }
+        return outOfDate;
+    }
+
+    protected Set<Long> getVmIdsWithOutOfDateSettings(KubernetesCluster cluster) {
+        return getNodesWithOutOfDateSettings(cluster).stream().map(KubernetesClusterVmMapVO::getVmId).collect(Collectors.toSet());
+    }
+
     protected Map<KubernetesClusterNodeType, Integer> countOutOfDateNodes(KubernetesCluster cluster) {
+        return countOutOfDateNodes(cluster, getVmIdsWithOutOfDateSettings(cluster));
+    }
+
+    /** The nodes of each type that differ from the settings of their type, or do not run with the node settings of the cluster */
+    protected Map<KubernetesClusterNodeType, Integer> countOutOfDateNodes(KubernetesCluster cluster, Set<Long> settingsOutOfDate) {
         Map<KubernetesClusterNodeType, Integer> counts = new HashMap<>(Map.of(CONTROL, 0, WORKER, 0));
-        if (cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0) {
+        if (KubernetesClusterUtil.isEtcdOnOwnNodes(cluster)) {
             counts.put(ETCD, 0);
         }
         for (KubernetesClusterVmMapVO vmMap : kubernetesClusterVmMapDao.listByClusterId(cluster.getId())) {
             VMInstanceVO vm = vmMap.isExternalNode() ? null : vmInstanceDao.findById(vmMap.getVmId());
-            if (vm != null && getNodeOutOfDateReason(cluster, vmMap, vm) != null) {
+            if (vm != null && (getNodeOutOfDateReason(cluster, vmMap, vm) != null || settingsOutOfDate.contains(vm.getId()))) {
                 counts.merge(KubernetesClusterUtil.getNodeType(vmMap), 1, Integer::sum);
             }
         }

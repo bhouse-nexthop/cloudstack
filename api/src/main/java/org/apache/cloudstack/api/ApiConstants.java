@@ -1349,6 +1349,8 @@ public class ApiConstants {
     public static final String CONTROL_NODES_OUT_OF_DATE = "controlnodesoutofdate";
     public static final String WORKER_NODES_OUT_OF_DATE = "workernodesoutofdate";
     public static final String ETCD_NODES_OUT_OF_DATE = "etcdnodesoutofdate";
+    public static final String NODE_SETTINGS_OUT_OF_DATE = "nodesettingsoutofdate";
+    public static final String RESET_NODE_SETTINGS = "resetnodesettings";
     public static final String ROLLOUT = "rollout";
     public static final String CANCEL_ROLLOUT = "cancelrollout";
     public static final String MAX_UNAVAILABLE = "maxunavailable";

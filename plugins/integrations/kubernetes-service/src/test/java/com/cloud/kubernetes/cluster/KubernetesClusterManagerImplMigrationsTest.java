@@ -83,6 +83,9 @@ public class KubernetesClusterManagerImplMigrationsTest {
     KubernetesClusterMigrationDao kubernetesClusterMigrationDao;
     @Mock
     AccountManager accountManager;
+    /** no APPLIED_DETAIL: the node settings never changed */
+    @Mock
+    com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao kubernetesClusterDetailsDao;
 
     @Spy
     @InjectMocks

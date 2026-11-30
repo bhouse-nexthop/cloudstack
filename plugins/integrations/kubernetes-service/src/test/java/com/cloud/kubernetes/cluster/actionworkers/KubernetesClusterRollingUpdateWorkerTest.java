@@ -55,6 +55,7 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersionVO;
 import com.cloud.kubernetes.version.dao.KubernetesSupportedVersionDao;
 import com.cloud.dc.dao.DataCenterDao;
@@ -1149,6 +1150,8 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(recreating.isEmpty());
         Mockito.verify(launchPermissionDao, Mockito.never()).persist(Mockito.any());
         Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
+        // it joined again with the kubelet configuration of the cluster
+        Mockito.verify(vmDetailsDao).removeDetail(Mockito.anyLong(), Mockito.eq(KubernetesNodeSettings.NODE_DETAIL));
     }
 
     @Test
@@ -1358,7 +1361,10 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     public void aRestoreRefusedBeforeTheRootDiskWasReplacedLeavesNoRecreateDetail() throws Exception {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
         addStackedControlPlane(1);
-        addNode("w1", WORKER, NEW_OFFERING);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        VMInstanceDetailVO settings = Mockito.mock(VMInstanceDetailVO.class);
+        Mockito.when(settings.getValue()).thenReturn("digest");
+        Mockito.when(vmDetailsDao.findDetail(w1.getId(), KubernetesNodeSettings.NODE_DETAIL)).thenReturn(settings);
         Mockito.doThrow(new CloudRuntimeException("refused")).when(itMgr)
                 .restoreVirtualMachine(Mockito.anyLong(), Mockito.eq(NEW_TEMPLATE), Mockito.isNull(), Mockito.eq(false), Mockito.anyMap());
 
@@ -1366,6 +1372,8 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertTrue(calls.toString(), calls.contains("stop:w1"));
         Assert.assertTrue(recreating.isEmpty());
+        // it keeps the record of the node settings it runs with
+        Mockito.verify(vmDetailsDao).addDetail(w1.getId(), KubernetesNodeSettings.NODE_DETAIL, "digest", false);
     }
 
     @Test
