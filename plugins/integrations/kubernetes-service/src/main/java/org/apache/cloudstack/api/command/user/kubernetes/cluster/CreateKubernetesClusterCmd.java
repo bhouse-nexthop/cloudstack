@@ -17,8 +17,6 @@
 package org.apache.cloudstack.api.command.user.kubernetes.cluster;
 
 import java.security.InvalidParameterException;
-import java.util.EnumMap;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -62,7 +60,6 @@ import org.apache.cloudstack.api.response.ZoneResponse;
 import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
 import org.apache.cloudstack.framework.config.impl.ConfigurationVO;
-import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 
 import com.cloud.kubernetes.cluster.KubernetesCluster;
@@ -465,29 +462,7 @@ public class CreateKubernetesClusterCmd extends BaseAsyncCreateCmd {
      * @return the extra flags given for each component, leaving out components without any
      */
     public Map<KubeadmConfigBuilder.Component, Map<String, String>> getComponentArgs() {
-        Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs = new EnumMap<>(KubeadmConfigBuilder.Component.class);
-        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.API_SERVER, apiServerArgs);
-        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.ETCD, etcdArgs);
-        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.CONTROLLER_MANAGER, controllerManagerArgs);
-        putComponentArgs(componentArgs, KubeadmConfigBuilder.Component.SCHEDULER, schedulerArgs);
-        return componentArgs;
-    }
-
-    private static void putComponentArgs(Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs,
-            KubeadmConfigBuilder.Component component, Map argsParam) {
-        if (MapUtils.isEmpty(argsParam)) {
-            return;
-        }
-        Map<String, String> args = new HashMap<>();
-        for (Object arg : argsParam.values()) {
-            Map<String, String> entry = (Map<String, String>) arg;
-            String name = entry.get(ApiConstants.KEY);
-            if (args.containsKey(name)) {
-                throw new InvalidParameterValueException(String.format("%s argument %s is given more than once", component.getProgram(), name));
-            }
-            args.put(name, entry.get(ApiConstants.VALUE));
-        }
-        componentArgs.put(component, args);
+        return KubeadmConfigBuilder.componentArgsFromParameters(apiServerArgs, etcdArgs, controllerManagerArgs, schedulerArgs);
     }
 
     public String getKubeletConfig() {

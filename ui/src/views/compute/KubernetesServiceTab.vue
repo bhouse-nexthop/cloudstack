@@ -26,6 +26,7 @@
         <a-alert v-if="nodesOutOfDate > 0 && canRollout" type="warning" show-icon style="margin-bottom: 12px">
           <template #message>
             {{ $t('message.kubernetes.cluster.nodes.out.of.date', { count: nodesOutOfDate }) }}
+            <span v-if="resource.nodesettingsoutofdate > 0">{{ $t('message.kubernetes.cluster.node.settings.out.of.date', { count: resource.nodesettingsoutofdate }) }}</span>
             <a-popconfirm v-if="rollableOutOfDate > 0" :title="$t('message.kubernetes.cluster.rollout')" @confirm="rollout">
               <a-button size="small" type="primary" style="margin-left: 8px" :loading="rolloutLoading">{{ $t('label.kubernetes.cluster.rollout') }}</a-button>
             </a-popconfirm>
@@ -288,7 +289,8 @@ export default {
       const r = this.resource
       const control = (r.etcdnodes > 0 ? r.controlnodes >= 2 : r.controlnodes >= 3) ? (r.controlnodesoutofdate || 0) : 0
       const etcd = r.etcdnodes >= 3 ? (r.etcdnodesoutofdate || 0) : 0
-      return control + (r.workernodesoutofdate || 0) + etcd
+      // node settings are applied in place, on any node
+      return Math.max(control + (r.workernodesoutofdate || 0) + etcd, r.nodesettingsoutofdate || 0)
     },
     canRollout () {
       return ['Running', 'Alert'].includes(this.resource.state) && 'updateKubernetesCluster' in this.$store.getters.apis

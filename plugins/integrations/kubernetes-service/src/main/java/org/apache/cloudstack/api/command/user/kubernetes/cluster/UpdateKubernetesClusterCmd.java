@@ -44,6 +44,7 @@ import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterEventTypes;
 import com.cloud.kubernetes.cluster.KubernetesClusterService;
 import com.cloud.kubernetes.cluster.KubernetesServiceHelper;
+import com.cloud.kubernetes.cluster.utils.KubeadmConfigBuilder;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.vm.VmDetailConstants;
 
@@ -53,7 +54,10 @@ import com.cloud.vm.VmDetailConstants;
                 "drained, stopped, changed and started again, one at a time, or maxunavailable worker nodes at a time. A worker node with " +
                 "another template is recreated from the new one, keeping its name and addresses. A control or etcd node with another template, " +
                 "and with surge=true a worker node too, is replaced: a new node is created with the settings of its type, joins the cluster, " +
-                "and the old one is drained and removed. A rollout that fails is resumed by calling this API again with rollout=true",
+                "and the old one is drained and removed. A rollout that fails is resumed by calling this API again with rollout=true. " +
+                "The kube-apiserver, etcd, kube-controller-manager and kube-scheduler arguments and the kubelet configuration are stored too, and a " +
+                "rollout applies them without restarting the nodes: the kubeadm configuration of the cluster first, then the etcd nodes, the control " +
+                "nodes and the worker nodes one at a time, each component restarted with them and healthy again before the next",
         responseObject = KubernetesClusterResponse.class,
         responseView = ResponseObject.ResponseView.Restricted,
         entityType = {KubernetesCluster.class},
@@ -127,6 +131,42 @@ public class UpdateKubernetesClusterCmd extends BaseAsyncCmd {
                     "False by default; control and etcd nodes with another template are always replaced")
     private Boolean surge;
 
+    @Parameter(name = ApiConstants.API_SERVER_ARGS, type = CommandType.MAP,
+            description = "kube-apiserver arguments, without the leading dashes. They replace those set before. " +
+                    "Example: apiserverargs[0].key=oidc-issuer-url&apiserverargs[0].value=https://idp.example.com",
+            since = "24.0.0")
+    private Map apiServerArgs;
+
+    @Parameter(name = ApiConstants.ETCD_ARGS, type = CommandType.MAP,
+            description = "etcd arguments, without the leading dashes, for the stacked etcd members on the control nodes or for the etcd nodes. " +
+                    "They replace those set before. Example: etcdargs[0].key=heartbeat-interval&etcdargs[0].value=500",
+            since = "24.0.0")
+    private Map etcdArgs;
+
+    @Parameter(name = ApiConstants.CONTROLLER_MANAGER_ARGS, type = CommandType.MAP,
+            description = "kube-controller-manager arguments, without the leading dashes. They replace those set before. " +
+                    "Example: controllermanagerargs[0].key=leader-elect-lease-duration&controllermanagerargs[0].value=60s",
+            since = "24.0.0")
+    private Map controllerManagerArgs;
+
+    @Parameter(name = ApiConstants.SCHEDULER_ARGS, type = CommandType.MAP,
+            description = "kube-scheduler arguments, without the leading dashes. They replace those set before. " +
+                    "Example: schedulerargs[0].key=leader-elect-lease-duration&schedulerargs[0].value=60s",
+            since = "24.0.0")
+    private Map schedulerArgs;
+
+    @Parameter(name = ApiConstants.KUBELET_CONFIG, type = CommandType.STRING, length = KubeadmConfigBuilder.MAX_KUBELET_CONFIG_LENGTH,
+            description = "KubeletConfiguration fields as a JSON object, for every node of the cluster. They replace those set before. " +
+                    "Example: {\"systemReserved\":{\"cpu\":\"500m\",\"memory\":\"1Gi\"}}",
+            since = "24.0.0")
+    private String kubeletConfig;
+
+    @Parameter(name = ApiConstants.RESET_NODE_SETTINGS, type = CommandType.LIST, collectionType = CommandType.STRING,
+            description = "The settings to remove, which brings back the defaults of kubeadm on the nodes: any of apiserverargs, etcdargs, " +
+                    "controllermanagerargs, schedulerargs and kubeletconfig",
+            since = "24.0.0")
+    private List<String> resetNodeSettings;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -169,6 +209,19 @@ public class UpdateKubernetesClusterCmd extends BaseAsyncCmd {
 
     public Map<String, List<Long>> getAffinityGroupNodeTypeMap() {
         return kubernetesServiceHelper.getAffinityGroupNodeTypeMap(affinityGroupNodeTypeMap);
+    }
+
+    /** The arguments given for each component, leaving out the components without any */
+    public Map<KubeadmConfigBuilder.Component, Map<String, String>> getComponentArgs() {
+        return KubeadmConfigBuilder.componentArgsFromParameters(apiServerArgs, etcdArgs, controllerManagerArgs, schedulerArgs);
+    }
+
+    public String getKubeletConfig() {
+        return kubeletConfig;
+    }
+
+    public List<String> getResetNodeSettings() {
+        return resetNodeSettings == null ? List.of() : resetNodeSettings;
     }
 
     public boolean isRollout() {

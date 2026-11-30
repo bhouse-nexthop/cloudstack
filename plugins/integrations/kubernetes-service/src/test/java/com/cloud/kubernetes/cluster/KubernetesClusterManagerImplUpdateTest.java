@@ -62,6 +62,8 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterMigrationDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.cluster.migrations.NodeTypeSettingsMigration;
+import com.cloud.kubernetes.cluster.utils.KubeadmConfigBuilder;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersionVO;
 import com.cloud.kubernetes.version.dao.KubernetesSupportedVersionDao;
 import com.cloud.service.ServiceOfferingVO;
@@ -83,9 +85,11 @@ import com.cloud.utils.db.Transaction;
 import com.cloud.utils.db.TransactionCallback;
 import com.cloud.utils.fsm.NoTransitionException;
 import com.cloud.utils.exception.CloudRuntimeException;
+import com.cloud.vm.VMInstanceDetailVO;
 import com.cloud.vm.VMInstanceVO;
 import com.cloud.vm.VirtualMachine;
 import com.cloud.vm.dao.VMInstanceDao;
+import com.cloud.vm.dao.VMInstanceDetailsDao;
 
 /** Tests of updateKubernetesCluster: validation, the stored settings, cancel, and the Updating state */
 @RunWith(MockitoJUnitRunner.Silent.class)
@@ -130,6 +134,8 @@ public class KubernetesClusterManagerImplUpdateTest {
     TemplateDataStoreDao templateDataStoreDao;
     @Mock
     com.cloud.dc.dao.DataCenterDao dataCenterDao;
+    @Mock
+    VMInstanceDetailsDao vmInstanceDetailsDao;
 
     @Spy
     @InjectMocks
@@ -753,7 +759,7 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertNull(manager.getNodeOutOfDateReason(cluster, vmMaps.get(3), largeDisk));
         // with no groups recorded for the type, the nodes keep theirs
         Assert.assertNull(manager.getNodeOutOfDateReason(cluster, vmMaps.get(4), otherGroups));
-        Assert.assertEquals(Map.of(CONTROL, 0, WORKER, 2), manager.countOutOfDateNodes(cluster));
+        Assert.assertEquals(Map.of(CONTROL, 0, WORKER, 2), manager.countOutOfDateNodes(cluster, Set.of()));
 
         Mockito.when(kubernetesClusterAffinityGroupMapDao.listAffinityGroupIdsByClusterIdAndNodeType(CLUSTER_ID, WORKER.name())).thenReturn(List.of(21L));
         Mockito.when(affinityGroupDao.findById(21L)).thenReturn(Mockito.mock(AffinityGroupVO.class));
@@ -1017,5 +1023,134 @@ public class KubernetesClusterManagerImplUpdateTest {
         UpdateKubernetesClusterCmd cmd = cancelCmd();
         Mockito.when(cmd.getTemplateNodeTypeMap()).thenReturn(Map.of(WORKER.name(), 40L));
         Assert.assertThrows(InvalidParameterValueException.class, () -> manager.updateKubernetesCluster(cmd));
+    }
+
+    // node settings
+
+    private UpdateKubernetesClusterCmd nodeSettingsCmd(boolean rollout, Map<KubeadmConfigBuilder.Component, Map<String, String>> args, String kubeletConfig,
+                                                       List<String> reset) {
+        UpdateKubernetesClusterCmd cmd = cmd(rollout, null, null, null, null);
+        Mockito.when(cmd.getComponentArgs()).thenReturn(args);
+        Mockito.when(cmd.getKubeletConfig()).thenReturn(kubeletConfig);
+        Mockito.when(cmd.getResetNodeSettings()).thenReturn(reset);
+        return cmd;
+    }
+
+    private void clusterVersion(String version) {
+        KubernetesSupportedVersionVO supported = Mockito.mock(KubernetesSupportedVersionVO.class);
+        Mockito.when(supported.getSemanticVersion()).thenReturn(version);
+        Mockito.when(kubernetesSupportedVersionDao.findById(5L)).thenReturn(supported);
+    }
+
+    private static final Map<KubeadmConfigBuilder.Component, Map<String, String>> ETCD_RIDE_THROUGH =
+            Map.of(KubeadmConfigBuilder.Component.ETCD, Map.of("heartbeat-interval", "500", "election-timeout", "5000"));
+
+    @Test
+    public void nodeSettingsAloneAreSomethingToUpdate() {
+        clusterVersion("1.33.1");
+        manager.validateKubernetesClusterUpdateParameters(nodeSettingsCmd(false, ETCD_RIDE_THROUGH, null, List.of()), cluster);
+        manager.validateKubernetesClusterUpdateParameters(nodeSettingsCmd(false, Map.of(), null, List.of(ApiConstants.SCHEDULER_ARGS)), cluster);
+        manager.validateKubernetesClusterUpdateParameters(nodeSettingsCmd(true, Map.of(), "{\"shutdownGracePeriod\":\"30s\"}", List.of()), cluster);
+    }
+
+    @Test
+    public void badNodeSettingsAreRefused() {
+        clusterVersion("1.33.1");
+        List<UpdateKubernetesClusterCmd> refused = List.of(
+                // reserved by CloudStack, as at create
+                nodeSettingsCmd(false, Map.of(KubeadmConfigBuilder.Component.ETCD, Map.of("data-dir", "/tmp")), null, List.of()),
+                nodeSettingsCmd(false, Map.of(KubeadmConfigBuilder.Component.API_SERVER, Map.of("oidc-issuer-url", "https://a b")), null, List.of()),
+                nodeSettingsCmd(false, Map.of(), "{\"cgroupDriver\":\"cgroupfs\"}", List.of()),
+                nodeSettingsCmd(false, Map.of(), " ", List.of()),
+                nodeSettingsCmd(false, Map.of(), null, List.of("auditpolicy")),
+                nodeSettingsCmd(false, ETCD_RIDE_THROUGH, null, List.of(ApiConstants.ETCD_ARGS)),
+                // held in a kubelet checkpoint
+                nodeSettingsCmd(false, Map.of(), "{\"cpuManagerPolicy\":\"static\"}", List.of()));
+        for (UpdateKubernetesClusterCmd cmd : refused) {
+            Assert.assertThrows(InvalidParameterValueException.class, () -> manager.validateKubernetesClusterUpdateParameters(cmd, cluster));
+        }
+        clusterVersion("1.21.14");
+        Assert.assertThrows(InvalidParameterValueException.class,
+                () -> manager.validateKubernetesClusterUpdateParameters(nodeSettingsCmd(false, ETCD_RIDE_THROUGH, null, List.of()), cluster));
+        // a reset needs no version
+        manager.validateKubernetesClusterUpdateParameters(nodeSettingsCmd(false, Map.of(), null, List.of(ApiConstants.ETCD_ARGS)), cluster);
+    }
+
+    @Test
+    public void theFirstChangeOfNodeSettingsRecordsWhatTheClusterWasCreatedWith() {
+        Map<String, String> created = Map.of(ApiConstants.SCHEDULER_ARGS, "{\"v\":\"2\"}", ApiConstants.KUBELET_CONFIG, "{\"shutdownGracePeriod\":\"30s\"}");
+        Mockito.when(kubernetesClusterDetailsDao.listDetailsKeyPairs(CLUSTER_ID, KubernetesNodeSettings.PARAMETERS)).thenReturn(created);
+        addVm(10L, CONTROL, CLUSTER_OFFERING, null);
+
+        manager.storeNodeSettings(cluster, nodeSettingsCmd(false, ETCD_RIDE_THROUGH, null, List.of(ApiConstants.KUBELET_CONFIG)));
+
+        InOrder order = Mockito.inOrder(kubernetesClusterDetailsDao);
+        order.verify(kubernetesClusterDetailsDao).addDetail(CLUSTER_ID, KubernetesNodeSettings.MANAGED_DETAIL,
+                KubernetesNodeSettings.namesToJson(KubernetesNodeSettings.getNames(created, false)), false);
+        order.verify(kubernetesClusterDetailsDao).addDetail(CLUSTER_ID, KubernetesNodeSettings.APPLIED_DETAIL,
+                KubernetesNodeSettings.digestsToJson(KubernetesNodeSettings.digests(created, false)), false);
+        order.verify(kubernetesClusterDetailsDao).addDetail(CLUSTER_ID, ApiConstants.ETCD_ARGS, "{\"election-timeout\":\"5000\",\"heartbeat-interval\":\"500\"}", true);
+        order.verify(kubernetesClusterDetailsDao).removeDetail(CLUSTER_ID, ApiConstants.KUBELET_CONFIG);
+
+        // recorded once: later changes keep what the nodes may still have
+        Mockito.clearInvocations(kubernetesClusterDetailsDao);
+        Mockito.when(kubernetesClusterDetailsDao.findDetail(Mockito.eq(CLUSTER_ID), Mockito.anyString())).thenReturn(Mockito.mock(KubernetesClusterDetailsVO.class));
+        manager.storeNodeSettings(cluster, nodeSettingsCmd(false, Map.of(), "{\"shutdownGracePeriod\":\"60s\"}", List.of()));
+        Mockito.verify(kubernetesClusterDetailsDao, Mockito.never()).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(KubernetesNodeSettings.MANAGED_DETAIL), Mockito.anyString(), Mockito.anyBoolean());
+        Mockito.verify(kubernetesClusterDetailsDao).addDetail(CLUSTER_ID, ApiConstants.KUBELET_CONFIG, "{\"shutdownGracePeriod\":\"60s\"}", true);
+    }
+
+    @Test
+    public void aClusterWithNoNodeYetRecordsNothingBeforeTheChange() {
+        manager.storeNodeSettings(cluster, nodeSettingsCmd(false, ETCD_RIDE_THROUGH, null, List.of()));
+
+        // its nodes are built with the new settings when it starts
+        Mockito.verify(kubernetesClusterDetailsDao, Mockito.never()).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(KubernetesNodeSettings.APPLIED_DETAIL), Mockito.anyString(), Mockito.anyBoolean());
+        Mockito.verify(kubernetesClusterDetailsDao, Mockito.never()).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(KubernetesNodeSettings.MANAGED_DETAIL), Mockito.anyString(), Mockito.anyBoolean());
+        Mockito.verify(kubernetesClusterDetailsDao).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(ApiConstants.ETCD_ARGS), Mockito.anyString(), Mockito.eq(true));
+    }
+
+    @Test
+    public void updateWithoutRolloutStoresTheNodeSettings() {
+        clusterVersion("1.33.1");
+        KubernetesClusterRollingUpdateWorker worker = mockWorker();
+
+        Assert.assertTrue(manager.updateKubernetesCluster(nodeSettingsCmd(false, ETCD_RIDE_THROUGH, null, List.of())));
+
+        Mockito.verify(kubernetesClusterDetailsDao).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(ApiConstants.ETCD_ARGS), Mockito.anyString(), Mockito.eq(true));
+        Mockito.verify(worker, Mockito.never()).rollout();
+    }
+
+    @Test
+    public void cancelRefusesNodeSettings() {
+        cluster.setState(KubernetesCluster.State.Updating);
+        UpdateKubernetesClusterCmd cmd = cancelCmd();
+        Mockito.when(cmd.getResetNodeSettings()).thenReturn(List.of(ApiConstants.ETCD_ARGS));
+        Assert.assertThrows(InvalidParameterValueException.class, () -> manager.updateKubernetesCluster(cmd));
+    }
+
+    @Test
+    public void nodesWithoutTheNodeSettingsAreOutOfDate() {
+        addVm(10L, CONTROL, CLUSTER_OFFERING, null);
+        addVm(11L, WORKER, CLUSTER_OFFERING, null);
+        addVm(12L, WORKER, CLUSTER_OFFERING, null);
+        Map<String, String> settings = Map.of(ApiConstants.ETCD_ARGS, "{\"heartbeat-interval\":\"500\"}");
+        Mockito.when(kubernetesClusterDetailsDao.listDetailsKeyPairs(CLUSTER_ID, KubernetesNodeSettings.PARAMETERS)).thenReturn(settings);
+        // never changed: nothing to look at
+        Assert.assertEquals(Set.of(), manager.getVmIdsWithOutOfDateSettings(cluster));
+
+        KubernetesClusterDetailsVO applied = Mockito.mock(KubernetesClusterDetailsVO.class);
+        Mockito.when(applied.getValue()).thenReturn(KubernetesNodeSettings.digestsToJson(KubernetesNodeSettings.digests(Map.of(), false)));
+        Mockito.when(kubernetesClusterDetailsDao.findDetail(CLUSTER_ID, KubernetesNodeSettings.APPLIED_DETAIL)).thenReturn(applied);
+        VMInstanceDetailVO done = Mockito.mock(VMInstanceDetailVO.class);
+        Mockito.when(done.getValue()).thenReturn(KubernetesNodeSettings.digest(settings, CONTROL, false));
+        Mockito.when(vmInstanceDetailsDao.findDetail(10L, KubernetesNodeSettings.NODE_DETAIL)).thenReturn(done);
+
+        // the etcd flags only concern the control node, which has them
+        Assert.assertEquals(Set.of(), manager.getVmIdsWithOutOfDateSettings(cluster));
+
+        Mockito.when(done.getValue()).thenReturn("before");
+        Assert.assertEquals(Set.of(10L), manager.getVmIdsWithOutOfDateSettings(cluster));
+        Assert.assertEquals(Map.of(CONTROL, 1, WORKER, 0), manager.countOutOfDateNodes(cluster, Set.of(10L)));
     }
 }

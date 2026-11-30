@@ -277,16 +277,21 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
     private String etcdNodeTemplateId;
 
     @SerializedName(ApiConstants.CONTROL_NODES_OUT_OF_DATE)
-    @Param(description = "The number of control nodes whose service offering, root disk size or affinity groups differ from those set for the node type", since = "24.0.0")
+    @Param(description = "The number of control nodes whose service offering, root disk size, affinity groups or control plane, etcd or kubelet settings differ from those set for the node type or the cluster", since = "24.0.0")
     private Integer controlNodesOutOfDate;
 
     @SerializedName(ApiConstants.WORKER_NODES_OUT_OF_DATE)
-    @Param(description = "The number of worker nodes whose template, service offering, root disk size or affinity groups differ from those set for the node type", since = "24.0.0")
+    @Param(description = "The number of worker nodes whose template, service offering, root disk size, affinity groups or kubelet configuration differ from those set for the node type or the cluster", since = "24.0.0")
     private Integer workerNodesOutOfDate;
 
     @SerializedName(ApiConstants.ETCD_NODES_OUT_OF_DATE)
-    @Param(description = "The number of etcd nodes whose service offering, root disk size or affinity groups differ from those set for the node type", since = "24.0.0")
+    @Param(description = "The number of etcd nodes whose service offering, root disk size, affinity groups or etcd arguments differ from those set for the node type or the cluster", since = "24.0.0")
     private Integer etcdNodesOutOfDate;
+
+    @SerializedName(ApiConstants.NODE_SETTINGS_OUT_OF_DATE)
+    @Param(description = "The number of nodes that do not run with the kube-apiserver, etcd, kube-controller-manager and kube-scheduler arguments " +
+            "and kubelet configuration of the cluster yet; updateKubernetesCluster with rollout=true applies them", since = "24.0.0")
+    private Integer nodeSettingsOutOfDate;
 
     @SerializedName(ApiConstants.LAST_ERROR)
     @Param(description = "Why the last rollout of updateKubernetesCluster, or upgrade of upgradeKubernetesCluster, failed or was cancelled, or how many control or etcd nodes it could not restart, as their cluster can not keep running without one", since = "24.0.0")
@@ -718,6 +723,14 @@ public class KubernetesClusterResponse extends BaseResponseWithAnnotations imple
 
     public void setWorkerNodesOutOfDate(Integer workerNodesOutOfDate) {
         this.workerNodesOutOfDate = workerNodesOutOfDate;
+    }
+
+    public void setNodeSettingsOutOfDate(Integer nodeSettingsOutOfDate) {
+        this.nodeSettingsOutOfDate = nodeSettingsOutOfDate;
+    }
+
+    public Integer getNodeSettingsOutOfDate() {
+        return nodeSettingsOutOfDate;
     }
 
     public void setEtcdNodesOutOfDate(Integer etcdNodesOutOfDate) {
