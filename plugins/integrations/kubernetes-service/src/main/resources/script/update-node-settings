@@ -101,7 +101,13 @@ set_flag() {
   if has_flag "$1" "$3"; then
     awk -v k="--$3=" -v item="$item" '{ if (match($0, /^[ \t]*- '"'"'?/) && index(substr($0, RLENGTH + 1), k) == 1) { match($0, /^[ \t]*- /); print substr($0, 1, RLENGTH) item } else print }' "$1" > "$1.tmp"
   else
-    awk -v b="$2" -v item="$item" '{ print; if (!done && match($0, /^[ \t]*- /) && substr($0, RLENGTH + 1) == b) { print substr($0, 1, RLENGTH) item; done = 1 } }' "$1" > "$1.tmp"
+    # in the place kubeadm gives it: the flags of the command are sorted by name
+    awk -v b="$2" -v k="--$3=" -v item="$item" '
+      function flag(line) { if (!match(line, /^[ \t]*- '"'"'?--/)) return ""; line = substr(line, RLENGTH - 1); sub(/=.*/, "=", line); return line }
+      !done && inblock && (flag($0) == "" || flag($0) > k) { print indent item; done = 1 }
+      { print }
+      !done && !inblock && match($0, /^[ \t]*- /) && substr($0, RLENGTH + 1) == b { inblock = 1; indent = substr($0, 1, RLENGTH) }
+    ' "$1" > "$1.tmp"
   fi
   mv "$1.tmp" "$1"
 }
