@@ -20,6 +20,7 @@ import com.cloud.hypervisor.Hypervisor;
 import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
 import com.cloud.kubernetes.cluster.KubernetesClusterVO;
+import com.cloud.kubernetes.cluster.KubernetesClusterService;
 import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
@@ -36,6 +37,7 @@ import com.cloud.uservm.UserVm;
 import com.cloud.utils.Pair;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.utils.net.Ip;
+import com.cloud.network.dao.NetworkVO;
 import com.cloud.utils.ssh.SshHelper;
 import org.junit.Assert;
 import org.junit.Before;
@@ -69,6 +71,8 @@ public class KubernetesClusterUpgradeWorkerTest {
     private KubernetesClusterDao kubernetesClusterDao;
     @Mock
     private NetworkDao networkDao;
+    @Mock
+    private NetworkVO network;
 
     @Mock
     private KubernetesClusterDetailsDao kubernetesClusterDetailsDao;
@@ -83,6 +87,90 @@ public class KubernetesClusterUpgradeWorkerTest {
         String[] keys = {};
         worker = new KubernetesClusterUpgradeWorker(kubernetesCluster, kubernetesSupportedVersion, clusterManager, keys);
         worker.kubernetesClusterVmMapDao = kubernetesClusterVmMapDao;
+        worker.networkDao = networkDao;
+        worker.addonApplyRetrySleepMs = 0;
+        worker.upgradeTimeoutTime = Long.MAX_VALUE;
+    }
+
+    private void mockAddons(boolean isolated, boolean csi) {
+        Mockito.when(kubernetesCluster.getNetworkId()).thenReturn(10L);
+        Mockito.when(networkDao.findById(10L)).thenReturn(network);
+        Mockito.when(clusterManager.isDirectAccess(network)).thenReturn(!isolated);
+        Mockito.when(kubernetesCluster.isCsiEnabled()).thenReturn(csi);
+    }
+
+    private MockedStatic<SshHelper> mockSsh(Pair<Boolean, String> result) {
+        MockedStatic<SshHelper> ssh = Mockito.mockStatic(SshHelper.class);
+        ssh.when(() -> SshHelper.sshExecute(Mockito.any(), Mockito.anyInt(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyString(),
+                Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenReturn(result);
+        return ssh;
+    }
+
+    private void verifyApplied(MockedStatic<SshHelper> ssh, String command, int times) {
+        ssh.verify(() -> SshHelper.sshExecute(Mockito.any(), Mockito.anyInt(), Mockito.any(), Mockito.any(), Mockito.any(),
+                ArgumentMatchers.eq(command), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt()), Mockito.times(times));
+    }
+
+    @Test
+    public void applyAddonsAppliesTheProviderAndTheCsiDriver() {
+        mockAddons(true, true);
+        try (MockedStatic<SshHelper> ssh = mockSsh(new Pair<>(true, "deployment \"cloud-controller-manager\" successfully rolled out"))) {
+            Assert.assertNull(worker.applyAddons());
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, 1);
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_CSI_DRIVER_COMMAND, 1);
+        }
+    }
+
+    @Test
+    public void applyAddonsSkipsTheProviderOnASharedNetworkAndTheCsiDriverWhenNotEnabled() {
+        mockAddons(false, false);
+        try (MockedStatic<SshHelper> ssh = mockSsh(new Pair<>(true, ""))) {
+            Assert.assertNull(worker.applyAddons());
+            ssh.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void applyAddonsRetriesThenReportsTheFailure() {
+        mockAddons(true, false);
+        Mockito.when(kubernetesSupportedVersion.getSemanticVersion()).thenReturn("1.34.7");
+        try (MockedStatic<SshHelper> ssh = mockSsh(new Pair<>(false, "error: timed out waiting for the condition"))) {
+            String error = worker.applyAddons();
+            Assert.assertNotNull(error);
+            Assert.assertTrue(error, error.contains("provider") && error.contains("1.34.7") && error.contains("timed out waiting"));
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, KubernetesClusterService.KubernetesClusterUpgradeRetries.value() + 1);
+        }
+    }
+
+    @Test
+    public void applyAddonsReportsAFailureWhoseExceptionHasNoMessage() {
+        mockAddons(true, false);
+        try (MockedStatic<SshHelper> ssh = Mockito.mockStatic(SshHelper.class)) {
+            ssh.when(() -> SshHelper.sshExecute(Mockito.any(), Mockito.anyInt(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyString(),
+                    Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenThrow(new NullPointerException());
+            Assert.assertNotNull(worker.applyAddons());
+        }
+    }
+
+    @Test
+    public void applyAddonsStopsRetryingOnceTheUpgradeTimedOut() {
+        mockAddons(true, false);
+        worker.upgradeTimeoutTime = 0;
+        try (MockedStatic<SshHelper> ssh = mockSsh(new Pair<>(false, "error"))) {
+            Assert.assertNotNull(worker.applyAddons());
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, 1);
+        }
+    }
+
+    @Test
+    public void applyAddonsRetriesAfterAFailure() {
+        mockAddons(true, false);
+        try (MockedStatic<SshHelper> ssh = Mockito.mockStatic(SshHelper.class)) {
+            ssh.when(() -> SshHelper.sshExecute(Mockito.any(), Mockito.anyInt(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyString(),
+                    Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenThrow(new RuntimeException("connection refused")).thenReturn(new Pair<>(true, ""));
+            Assert.assertNull(worker.applyAddons());
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, 2);
+        }
     }
 
     @Test
@@ -267,7 +355,33 @@ public class KubernetesClusterUpgradeWorkerTest {
         Mockito.doReturn(Collections.emptyMap()).when(spy).resolveNodeSshIpPorts();
         Mockito.doNothing().when(spy).upgradeKubernetesClusterNodes(ArgumentMatchers.anyMap());
         Mockito.doNothing().when(spy).detachIsoKubernetesVMs(ArgumentMatchers.anyList());
+        Mockito.doReturn(null).when(spy).applyAddons();
         return spy;
+    }
+
+    @Test
+    public void testUpgradeAppliesTheAddonsBeforeRecordingTheVersion() {
+        KubernetesClusterUpgradeWorker spy = prepareUpgrade(true);
+        Mockito.doReturn(true).when(spy).refreshKubeConfigData(ArgumentMatchers.anyLong());
+
+        Assert.assertTrue(spy.upgradeCluster());
+
+        InOrder inOrder = Mockito.inOrder(spy, kubernetesClusterDao);
+        inOrder.verify(spy).upgradeKubernetesClusterNodes(ArgumentMatchers.anyMap());
+        inOrder.verify(spy).applyAddons();
+        inOrder.verify(kubernetesClusterDao).update(ArgumentMatchers.eq(5L), ArgumentMatchers.any(KubernetesClusterVO.class));
+    }
+
+    @Test
+    public void testUpgradeFailsWithoutRecordingTheVersionWhenTheAddonsFail() {
+        KubernetesClusterUpgradeWorker spy = prepareUpgrade(true);
+        Mockito.doReturn("unable to apply the provider").when(spy).applyAddons();
+        Mockito.doThrow(new CloudRuntimeException("failed")).when(spy).logTransitStateAndThrow(ArgumentMatchers.any(),
+                ArgumentMatchers.contains("unable to apply the provider"), ArgumentMatchers.eq(5L), ArgumentMatchers.eq(KubernetesCluster.Event.OperationFailed));
+
+        Assert.assertThrows(CloudRuntimeException.class, spy::upgradeCluster);
+
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).update(ArgumentMatchers.anyLong(), ArgumentMatchers.any(KubernetesClusterVO.class));
     }
 
     @Test
