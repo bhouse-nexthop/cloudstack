@@ -374,6 +374,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     protected static final String UPGRADED_KEY_PAIR_NAME = "Active key pair";
     protected static final String KEY_ROTATION_LOCK = "KubernetesCluster.KeyRotation.";
     protected static final int KEY_ROTATION_LOCK_TIMEOUT = 1;
+    private static final String NODE_SETTINGS_PARAMETERS = String.join(", ", ApiConstants.API_SERVER_ARGS, ApiConstants.ETCD_ARGS,
+            ApiConstants.CONTROLLER_MANAGER_ARGS, ApiConstants.SCHEDULER_ARGS, ApiConstants.KUBELET_CONFIG, ApiConstants.AUDIT_POLICY);
     private static final String PROJECT_KUBERNETES_ACCOUNT_FIRST_NAME = "Kubernetes";
     private static final String PROJECT_KUBERNETES_ACCOUNT_LAST_NAME = "Service User";
     // The ceph-csi values are written into Kubernetes manifests, so only characters that cannot break them are accepted
@@ -1097,14 +1099,19 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     protected void setNodeSettingsResponse(KubernetesClusterResponse response, long clusterId) {
-        Map<String, String> details = kubernetesClusterDetailsDao.listDetailsKeyPairs(clusterId,
-                List.of(ApiConstants.API_SERVER_ARGS, ApiConstants.KUBELET_CONFIG, ApiConstants.AUDIT_POLICY));
-        String apiServerArgs = details.get(ApiConstants.API_SERVER_ARGS);
-        if (StringUtils.isNotEmpty(apiServerArgs)) {
-            response.setApiServerArgs(KubeadmConfigBuilder.apiServerArgsFromJson(apiServerArgs));
-        }
+        Map<String, String> details = kubernetesClusterDetailsDao.listDetailsKeyPairs(clusterId, List.of(ApiConstants.API_SERVER_ARGS,
+                ApiConstants.ETCD_ARGS, ApiConstants.CONTROLLER_MANAGER_ARGS, ApiConstants.SCHEDULER_ARGS, ApiConstants.KUBELET_CONFIG, ApiConstants.AUDIT_POLICY));
+        response.setApiServerArgs(argsDetail(details, ApiConstants.API_SERVER_ARGS));
+        response.setEtcdArgs(argsDetail(details, ApiConstants.ETCD_ARGS));
+        response.setControllerManagerArgs(argsDetail(details, ApiConstants.CONTROLLER_MANAGER_ARGS));
+        response.setSchedulerArgs(argsDetail(details, ApiConstants.SCHEDULER_ARGS));
         response.setKubeletConfig(details.get(ApiConstants.KUBELET_CONFIG));
         response.setAuditPolicy(details.get(ApiConstants.AUDIT_POLICY));
+    }
+
+    private Map<String, String> argsDetail(Map<String, String> details, String name) {
+        String args = details.get(name);
+        return StringUtils.isEmpty(args) ? null : KubeadmConfigBuilder.argsFromJson(args);
     }
 
     protected void setNodeTypeAffinityGroupResponse(KubernetesClusterResponse response, long clusterId) {
@@ -1223,20 +1230,20 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
 
         if (hasNodeSettings(cmd)) {
-            throw new InvalidParameterValueException(String.format("%s, %s and %s are not supported for %s clusters",
-                    ApiConstants.API_SERVER_ARGS, ApiConstants.KUBELET_CONFIG, ApiConstants.AUDIT_POLICY, KubernetesCluster.ClusterType.ExternalManaged));
+            throw new InvalidParameterValueException(String.format("%s are not supported for %s clusters",
+                    NODE_SETTINGS_PARAMETERS, KubernetesCluster.ClusterType.ExternalManaged));
         }
     }
 
     private boolean hasNodeSettings(final CreateKubernetesClusterCmd cmd) {
-        return MapUtils.isNotEmpty(cmd.getApiServerArgs()) || StringUtils.isNotBlank(cmd.getKubeletConfig()) || StringUtils.isNotEmpty(cmd.getAuditPolicy());
+        return !cmd.getComponentArgs().isEmpty() || StringUtils.isNotBlank(cmd.getKubeletConfig()) || StringUtils.isNotEmpty(cmd.getAuditPolicy());
     }
 
     protected void validateNodeSettings(final CreateKubernetesClusterCmd cmd, final KubernetesSupportedVersion clusterKubernetesVersion) {
         if (!hasNodeSettings(cmd)) {
             return;
         }
-        KubeadmConfigBuilder.validateApiServerArgs(cmd.getApiServerArgs());
+        cmd.getComponentArgs().forEach(KubeadmConfigBuilder::validateArgs);
         KubeadmConfigBuilder.normalizeKubeletConfig(cmd.getKubeletConfig());
         KubeadmConfigBuilder.validateAuditPolicy(cmd.getAuditPolicy());
         boolean supported;
@@ -1246,8 +1253,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             supported = false;
         }
         if (!supported) {
-            throw new InvalidParameterValueException(String.format("%s, %s and %s need Kubernetes version %s or above",
-                    ApiConstants.API_SERVER_ARGS, ApiConstants.KUBELET_CONFIG, ApiConstants.AUDIT_POLICY, KubeadmConfigBuilder.MIN_KUBERNETES_VERSION));
+            throw new InvalidParameterValueException(String.format("%s need Kubernetes version %s or above",
+                    NODE_SETTINGS_PARAMETERS, KubeadmConfigBuilder.MIN_KUBERNETES_VERSION));
         }
     }
 
@@ -1600,7 +1607,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         final String dockerRegistryPassword = cmd.getDockerRegistryPassword();
         final String dockerRegistryUrl = cmd.getDockerRegistryUrl();
         final boolean networkCleanup = cmd.getNetworkId() == null;
-        final Map<String, String> apiServerArgs = cmd.getApiServerArgs();
+        final Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs = cmd.getComponentArgs();
         final String kubeletConfig = KubeadmConfigBuilder.normalizeKubeletConfig(cmd.getKubeletConfig());
         final String auditPolicy = cmd.getAuditPolicy();
         final List<String> apiServerSans = KubernetesClusterUtil.normalizeApiServerSans(cmd.getApiServerSans());
@@ -1617,9 +1624,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                 addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.DOCKER_REGISTRY_USER_NAME, dockerRegistryUserName, true);
                 addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.DOCKER_REGISTRY_PASSWORD, dockerRegistryPassword, false);
                 addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.DOCKER_REGISTRY_URL, dockerRegistryUrl, true);
-                if (MapUtils.isNotEmpty(apiServerArgs)) {
-                    details.add(new KubernetesClusterDetailsVO(kubernetesClusterId, ApiConstants.API_SERVER_ARGS, KubeadmConfigBuilder.apiServerArgsToJson(apiServerArgs), true));
-                }
+                componentArgs.forEach((component, args) ->
+                        details.add(new KubernetesClusterDetailsVO(kubernetesClusterId, component.getParameter(), KubeadmConfigBuilder.argsToJson(args), true)));
                 addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.KUBELET_CONFIG, kubeletConfig, true);
                 addKubernetesClusterDetailIfIsNotEmpty(details, kubernetesClusterId, ApiConstants.AUDIT_POLICY, auditPolicy, true);
                 if (kubernetesCluster.getClusterType() == KubernetesCluster.ClusterType.CloudManaged) {

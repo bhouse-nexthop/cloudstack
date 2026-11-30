@@ -30,6 +30,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import com.cloud.exception.InvalidParameterValueException;
+import com.cloud.kubernetes.cluster.utils.KubeadmConfigBuilder.Component;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -94,7 +95,7 @@ public class KubeadmConfigBuilderTest {
     @Test
     public void buildStackedWithSettingsBehindPublicIp() {
         List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.30.2", "10.1.1.10", "203.0.113.5", 6443, Collections.emptyList(),
-                "abcdef.0123456789abcdef", "0", "key", true, Map.of("oidc-client-id", "kubernetes"), false, null));
+                "abcdef.0123456789abcdef", "0", "key", true, Map.of(Component.API_SERVER, Map.of("oidc-client-id", "kubernetes")), false, null));
         JsonArray certSans = docs.get(0).getAsJsonObject("apiServer").getAsJsonArray("certSANs");
         Assert.assertEquals(2, certSans.size());
         Assert.assertEquals("10.1.1.10", certSans.get(0).getAsString());
@@ -107,7 +108,7 @@ public class KubeadmConfigBuilderTest {
         String kubelet = KubeadmConfigBuilder.normalizeKubeletConfig("{\"systemReserved\": {\"cpu\": \"500m\"}, \"evictionHard\": {\"memory.available\": \"10%\"}}");
         List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.30.2", "10.1.1.10", "10.1.1.10", 6443, Collections.emptyList(),
                 "abcdef.0123456789abcdef", "0", "key", true,
-                Map.of("oidc-issuer-url", "https://idp.example.com/realms/k8s", "audit-log-maxage", "7"), true, kubelet));
+                Map.of(Component.API_SERVER, Map.of("oidc-issuer-url", "https://idp.example.com/realms/k8s", "audit-log-maxage", "7")), true, kubelet));
         Assert.assertEquals(3, docs.size());
         JsonObject cluster = docs.get(0);
         Assert.assertEquals("10.1.1.10:6443", cluster.get("controlPlaneEndpoint").getAsString());
@@ -126,7 +127,7 @@ public class KubeadmConfigBuilderTest {
     @Test
     public void buildV1beta4ArgsAsList() {
         List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.31.0", "10.1.1.10", "10.1.1.10", 6443, Collections.emptyList(),
-                "abcdef.0123456789abcdef", "0", "key", false, Map.of("oidc-client-id", "kubernetes"), false, null));
+                "abcdef.0123456789abcdef", "0", "key", false, Map.of(Component.API_SERVER, Map.of("oidc-client-id", "kubernetes")), false, null));
         Assert.assertEquals("kubeadm.k8s.io/v1beta4", docs.get(0).get("apiVersion").getAsString());
         Assert.assertEquals("kubeadm.k8s.io/v1beta4", docs.get(1).get("apiVersion").getAsString());
         JsonObject arg = docs.get(0).getAsJsonObject("apiServer").getAsJsonArray("extraArgs").get(0).getAsJsonObject();
@@ -135,63 +136,163 @@ public class KubeadmConfigBuilderTest {
     }
 
     @Test
+    public void buildComponentArgsV1beta3() {
+        List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.30.2", "10.1.1.10", "10.1.1.10", 6443, Collections.emptyList(),
+                "abcdef.0123456789abcdef", "0", "key", true, Map.of(
+                        Component.ETCD, Map.of("heartbeat-interval", "500", "election-timeout", "5000"),
+                        Component.CONTROLLER_MANAGER, Map.of("leader-elect-lease-duration", "60s"),
+                        Component.SCHEDULER, Map.of("leader-elect-retry-period", "5s")), false, null));
+        JsonObject cluster = docs.get(0);
+        JsonObject etcdArgs = cluster.getAsJsonObject("etcd").getAsJsonObject("local").getAsJsonObject("extraArgs");
+        Assert.assertEquals("500", etcdArgs.get("heartbeat-interval").getAsString());
+        Assert.assertEquals("5000", etcdArgs.get("election-timeout").getAsString());
+        Assert.assertEquals("60s", cluster.getAsJsonObject("controllerManager").getAsJsonObject("extraArgs").get("leader-elect-lease-duration").getAsString());
+        Assert.assertEquals("5s", cluster.getAsJsonObject("scheduler").getAsJsonObject("extraArgs").get("leader-elect-retry-period").getAsString());
+        Assert.assertFalse(cluster.getAsJsonObject("apiServer").has("extraArgs"));
+    }
+
+    @Test
+    public void buildComponentArgsV1beta4() {
+        List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.31.0", "10.1.1.10", "10.1.1.10", 6443, Collections.emptyList(),
+                "abcdef.0123456789abcdef", "0", "key", true, Map.of(
+                        Component.ETCD, Map.of("heartbeat-interval", "500"),
+                        Component.SCHEDULER, Map.of("leader-elect-lease-duration", "60s")), false, null));
+        JsonObject cluster = docs.get(0);
+        JsonObject etcdArg = cluster.getAsJsonObject("etcd").getAsJsonObject("local").getAsJsonArray("extraArgs").get(0).getAsJsonObject();
+        Assert.assertEquals("heartbeat-interval", etcdArg.get("name").getAsString());
+        Assert.assertEquals("500", etcdArg.get("value").getAsString());
+        JsonObject schedulerArg = cluster.getAsJsonObject("scheduler").getAsJsonArray("extraArgs").get(0).getAsJsonObject();
+        Assert.assertEquals("leader-elect-lease-duration", schedulerArg.get("name").getAsString());
+        Assert.assertFalse(cluster.has("controllerManager"));
+    }
+
+    @Test
+    public void buildExternalEtcdLeavesOutEtcdArgs() {
+        List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.30.2", "10.1.1.10", "10.1.1.10", 6443, List.of("http://10.1.1.20:2379"),
+                "abcdef.0123456789abcdef", "0", "key", false, Map.of(Component.ETCD, Map.of("heartbeat-interval", "500")), false, null));
+        JsonObject etcd = docs.get(0).getAsJsonObject("etcd");
+        Assert.assertFalse(etcd.has("local"));
+        Assert.assertTrue(etcd.has("external"));
+    }
+
+    @Test
+    public void etcdServiceArgs() {
+        Assert.assertEquals("", KubeadmConfigBuilder.etcdServiceArgs(Collections.emptyMap()));
+        Assert.assertEquals(" \\\n        --election-timeout=5000 \\\n        --heartbeat-interval=500 \\\n        --log-outputs=a%%b",
+                KubeadmConfigBuilder.etcdServiceArgs(Map.of("heartbeat-interval", "500", "election-timeout", "5000", "log-outputs", "a%b")));
+    }
+
+    @Test
+    public void validComponentArgs() {
+        KubeadmConfigBuilder.validateArgs(Component.ETCD, Map.of("heartbeat-interval", "500", "election-timeout", "5000"));
+        KubeadmConfigBuilder.validateArgs(Component.CONTROLLER_MANAGER, Map.of("leader-elect-lease-duration", "60s",
+                "leader-elect-renew-deadline", "40s", "leader-elect-retry-period", "5s"));
+        KubeadmConfigBuilder.validateArgs(Component.SCHEDULER, Map.of("leader-elect-lease-duration", "60s"));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void etcdArgManaged() {
+        KubeadmConfigBuilder.validateArgs(Component.ETCD, Map.of("initial-cluster", "a=http://10.0.0.1:2380"));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void etcdArgWithSpace() {
+        KubeadmConfigBuilder.validateArgs(Component.ETCD, Map.of("heartbeat-interval", "500 --force-new-cluster"));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void controllerManagerArgManaged() {
+        KubeadmConfigBuilder.validateArgs(Component.CONTROLLER_MANAGER, Map.of("controllers", "*,-bootstrapsigner"));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void schedulerArgManaged() {
+        KubeadmConfigBuilder.validateArgs(Component.SCHEDULER, Map.of("config", "/tmp/scheduler.yaml"));
+    }
+
+    @Test
+    public void controlPlaneArgsManaged() {
+        Map<Component, List<String>> managed = Map.of(
+                Component.API_SERVER, List.of("proxy-client-cert-file", "proxy-client-key-file"),
+                Component.CONTROLLER_MANAGER, List.of("leader-elect", "master", "cluster-name", "service-cluster-ip-range", "controllers"),
+                Component.SCHEDULER, List.of("leader-elect", "master", "config"));
+        managed.forEach((component, names) -> names.forEach(name -> Assert.assertThrows(component + " " + name,
+                InvalidParameterValueException.class, () -> KubeadmConfigBuilder.validateArgs(component, Map.of(name, "x")))));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void schedulerArgLeaderElect() {
+        KubeadmConfigBuilder.validateArgs(Component.SCHEDULER, Map.of("leader-elect", "false"));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void etcdArgWalDir() {
+        KubeadmConfigBuilder.validateArgs(Component.ETCD, Map.of("wal-dir", "/var/lib/etcd-wal"));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void schedulerArgRequestHeader() {
+        KubeadmConfigBuilder.validateArgs(Component.SCHEDULER, Map.of("requestheader-allowed-names", "foo"));
+    }
+
+    @Test
     public void validApiServerArgs() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("oidc-username-claim", "email", "oidc-username-prefix", "",
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("oidc-username-claim", "email", "oidc-username-prefix", "",
                 "oidc-groups-prefix", "oidc:", "oidc-required-claim", "hd=example.com"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgWithDashes() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("--oidc-client-id", "kubernetes"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("--oidc-client-id", "kubernetes"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgWithSpace() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("oidc-client-id", "kubernetes --anonymous-auth=true"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("oidc-client-id", "kubernetes --anonymous-auth=true"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgWithTemplate() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("oidc-client-id", "{{ds.meta_data}}"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("oidc-client-id", "{{ds.meta_data}}"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgManaged() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("audit-log-path", "/tmp/audit.log"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("audit-log-path", "/tmp/audit.log"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgRequestHeader() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("requestheader-allowed-names", "foo"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("requestheader-allowed-names", "foo"));
     }
 
     @Test
     public void buildKeepsNodeRestriction() {
         List<JsonObject> docs = parse(KubeadmConfigBuilder.build("1.30.2", "10.1.1.10", "10.1.1.10", 6443, Collections.emptyList(),
-                "abcdef.0123456789abcdef", "0", "key", false, Map.of("enable-admission-plugins", "PodNodeSelector"), false, null));
+                "abcdef.0123456789abcdef", "0", "key", false, Map.of(Component.API_SERVER, Map.of("enable-admission-plugins", "PodNodeSelector")), false, null));
         Assert.assertEquals("PodNodeSelector,NodeRestriction",
                 docs.get(0).getAsJsonObject("apiServer").getAsJsonObject("extraArgs").get("enable-admission-plugins").getAsString());
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgNeededToJoin() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("anonymous-auth", "false"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("anonymous-auth", "false"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
     public void apiServerArgSecurePort() {
-        KubeadmConfigBuilder.validateApiServerArgs(Map.of("secure-port", "7443"));
+        KubeadmConfigBuilder.validateArgs(Component.API_SERVER, Map.of("secure-port", "7443"));
     }
 
     @Test
-    public void apiServerArgsToJsonKeepsEquals() {
-        Assert.assertEquals("{\"a\":\"x=y\",\"b\":\"1\"}", KubeadmConfigBuilder.apiServerArgsToJson(Map.of("b", "1", "a", "x=y")));
+    public void argsToJsonKeepsEquals() {
+        Assert.assertEquals("{\"a\":\"x=y\",\"b\":\"1\"}", KubeadmConfigBuilder.argsToJson(Map.of("b", "1", "a", "x=y")));
     }
 
     @Test
-    public void apiServerArgsFromJson() {
-        Assert.assertTrue(KubeadmConfigBuilder.apiServerArgsFromJson(null).isEmpty());
-        Assert.assertEquals(Map.of("a", "x=y"), KubeadmConfigBuilder.apiServerArgsFromJson("{\"a\":\"x=y\"}"));
+    public void argsFromJson() {
+        Assert.assertTrue(KubeadmConfigBuilder.argsFromJson(null).isEmpty());
+        Assert.assertEquals(Map.of("a", "x=y"), KubeadmConfigBuilder.argsFromJson("{\"a\":\"x=y\"}"));
     }
 
     @Test(expected = InvalidParameterValueException.class)

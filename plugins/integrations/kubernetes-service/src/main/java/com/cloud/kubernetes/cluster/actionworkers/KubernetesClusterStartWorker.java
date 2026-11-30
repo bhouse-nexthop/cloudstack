@@ -27,6 +27,7 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -211,10 +212,10 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         final String tlsCaCert = CertUtils.x509CertificatesToPem(certificate.getCaCertificates());
         final Long waitTime = KubernetesClusterService.KubernetesControlNodeInstallAttemptWait.value();
         final Long reattempts = KubernetesClusterService.KubernetesControlNodeInstallReattempts.value();
-        final Map<String, String> apiServerArgs = KubeadmConfigBuilder.apiServerArgsFromJson(getClusterDetail(ApiConstants.API_SERVER_ARGS));
+        final Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs = getComponentArgs();
         final String kubeletConfig = getClusterDetail(ApiConstants.KUBELET_CONFIG);
         final String auditPolicy = getClusterDetail(ApiConstants.AUDIT_POLICY);
-        final boolean initWithConfig = externalEtcd || !apiServerArgs.isEmpty() || kubeletConfig != null || auditPolicy != null;
+        final boolean initWithConfig = externalEtcd || !componentArgs.isEmpty() || kubeletConfig != null || auditPolicy != null;
         final String joinTokenTtl = KubernetesClusterUtil.getJoinTokenTtl(KubernetesClusterService.KubernetesClusterStartTimeout.value());
 
         k8sControlNodeConfig = k8sControlNodeConfig.replace(apiServerCert, tlsClientCert.replace("\n", "\n      "));
@@ -253,7 +254,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         if (initWithConfig) {
             kubeadmConfig = KubeadmConfigBuilder.build(getKubernetesClusterVersion().getSemanticVersion(), controlNodeIp, serverIp, CLUSTER_API_PORT,
                     getEtcdEndpointList(etcdIps), joinToken, joinTokenTtl, certificateKey, haSupported,
-                    apiServerArgs, auditPolicy != null, kubeletConfig, extraCertSans);
+                    componentArgs, auditPolicy != null, kubeletConfig, extraCertSans);
         }
         k8sControlNodeConfig = k8sControlNodeConfig.replace(kubeadmConfigKey, kubeadmConfig.replace("\n", "\n      "));
         k8sControlNodeConfig = k8sControlNodeConfig.replace(auditPolicyFileKey, KubeadmConfigBuilder.auditPolicyWriteFile(auditPolicy));
@@ -420,6 +421,17 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         return endpoints;
     }
 
+    private Map<KubeadmConfigBuilder.Component, Map<String, String>> getComponentArgs() {
+        Map<KubeadmConfigBuilder.Component, Map<String, String>> componentArgs = new EnumMap<>(KubeadmConfigBuilder.Component.class);
+        for (KubeadmConfigBuilder.Component component : KubeadmConfigBuilder.Component.values()) {
+            Map<String, String> args = KubeadmConfigBuilder.argsFromJson(getClusterDetail(component.getParameter()));
+            if (!args.isEmpty()) {
+                componentArgs.put(component, args);
+            }
+        }
+        return componentArgs;
+    }
+
     private String getClusterDetail(String name) {
         KubernetesClusterDetailsVO detail = kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), name);
         return detail == null || StringUtils.isEmpty(detail.getValue()) ? null : detail.getValue();
@@ -444,6 +456,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         final String etcdNodeName = "{{ etcd.node_name }}";
         final String etcdNodeIp = "{{ etcd.node_ip }}";
         final String etcdInitialClusterNodes = "{{ etcd.initial_cluster_nodes }}";
+        final String etcdExtraArgs = "{{ etcd.extra_args }}";
 
         final Long waitTime = KubernetesClusterService.KubernetesControlNodeInstallAttemptWait.value();
         final Long reattempts = KubernetesClusterService.KubernetesControlNodeInstallReattempts.value();
@@ -464,6 +477,8 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         k8sEtcdNodeConfig = k8sEtcdNodeConfig.replace(etcdNodeName, hostnames.get(etcdNodeIndex));
         k8sEtcdNodeConfig = k8sEtcdNodeConfig.replace(etcdNodeIp, ipAddresses.get(etcdNodeIndex));
         k8sEtcdNodeConfig = k8sEtcdNodeConfig.replace(etcdInitialClusterNodes, initialClusterDetails);
+        k8sEtcdNodeConfig = k8sEtcdNodeConfig.replace(etcdExtraArgs,
+                KubeadmConfigBuilder.etcdServiceArgs(KubeadmConfigBuilder.argsFromJson(getClusterDetail(ApiConstants.ETCD_ARGS))));
 
         return k8sEtcdNodeConfig;
     }
