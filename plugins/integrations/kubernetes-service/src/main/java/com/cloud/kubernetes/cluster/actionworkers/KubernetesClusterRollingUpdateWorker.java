@@ -55,6 +55,7 @@ import com.cloud.kubernetes.cluster.KubernetesClusterVO;
 import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
 import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.network.Network;
 import com.cloud.network.dao.FirewallRulesCidrsDao;
@@ -1490,6 +1491,9 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         logger.info("Recreating the VM of node {} of Kubernetes cluster {} from template {}", getNodeName(node.vm), kubernetesCluster, template);
         // the boot ID before, for a later rollout to tell when the node is back, even if it does not carry the annotation
         vmInstanceDetailsDao.addDetail(node.vm.getId(), RECREATE_DETAIL, node.bootIdNow, false);
+        // it joins again with the kubelet configuration of the cluster, so it has the node settings kubeadm holds
+        final VMInstanceDetailVO settingsBefore = vmInstanceDetailsDao.findDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL);
+        vmInstanceDetailsDao.removeDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL);
         // the token the VM joined with may be gone, as it expires
         final String oldUserData = node.vm.getUserData();
         setUserData(node, getJoinUserData(node.vm, getRecreateJoinIp(node.vm), recreateJoin.first(), recreateJoin.second()));
@@ -1511,6 +1515,9 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
                     // refused before the root disk was replaced: the VM is put back as it was
                     setUserData(node, oldUserData);
                     vmInstanceDetailsDao.removeDetail(node.vm.getId(), RECREATE_DETAIL);
+                    if (settingsBefore != null) {
+                        vmInstanceDetailsDao.addDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL, settingsBefore.getValue(), false);
+                    }
                 }
                 throw e;
             }
@@ -1779,6 +1786,19 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     }
 
     /**
+     * Refuses to restart the static pods of a control or etcd node while the others could not keep etcd and the
+     * Kubernetes API up without it. A control plane too small for that has them down while the static pods of the
+     * node restart in place, as in an upgrade, and only needs etcd to be ready.
+     */
+    protected void checkControlPlaneCanLose(final Node node, final Map<String, NodeStatus> statuses) {
+        if (canRestartOneAtATime(node.type, countManagedNodes(node.type), isEtcdOnOwnNodes())) {
+            checkQuorum(node, statuses);
+        } else if (!isEtcdReady()) {
+            throw new CloudRuntimeException("etcd does not report ready");
+        }
+    }
+
+    /**
      * Why the cluster is not healthy, apart from the given VMs, or null if it is: a VM that is not running, or a
      * Kubernetes node that is not Ready
      */
@@ -2031,7 +2051,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     }
 
     protected boolean isEtcdOnOwnNodes() {
-        return kubernetesCluster.getEtcdNodeCount() != null && kubernetesCluster.getEtcdNodeCount() > 0;
+        return KubernetesClusterUtil.isEtcdOnOwnNodes(kubernetesCluster);
     }
 
     /** Whether nodes of the type run an etcd member: etcd nodes, or control nodes when etcd runs on them */

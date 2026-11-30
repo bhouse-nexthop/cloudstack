@@ -70,6 +70,11 @@ public class KubernetesClusterUtil {
         return KubernetesClusterNodeType.ETCD == nodeType ? 0 : kubernetesCluster.getNodeRootDiskSize();
     }
 
+    /** Whether etcd runs on etcd nodes of its own rather than on the control nodes */
+    public static boolean isEtcdOnOwnNodes(final KubernetesCluster cluster) {
+        return cluster.getEtcdNodeCount() != null && cluster.getEtcdNodeCount() > 0;
+    }
+
     /** The node type of a VM of a cluster */
     public static KubernetesClusterNodeType getNodeType(final KubernetesClusterVmMapVO vmMap) {
         if (vmMap.isControlNode()) {

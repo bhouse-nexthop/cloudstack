@@ -148,6 +148,10 @@
             <object-list-table :data-map="dataResource[item]" />
           </div>
           <div v-else-if="$route.meta.name === 'kubernetes' && item === 'kubeletconfig'" style="white-space: pre-wrap;">{{ formatJson(dataResource[item]) }}</div>
+          <div v-else-if="$route.meta.name === 'kubernetes' && item === 'nodesettingsoutofdate'">
+            <a-tag v-if="dataResource[item] > 0" color="orange">{{ dataResource[item] }}</a-tag>
+            <span v-else>0</span>
+          </div>
           <div v-else-if="$route.meta.name === 'kubernetes' && item === 'auditpolicy'" style="white-space: pre-wrap; max-height: 300px; overflow: auto;">{{ dataResource[item] }}</div>
           <div v-else-if="item === 'allowedroletypes' && Array.isArray(dataResource[item])">
             {{ dataResource[item].join(', ') }}

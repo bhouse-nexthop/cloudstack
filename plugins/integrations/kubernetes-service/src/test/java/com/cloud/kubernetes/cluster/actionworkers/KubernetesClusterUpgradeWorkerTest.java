@@ -51,6 +51,7 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.user.Account;
 import com.cloud.user.User;
@@ -373,6 +374,8 @@ public class KubernetesClusterUpgradeWorkerTest {
         }
         Assert.assertTrue(details.contains(KubernetesClusterUpgradeWorker.UPGRADE_VERSION_DETAIL));
         Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
+        // kubeadm gave every node the node settings of the cluster
+        Mockito.verify(vmDetailsDao, Mockito.times(3)).removeDetail(Mockito.anyLong(), Mockito.eq(KubernetesNodeSettings.NODE_DETAIL));
     }
 
     @Test

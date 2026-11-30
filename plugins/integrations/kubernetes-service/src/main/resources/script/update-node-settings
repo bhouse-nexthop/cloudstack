@@ -1,0 +1,348 @@
+#!/bin/bash
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Applies the settings CloudStack manages for a Kubernetes cluster to this node, one component at a time: each
+# component is restarted with them and has to be healthy again before the next one is changed. Only the flags and
+# fields CloudStack manages are changed; a component that has them already is left alone, so running this again
+# after a failure is safe. A component that does not come back healthy gets its previous configuration back.
+#
+# Usage: update-node-settings control <spec>    the static pods of a control node: etcd (stacked), kube-apiserver,
+#                                                kube-controller-manager, kube-scheduler. Each flag of <spec> gets the
+#                                                value kubeadm renders from the kubeadm-config ConfigMap, or is removed
+#                                                if kubeadm renders none, so the ConfigMap must be updated first
+#        update-node-settings etcd <spec>       the etcd service of an etcd node
+#        update-node-settings kubelet <config>  the kubelet configuration of a node
+# <spec>: base64 of lines "<component> <flag>" for a flag that is no longer set, which goes back to its default, and
+#         "<component> <flag>=<value>" for a flag that is set. <config>: base64 of the new kubelet configuration file.
+# Prints INFO and FAIL lines and a SUMMARY line; exits 0 once every component is healthy with the settings.
+
+export PATH=/opt/bin:/usr/local/bin:$PATH
+M=/etc/kubernetes/manifests
+B=/var/backups/cks-node-settings
+UNIT=/etc/systemd/system/etcd.service
+KUBELET_CONFIG=/var/lib/kubelet/config.yaml
+WAIT=${WAIT:-300}
+KUBECTL="kubectl --request-timeout=60s --kubeconfig /etc/kubernetes/admin.conf"
+[[ -f /etc/kubernetes/admin.conf ]] || KUBECTL="kubectl --request-timeout=60s"
+
+fail() { echo "FAIL $*"; echo "SUMMARY FAIL"; exit 1; }
+# waitfor <seconds> <command...>: until the command succeeds
+waitfor() { local i; for ((i = 0; i < $1; i += 5)); do "${@:2}" && return 0; sleep 5; done; return 1; }
+# pid_of <binary>: the process run from that binary, by its full command line (the comm name is cut at 15 characters)
+pid_of() { pgrep -f -- "^([^ ]*/)?$1( |\$)" | head -1; }
+# runs_with <binary> <old pid> <expected>: a process other than <old pid> runs with every "flag value" line of the
+# file <expected>; a value of ! means the flag must not be there
+runs_with() {
+  local p c k v
+  p=$(pid_of "$1")
+  [[ -n $p && $p != "$2" ]] || return 1
+  c=" $(tr '\0' ' ' < /proc/"$p"/cmdline 2>/dev/null) "
+  while read -r k v; do
+    if [[ $v == ! ]]; then [[ $c != *" --$k="* ]] || return 1
+    else [[ $c == *" --$k=$v "* ]] || return 1; fi
+  done < "$3"
+}
+http_ok() { [[ $(curl -sk --max-time 5 "$1" 2>/dev/null) == ok ]]; }
+# kubelet_started_after <file>: the running kubelet started after the file last changed
+kubelet_started_after() {
+  local since
+  since=$(systemctl show -p ActiveEnterTimestamp --value kubelet)
+  [[ -n $since ]] && (( $(date -d "$since" +%s 2>/dev/null || echo 0) >= $(stat -c %Y "$1") ))
+}
+# kubelet_ok <config>: the kubelet is active and answers on the healthz endpoint of that configuration, if it has one
+kubelet_ok() {
+  local port address
+  port=$(sed -nE 's/^healthzPort:[[:space:]]*([0-9]+).*/\1/p' "$1" | head -1)
+  address=$(sed -nE 's/^healthzBindAddress:[[:space:]]*"?([^"[:space:]]+).*/\1/p' "$1" | head -1)
+  [[ -z $address || $address == 0.0.0.0 || $address == :: ]] && address=127.0.0.1
+  [[ $address == *:* ]] && address="[$address]"
+  systemctl is-active -q kubelet || return 1
+  [[ ${port:-10248} == 0 ]] && return 0
+  http_ok "http://$address:${port:-10248}/healthz"
+}
+etcd_member_ok() { curl -s --max-time 5 http://127.0.0.1:2381/health 2>/dev/null | tr -d ' ' | grep -q '"health":"true"'; }
+etcd_node_ok() { etcdctl --endpoints=http://127.0.0.1:2379 endpoint health 2>&1 | grep -q 'is healthy'; }
+# healthy <component>: the component of a control node answers its health check
+healthy() {
+  case $1 in
+    etcd) etcd_member_ok ;;
+    kube-apiserver) http_ok "https://127.0.0.1:$(flag_of "$M/kube-apiserver.yaml" secure-port 6443)/readyz" ;;
+    kube-controller-manager) http_ok https://127.0.0.1:10257/healthz ;;
+    kube-scheduler) http_ok https://127.0.0.1:10259/healthz ;;
+  esac
+}
+# flag_of <manifest> <flag> [<default>]: the value of "- --flag=value" in a static pod manifest; the item is quoted
+# when the value ends with a colon
+flag_of() {
+  local v
+  v=$(grep -E -- "^[[:space:]]*- '?--$2=" "$1" 2>/dev/null | head -1 | sed -E "s/^[[:space:]]*- '?--$2=//; s/'\$//")
+  echo "${v:-$3}"
+}
+has_flag() { grep -qE -- "^[[:space:]]*- '?--$2=" "$1"; }
+# set_flag <manifest> <binary> <flag> <value>: replaces "- --flag=..." or adds it right after "- <binary>"
+set_flag() {
+  local item="--$3=$4"
+  [[ $4 == *: ]] && item="'$item'"
+  if has_flag "$1" "$3"; then
+    awk -v k="--$3=" -v item="$item" '{ if (match($0, /^[ \t]*- '"'"'?/) && index(substr($0, RLENGTH + 1), k) == 1) { match($0, /^[ \t]*- /); print substr($0, 1, RLENGTH) item } else print }' "$1" > "$1.tmp"
+  else
+    # in the place kubeadm gives it: the flags of the command are sorted by name
+    awk -v b="$2" -v k="--$3=" -v item="$item" '
+      function flag(line) { if (!match(line, /^[ \t]*- '"'"'?--/)) return ""; line = substr(line, RLENGTH - 1); sub(/=.*/, "=", line); return line }
+      !done && inblock && (flag($0) == "" || flag($0) > k) { print indent item; done = 1 }
+      { print }
+      !done && !inblock && match($0, /^[ \t]*- /) && substr($0, RLENGTH + 1) == b { inblock = 1; indent = substr($0, 1, RLENGTH) }
+    ' "$1" > "$1.tmp"
+  fi
+  mv "$1.tmp" "$1"
+}
+remove_flag() {
+  awk -v k="--$2=" '!(match($0, /^[ \t]*- '"'"'?/) && index(substr($0, RLENGTH + 1), k) == 1)' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+# install_file <new> <target>: replaces the target in one rename, keeping its owner and mode, so that kubelet or
+# systemd never reads a half-written file. The new file is hidden until then: the kubelet runs every other file of
+# the manifests directory as a static pod.
+install_file() {
+  local t
+  t=$(dirname "$2")/.$(basename "$2").cks-new
+  cp -p "$2" "$t" && cat "$1" > "$t" && mv "$t" "$2" || { rm -f "$t"; return 1; }
+}
+# previous_backup <name> <file> <current>: the newest backup directory of an earlier run whose <file> differs from
+# <current>, which a run that stopped after writing <current> left
+previous_backup() {
+  local d
+  for d in $(ls -1d "$B"/*-"$1"/ 2>/dev/null | sort -r); do
+    [[ -f $d/$2 ]] && ! cmp -s "$d/$2" "$3" && { echo "${d%/}"; return 0; }
+  done
+  return 1
+}
+# backup_dir <name>: creates the backup directory BK
+backup_dir() {
+  BK=$B/$(date -u +%Y%m%dT%H%M%SZ)-$1
+  mkdir -p "$BK" && chmod 700 "$B" "$BK" || fail "unable to create the backup directory $BK"
+  # the 20 newest are kept
+  ls -1d "$B"/*/ 2>/dev/null | sort | head -n -20 | xargs -r rm -rf
+}
+decode() { base64 -d <<<"$1" 2>/dev/null; }
+
+# render <work dir> <yes|no>: kubeadm writes the static pod manifests of the ClusterConfiguration into <work
+# dir>/rendered. Run in a mount namespace of its own with a tmpfs over the manifests directory, so that the kubelet
+# never sees them.
+render() {
+  mount -t tmpfs -o mode=0700 cks-render "$M" || return 1
+  kubeadm init phase control-plane all --config "$1/config.yaml" > "$1/render.log" 2>&1 || return 1
+  if [[ $2 == yes ]]; then
+    kubeadm init phase etcd local --config "$1/config.yaml" >> "$1/render.log" 2>&1 || return 1
+  fi
+  mkdir -p "$1/rendered" && cp "$M"/*.yaml "$1/rendered/"
+}
+
+# restore_component <component> <backup>: puts the manifest of the component back and waits for it to be healthy
+restore_component() {
+  echo "INFO restoring the manifest of $1 from $2"
+  install_file "$2/$1.yaml" "$M/$1.yaml" || { echo "FAIL unable to restore $M/$1.yaml from $2"; return 1; }
+  waitfor "$WAIT" healthy "$1" || echo "FAIL $1 is not healthy with its previous manifest either"
+}
+
+do_control() {
+  local spec work bk etcd=no comp kv k v pid components=() changed=0
+  spec=$(decode "$1") || fail "the spec is not base64"
+  [[ -f $M/kube-apiserver.yaml ]] || fail "this is not a control node: no $M/kube-apiserver.yaml"
+  work=$(mktemp -d) && chmod 700 "$work" || fail "mktemp"
+  trap 'rm -rf "$work"' EXIT
+  grep -q '^etcd ' <<<"$spec" && [[ -f $M/etcd.yaml ]] && etcd=yes
+  $KUBECTL -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > "$work/config.yaml" && [[ -s $work/config.yaml ]] \
+    || fail "unable to read the kubeadm-config ConfigMap"
+  unshare --mount --propagation private "$(readlink -f "$0")" render "$work" "$etcd" \
+    || fail "kubeadm could not render the manifests from the kubeadm-config ConfigMap: $(tail -n 5 "$work/render.log" 2>/dev/null | tr '\n' ' ')"
+  for comp in etcd kube-apiserver kube-controller-manager kube-scheduler; do
+    grep -q "^$comp " <<<"$spec" || continue
+    if [[ ! -f $M/$comp.yaml ]]; then
+      echo "INFO $comp: no static pod on this node"
+      continue
+    fi
+    [[ -f $work/rendered/$comp.yaml ]] || fail "kubeadm rendered no manifest for $comp"
+    cp -p "$M/$comp.yaml" "$work/$comp.yaml"
+    : > "$work/$comp.expected"
+    while read -r _ kv; do
+      k=${kv%%=*}
+      if has_flag "$work/rendered/$comp.yaml" "$k"; then
+        v=$(flag_of "$work/rendered/$comp.yaml" "$k")
+        set_flag "$work/$comp.yaml" "$comp" "$k" "$v"
+        [[ $(flag_of "$work/$comp.yaml" "$k") == "$v" ]] || fail "$comp: unable to place --$k in its manifest; nothing was changed"
+        echo "$k $v" >> "$work/$comp.expected"
+      else
+        v=!
+        remove_flag "$work/$comp.yaml" "$k"
+        echo "$k !" >> "$work/$comp.expected"
+      fi
+      if [[ $kv == *=* && ${kv#*=} != "$v" ]]; then
+        fail "$comp: kubeadm renders --$k=${v/#!/(none)} from the kubeadm-config ConfigMap, not ${kv#*=}; nothing was changed"
+      fi
+    done < <(grep "^$comp " <<<"$spec")
+    if cmp -s "$work/$comp.yaml" "$M/$comp.yaml"; then
+      # the manifest may be from a run that stopped before it saw the component healthy with it
+      if waitfor "$WAIT" runs_with "$comp" none "$work/$comp.expected" && waitfor "$WAIT" healthy "$comp"; then
+        echo "INFO $comp has the settings already"
+      else
+        fail "$comp has the settings in its manifest, from an earlier run, but does not run healthy with them; its manifest before is in the newest backup under $B"
+      fi
+    else
+      components+=("$comp")
+      echo "INFO $comp:"; diff "$M/$comp.yaml" "$work/$comp.yaml" | grep '^[<>]' | sed 's/^/  /'
+    fi
+  done
+  if ((${#components[@]} == 0)); then
+    echo "SUMMARY PASS nothing to change"
+    exit 0
+  fi
+  backup_dir control
+  bk=$BK
+  for comp in "${components[@]}"; do cp -p "$M/$comp.yaml" "$bk/"; done
+  echo "INFO backup $bk"
+  for comp in "${components[@]}"; do
+    # the change of the one before may have restarted it, or cost it its lease or its etcd connection for a while
+    waitfor "$WAIT" healthy "$comp" || fail "$comp is not healthy before the change; nothing more was changed"
+    pid=$(pid_of "$comp")
+    install_file "$work/$comp.yaml" "$M/$comp.yaml" || fail "unable to write $M/$comp.yaml"
+    if ! waitfor "$WAIT" runs_with "$comp" "$pid" "$work/$comp.expected"; then
+      echo "FAIL $comp did not restart with the settings within $WAIT s"
+      restore_component "$comp" "$bk"
+      fail "$comp kept its previous settings"
+    fi
+    if ! waitfor "$WAIT" healthy "$comp"; then
+      echo "FAIL $comp is not healthy with the settings within $WAIT s"
+      restore_component "$comp" "$bk"
+      fail "$comp kept its previous settings"
+    fi
+    changed=$((changed + 1))
+    # the node keeps this change whatever happens next
+    echo "CHANGED $comp"
+    echo "INFO $comp runs with the settings and is healthy"
+  done
+  echo "SUMMARY PASS $changed component(s) changed"
+}
+
+do_etcd() {
+  local spec work bk pid
+  spec=$(decode "$1") || fail "the spec is not base64"
+  [[ -f $UNIT ]] || fail "this is not an etcd node: no $UNIT"
+  work=$(mktemp -d) && chmod 700 "$work" || fail "mktemp"
+  trap 'rm -rf "$work"' EXIT
+  grep '^etcd ' <<<"$spec" | while read -r _ kv; do
+    if [[ $kv == *=* ]]; then echo "${kv%%=*} ${kv#*=}"; else echo "$kv !"; fi
+  done > "$work/expected"
+  # ExecStart on one line, without the managed flags, then with those that are set (% is escaped for systemd)
+  awk -v expected="$work/expected" '
+    BEGIN { while ((getline line < expected) > 0) { split(line, f, " "); value[f[1]] = f[2]; order[++n] = f[1] } }
+    cont { sub(/^[ \t]+/, ""); cmd = cmd " " $0; if (cmd ~ /\\$/) { sub(/[ \t]*\\$/, "", cmd); next } cont = 0; emit(); next }
+    /^ExecStart=/ { cmd = $0; if (cmd ~ /\\$/) { sub(/[ \t]*\\$/, "", cmd); cont = 1; next } emit(); next }
+    { print }
+    function emit(   t, m, i, j, out, drop, v) {
+      m = split(cmd, t, /[ \t]+/)
+      out = ""
+      for (i = 1; i <= m; i++) {
+        drop = 0
+        for (j = 1; j <= n; j++) if (index(t[i], "--" order[j] "=") == 1) drop = 1
+        if (!drop && t[i] != "") out = out (out == "" ? "" : " ") t[i]
+      }
+      for (j = 1; j <= n; j++) if (value[order[j]] != "!") { v = value[order[j]]; gsub(/%/, "%%", v); out = out " --" order[j] "=" v }
+      print out
+    }' "$UNIT" > "$work/etcd.service" || fail "unable to edit $UNIT"
+  grep -q '^ExecStart=' "$work/etcd.service" || fail "$UNIT has no ExecStart"
+  # what runs counts: a run stopped between the write and the restart leaves the unit changed and etcd as it was; a
+  # node created with the settings has them on lines of their own
+  if runs_with etcd none "$work/expected"; then
+    echo "SUMMARY PASS nothing to change"
+    exit 0
+  fi
+  echo "INFO etcd:"; diff "$UNIT" "$work/etcd.service" | grep '^[<>]' | sed 's/^/  /'
+  etcd_node_ok || fail "etcd is not healthy before the change; nothing was changed"
+  if cmp -s "$work/etcd.service" "$UNIT"; then
+    # an earlier run wrote it and stopped before the restart: the unit before is in its backup
+    bk=$(previous_backup etcd etcd.service "$UNIT") \
+      || fail "$UNIT has the settings but etcd does not run with them, and no backup of the unit before is left; restart etcd by hand"
+    echo "INFO $UNIT has the settings from an earlier run; the unit before is in $bk"
+  else
+    backup_dir etcd
+    bk=$BK
+    cp -p "$UNIT" "$bk/" && echo "INFO backup $bk"
+  fi
+  pid=$(pid_of etcd)
+  install_file "$work/etcd.service" "$UNIT" || fail "unable to write $UNIT"
+  systemctl daemon-reload && systemctl restart etcd
+  if ! waitfor "$WAIT" runs_with etcd "$pid" "$work/expected" || ! waitfor "$WAIT" etcd_node_ok; then
+    echo "FAIL etcd did not come back healthy with the settings within $WAIT s; restoring $UNIT from $bk"
+    install_file "$bk/etcd.service" "$UNIT" && systemctl daemon-reload && systemctl restart etcd
+    waitfor "$WAIT" etcd_node_ok || echo "FAIL etcd is not healthy with its previous settings either"
+    fail "etcd kept its previous settings"
+  fi
+  echo "CHANGED etcd"
+  echo "SUMMARY PASS etcd runs with the settings and is healthy"
+}
+
+do_kubelet() {
+  local work bk pid
+  work=$(mktemp -d) && chmod 700 "$work" || fail "mktemp"
+  trap 'rm -rf "$work"' EXIT
+  decode "$1" > "$work/config.yaml" && [[ -s $work/config.yaml ]] || fail "the kubelet configuration is not base64 or is empty"
+  [[ -f $KUBELET_CONFIG ]] || fail "no $KUBELET_CONFIG on this node"
+  # the kubelet reads its configuration when it starts: one that started before the file last changed may not run
+  # with it (a run stopped between the write and the restart)
+  if cmp -s "$work/config.yaml" "$KUBELET_CONFIG" && kubelet_started_after "$KUBELET_CONFIG"; then
+    echo "SUMMARY PASS nothing to change"
+    exit 0
+  fi
+  echo "INFO kubelet:"; diff "$KUBELET_CONFIG" "$work/config.yaml" | grep '^[<>]' | sed 's/^/  /'
+  if cmp -s "$work/config.yaml" "$KUBELET_CONFIG"; then
+    # an earlier run wrote it and stopped before the restart: the configuration before is in its backup
+    bk=$(previous_backup kubelet config.yaml "$KUBELET_CONFIG") \
+      || fail "$KUBELET_CONFIG has the settings but the kubelet started before it changed, and no backup of the file before is left; restart the kubelet by hand"
+    echo "INFO $KUBELET_CONFIG has the settings from an earlier run; the file before is in $bk"
+  else
+    backup_dir kubelet
+    bk=$BK
+    cp -p "$KUBELET_CONFIG" "$bk/" && echo "INFO backup $bk"
+  fi
+  pid=$(systemctl show -p MainPID --value kubelet)
+  install_file "$work/config.yaml" "$KUBELET_CONFIG" || fail "unable to write $KUBELET_CONFIG"
+  systemctl restart kubelet
+  kubelet_back() { [[ $(systemctl show -p MainPID --value kubelet) != "$pid" ]] && kubelet_ok "$KUBELET_CONFIG"; }
+  if ! waitfor "$WAIT" kubelet_back; then
+    echo "FAIL kubelet is not healthy with the configuration within $WAIT s; restoring $KUBELET_CONFIG from $bk"
+    install_file "$bk/config.yaml" "$KUBELET_CONFIG" && systemctl restart kubelet
+    waitfor "$WAIT" kubelet_ok "$KUBELET_CONFIG" || echo "FAIL kubelet is not healthy with its previous configuration either"
+    fail "kubelet kept its previous configuration"
+  fi
+  echo "CHANGED kubelet"
+  echo "SUMMARY PASS kubelet runs with the configuration and is healthy"
+}
+
+[[ $(id -u) == 0 ]] || fail "run as root"
+# one change at a time on a node; render runs inside a change
+if [[ $1 != render ]]; then
+  exec 9> /run/cks-node-settings.lock
+  flock -w 60 9 || fail "another update-node-settings is running on this node"
+fi
+case $1 in
+  control) do_control "$2" ;;
+  etcd) do_etcd "$2" ;;
+  kubelet) do_kubelet "$2" ;;
+  render) render "$2" "$3" ;;
+  *) sed -n '19,32p' "$0"; exit 2 ;;
+esac

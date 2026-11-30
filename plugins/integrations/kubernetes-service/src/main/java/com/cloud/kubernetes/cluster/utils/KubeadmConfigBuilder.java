@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -150,6 +151,62 @@ public final class KubeadmConfigBuilder {
         }
     }
 
+    /**
+     * The flags a component gets from the kubeadm configuration for the given arguments: kube-apiserver also gets the
+     * audit log retention defaults if the cluster has an audit policy, and keeps NodeRestriction in
+     * enable-admission-plugins. The audit policy and log path flags are left out, as they are not the user's.
+     */
+    public static Map<String, String> effectiveArgs(Component component, Map<String, String> args, boolean auditPolicy) {
+        Map<String, String> effective = new TreeMap<>();
+        if (component == Component.API_SERVER && auditPolicy) {
+            effective.putAll(AUDIT_LOG_DEFAULTS);
+        }
+        if (args != null) {
+            effective.putAll(args);
+        }
+        String admissionPlugins = component == Component.API_SERVER ? effective.get("enable-admission-plugins") : null;
+        if (admissionPlugins != null && !List.of(admissionPlugins.split(",")).contains("NodeRestriction")) {
+            effective.put("enable-admission-plugins", admissionPlugins.isEmpty() ? "NodeRestriction" : admissionPlugins + ",NodeRestriction");
+        }
+        return effective;
+    }
+
+    /** The args of each component, from the map parameters of the API, in the order of {@link Component} */
+    public static Map<Component, Map<String, String>> componentArgsFromParameters(Map<?, ?> apiServer, Map<?, ?> etcd, Map<?, ?> controllerManager,
+                                                                                Map<?, ?> scheduler) {
+        Map<Component, Map<String, String>> componentArgs = new EnumMap<>(Component.class);
+        Component[] components = {Component.API_SERVER, Component.ETCD, Component.CONTROLLER_MANAGER, Component.SCHEDULER};
+        Map<?, ?>[] parameters = {apiServer, etcd, controllerManager, scheduler};
+        for (int i = 0; i < components.length; i++) {
+            Map<String, String> args = argsFromParameter(components[i], parameters[i]);
+            if (args != null) {
+                componentArgs.put(components[i], args);
+            }
+        }
+        return componentArgs;
+    }
+
+    /**
+     * Reads the arguments of a component from an API map parameter of key/value entries
+     *
+     * @return null if the parameter was not given
+     */
+    public static Map<String, String> argsFromParameter(Component component, Map<?, ?> parameter) {
+        if (MapUtils.isEmpty(parameter)) {
+            return null;
+        }
+        Map<String, String> args = new HashMap<>();
+        for (Object arg : parameter.values()) {
+            Map<?, ?> entry = (Map<?, ?>) arg;
+            String name = (String) entry.get(ApiConstants.KEY);
+            if (args.containsKey(name)) {
+                throw new InvalidParameterValueException(String.format("%s argument %s is given more than once", component.getProgram(), name));
+            }
+            args.put(name, (String) entry.get(ApiConstants.VALUE));
+        }
+        return args;
+    }
+
     public static String argsToJson(Map<String, String> args) {
         return GSON.toJson(new TreeMap<>(args));
     }
@@ -240,11 +297,7 @@ public final class KubeadmConfigBuilder {
         }
         Map<String, String> apiServerArgs = componentArgs.get(Component.API_SERVER);
         if (MapUtils.isNotEmpty(apiServerArgs)) {
-            extraArgs.putAll(new TreeMap<>(apiServerArgs));
-            String admissionPlugins = extraArgs.get("enable-admission-plugins");
-            if (admissionPlugins != null && !List.of(admissionPlugins.split(",")).contains("NodeRestriction")) {
-                extraArgs.put("enable-admission-plugins", admissionPlugins.isEmpty() ? "NodeRestriction" : admissionPlugins + ",NodeRestriction");
-            }
+            extraArgs.putAll(effectiveArgs(Component.API_SERVER, apiServerArgs, false));
         }
         if (!extraArgs.isEmpty()) {
             apiServer.put("extraArgs", v1beta4 ? toArgList(extraArgs) : extraArgs);

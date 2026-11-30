@@ -67,6 +67,7 @@ import com.cloud.kubernetes.cluster.KubernetesClusterVO;
 import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
 import com.cloud.kubernetes.cluster.utils.KubeadmConfigBuilder;
 import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
+import com.cloud.kubernetes.cluster.utils.KubernetesNodeSettings;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.kubernetes.version.KubernetesVersionManagerImpl;
 import com.cloud.network.IpAddress;
@@ -555,6 +556,11 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
 
         if (logger.isInfoEnabled()) {
             logger.info(String.format("Created control VM ID : %s, %s in the Kubernetes cluster : %s", etcdNode.getUuid(), hostName, kubernetesCluster.getName()));
+        }
+        if (kubernetesClusterDetailsDao.findDetail(kubernetesCluster.getId(), KubernetesNodeSettings.APPLIED_DETAIL) != null) {
+            // it has the etcd flags of the cluster details, which a rollout may not have applied yet
+            vmInstanceDetailsDao.addDetail(etcdNode.getId(), KubernetesNodeSettings.NODE_DETAIL,
+                    KubernetesNodeSettings.digest(manager.getNodeSettings(kubernetesCluster.getId()), ETCD, true), false);
         }
         return etcdNode;
     }
