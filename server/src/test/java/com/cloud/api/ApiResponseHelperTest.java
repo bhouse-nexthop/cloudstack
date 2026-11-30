@@ -859,7 +859,7 @@ public class ApiResponseHelperTest {
         }
     }
 
-    private DataStoreRole getDataStoreRoleForStorageSystemSnapshotCapability(String capability) {
+    private DataStoreRole getDataStoreRoleForCapabilities(Map<String, String> capabilities) {
         Snapshot snapshot = Mockito.mock(Snapshot.class);
         when(snapshot.getId()).thenReturn(1L);
         SnapshotDataStoreVO snapshotStore = Mockito.mock(SnapshotDataStoreVO.class);
@@ -867,7 +867,7 @@ public class ApiResponseHelperTest {
         SnapshotDataStoreDao snapshotStoreDao = Mockito.mock(SnapshotDataStoreDao.class);
         when(snapshotStoreDao.findOneBySnapshotAndDatastoreRole(1L, DataStoreRole.Primary)).thenReturn(snapshotStore);
         DataStoreDriver driver = Mockito.mock(DataStoreDriver.class);
-        when(driver.getCapabilities()).thenReturn(Map.of(DataStoreCapabilities.STORAGE_SYSTEM_SNAPSHOT.toString(), capability));
+        when(driver.getCapabilities()).thenReturn(capabilities);
         DataStore dataStore = Mockito.mock(DataStore.class);
         when(dataStore.getDriver()).thenReturn(driver);
         DataStoreManager dataStoreMgr = Mockito.mock(DataStoreManager.class);
@@ -876,13 +876,27 @@ public class ApiResponseHelperTest {
         return ApiResponseHelper.getDataStoreRole(snapshot, snapshotStoreDao, dataStoreMgr);
     }
 
+    private DataStoreRole getDataStoreRoleForStorageSystemSnapshotCapability(String capability) {
+        return getDataStoreRoleForCapabilities(Map.of(DataStoreCapabilities.STORAGE_SYSTEM_SNAPSHOT.toString(), capability));
+    }
+
     @Test
     public void getDataStoreRoleTestStorageSystemSnapshotSupported() {
         assertEquals(DataStoreRole.Primary, getDataStoreRoleForStorageSystemSnapshotCapability("true"));
+        assertEquals(DataStoreRole.Primary, getDataStoreRoleForStorageSystemSnapshotCapability("TRUE"));
+        assertEquals(DataStoreRole.Primary, getDataStoreRoleForStorageSystemSnapshotCapability("True"));
     }
 
     @Test
     public void getDataStoreRoleTestStorageSystemSnapshotNotSupported() {
         assertEquals(DataStoreRole.Image, getDataStoreRoleForStorageSystemSnapshotCapability("false"));
+        assertEquals(DataStoreRole.Image, getDataStoreRoleForStorageSystemSnapshotCapability("yes"));
+        assertEquals(DataStoreRole.Image, getDataStoreRoleForStorageSystemSnapshotCapability(""));
+    }
+
+    @Test
+    public void getDataStoreRoleTestNoCapabilities() {
+        assertEquals(DataStoreRole.Image, getDataStoreRoleForCapabilities(null));
+        assertEquals(DataStoreRole.Image, getDataStoreRoleForCapabilities(Collections.emptyMap()));
     }
 }
