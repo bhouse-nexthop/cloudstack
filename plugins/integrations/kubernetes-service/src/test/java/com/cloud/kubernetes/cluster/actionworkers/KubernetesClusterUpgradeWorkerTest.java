@@ -122,6 +122,8 @@ public class KubernetesClusterUpgradeWorkerTest {
     final Set<String> notReadyAfterScript = new HashSet<>();
     /** The node during whose upgrade script a cancel is asked for */
     String cancelDuring;
+    /** Why applying the add-ons fails, null when it works */
+    String failingAddons;
     /** The new VMs of node replacements a rollout did not finish, with the VM each replaces */
     final Map<Long, Long> replaces = new HashMap<>();
     /** The number of attempts each drain was given */
@@ -318,6 +320,10 @@ public class KubernetesClusterUpgradeWorkerTest {
             return new Pair<>(true, "");
         }).when(worker).runUpgradeScript(Mockito.any(), Mockito.any(), Mockito.anyBoolean());
         Mockito.doAnswer(i -> calls.add("provider")).when(worker).deployProvider();
+        Mockito.doAnswer(i -> {
+            calls.add("addons");
+            return failingAddons;
+        }).when(worker).applyAddons();
         Mockito.doAnswer(i -> calls.add("autoscaler")).when(worker).updateAutoscaler();
         Mockito.doAnswer(i -> calls.add("kubeconfig")).when(worker).refreshKubeConfigDataAfterUpgrade();
         Mockito.doAnswer(i -> {
@@ -371,7 +377,7 @@ public class KubernetesClusterUpgradeWorkerTest {
                 expected.add("provider");
             }
         }
-        expected.addAll(List.of("autoscaler", "kubeconfig", "event:OperationSucceeded"));
+        expected.addAll(List.of("addons", "autoscaler", "kubeconfig", "event:OperationSucceeded"));
         Assert.assertEquals(expected, calls.stream().filter(call -> !call.startsWith("kubectlOn:")).collect(Collectors.toList()));
         Assert.assertEquals(Long.valueOf(7L), clusterVersionId);
         for (String name : List.of("c1", "w1", "w2")) {
@@ -380,6 +386,26 @@ public class KubernetesClusterUpgradeWorkerTest {
         }
         Assert.assertTrue(details.contains(KubernetesClusterUpgradeWorker.UPGRADE_VERSION_DETAIL));
         Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
+    }
+
+    @Test
+    public void aFailureToApplyTheAddonsStopsTheUpgradeAndAResumeAppliesThemWithoutUpgradingANodeAgain() throws Exception {
+        addSmallCluster();
+        failingAddons = "unable to apply the provider of Kubernetes version " + NEW_VERSION + ": error: timed out waiting for the condition";
+        String message = upgradeExpectingStop(newWorker());
+
+        Assert.assertTrue(message, message.contains("unable to apply the provider"));
+        Assert.assertEquals(3, scripts().size());
+        Assert.assertNull(clusterVersionId);
+        Assert.assertFalse(calls.contains("autoscaler"));
+        Assert.assertTrue(details.contains(KubernetesClusterUpgradeWorker.UPGRADE_UNFINISHED_DETAIL));
+
+        failingAddons = null;
+        Assert.assertTrue(resume().upgradeCluster());
+        Assert.assertTrue(scripts().isEmpty());
+        Assert.assertTrue(calls.contains("addons"));
+        Assert.assertEquals(Long.valueOf(7L), clusterVersionId);
+        Assert.assertFalse(details.contains(KubernetesClusterUpgradeWorker.UPGRADE_UNFINISHED_DETAIL));
     }
 
     @Test
@@ -509,6 +535,7 @@ public class KubernetesClusterUpgradeWorkerTest {
         Assert.assertTrue(callsFor("w2").isEmpty());
         Assert.assertNull(clusterVersionId);
         Assert.assertTrue(details.contains(KubernetesClusterUpgradeWorker.UPGRADE_UNFINISHED_DETAIL));
+        Assert.assertFalse(calls.contains("addons"));
         Assert.assertFalse(calls.contains("autoscaler"));
         Assert.assertFalse(calls.contains("kubeconfig"));
         Assert.assertFalse(details.contains(KubernetesClusterManagerImpl.ROLLOUT_CANCEL_DETAIL));
