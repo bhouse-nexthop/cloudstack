@@ -2242,7 +2242,12 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
 
     /** Runs a command on a node: whether it succeeded, and its output or why it could not be run */
     public Pair<Boolean, String> runOnNode(final UserVm vm, final String command) {
-        Pair<String, Integer> address = getSshAddress(vm);
+        // a rollout resolves the addresses of control and etcd nodes only; a worker's is its own port forwarding rule
+        Pair<String, Integer> address = nodeSshAddresses.containsKey(vm.getId()) ? getSshAddress(vm)
+                : getClusterNodesSshIpPorts(List.of(vm)).get(vm.getId());
+        if (address == null || StringUtils.isEmpty(address.first())) {
+            throw new CloudRuntimeException(String.format("the SSH address of node %s is not known", getNodeName(vm)));
+        }
         try {
             Pair<Boolean, String> result = executeSshCommand(address.first(), address.second(), command, 10000, 10000, 60000);
             return new Pair<>(Boolean.TRUE.equals(result.first()), StringUtils.defaultString(result.second()));
