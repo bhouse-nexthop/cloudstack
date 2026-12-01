@@ -143,6 +143,18 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     protected static final int DRAIN_ATTEMPTS = 3;
     protected static final long POLL_WAIT = 15000;
     /**
+     * Attempts of a kubectl command whose API server answers as one does while it starts: an API server that was just
+     * restarted on a control node can refuse cluster-admin (Forbidden) until its authorizer has synced, and with more
+     * than one control node the cluster address may reach it in the middle of a rolling upgrade. A permanent refusal
+     * that looks the same (an admission webhook's Forbidden, say) only fails a minute later than it would have.
+     */
+    protected static final int KUBECTL_ATTEMPTS = 6;
+    protected static final long KUBECTL_RETRY_WAIT = 10000;
+    protected static final Pattern KUBECTL_TRANSIENT_ERROR = Pattern.compile("\\(Forbidden\\)|\\(Unauthorized\\)|\\(ServiceUnavailable\\)"
+            + "|\\(TooManyRequests\\)|\\(Conflict\\)|was refused - did you specify the right host or port|connection refused"
+            + "|connection reset by peer|no route to host|Unable to connect to the server|the server is currently unable to handle the request"
+            + "|i/o timeout|TLS handshake timeout|unexpected EOF|http2: client connection lost|etcdserver: (?:leader changed|request timed out)");
+    /**
      * How long a stopped node may take to be seen NotReady. Kubernetes marks it so after its node-monitor-grace-period
      * (40s, 50s since 1.32) without a kubelet heartbeat, so much longer means the controller manager is not doing it
      */
@@ -272,6 +284,10 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     protected Pair<String, Integer> kubectlAddress;
     /** The SSH address of each control node, and of each etcd node but behind an external load balancer, by VM id */
     protected Map<Long, Pair<String, Integer>> nodeSshAddresses = Map.of();
+    /** Why the last command run by {@link #runSshCommand} failed: its output, or the error */
+    protected String lastSshFailure;
+    /** Above 0 while a condition of {@link #pollUntil} runs: the poll retries, so kubectl does not */
+    private int polling;
     /** Whether the etcd nodes can be reached over SSH, which they can not behind an external load balancer */
     protected boolean etcdReachable = true;
     /** The join token and CA certificate hash the recreated workers of a batch join with */
@@ -2273,18 +2289,38 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         }
     }
 
-    /** The output of a kubectl command, or null if it failed */
+    /**
+     * The output of a kubectl command, or null if it failed. A command the API server refused as one does while it
+     * starts is tried again, up to {@link #KUBECTL_ATTEMPTS} times, unless a {@link #pollUntil} condition runs it;
+     * every command run this way can be repeated.
+     */
     public String runKubectl(final String command) {
-        return runSshCommand(kubectlAddress, command);
+        for (int attempt = 1; ; attempt++) {
+            String output = runSshCommand(kubectlAddress, command);
+            if (output != null || polling > 0 || attempt >= KUBECTL_ATTEMPTS || lastSshFailure == null || !KUBECTL_TRANSIENT_ERROR.matcher(lastSshFailure).find()) {
+                return output;
+            }
+            logger.info("Retrying a kubectl command on Kubernetes cluster {} (attempt {} of {}) that failed while an API server was not ready: {}",
+                    kubernetesCluster, attempt + 1, KUBECTL_ATTEMPTS, StringUtils.abbreviate(lastSshFailure.trim(), 300));
+            if (!sleepBeforeRetry(KUBECTL_RETRY_WAIT)) {
+                return null;
+            }
+        }
     }
 
-    /** The output of a command run on a node over SSH, or null if it failed */
+    /** The output of a command run on a node over SSH, or null if it failed ({@link #lastSshFailure} says why) */
     protected String runSshCommand(final Pair<String, Integer> address, final String command) {
+        lastSshFailure = null;
         try {
             Pair<Boolean, String> result = executeSshCommand(address.first(), address.second(), command, 10000, 10000, 60000);
-            return Boolean.TRUE.equals(result.first()) && result.second() != null ? result.second() : null;
+            if (Boolean.TRUE.equals(result.first()) && result.second() != null) {
+                return result.second();
+            }
+            lastSshFailure = StringUtils.defaultString(result.second());
+            return null;
         } catch (Exception e) {
             logger.debug("Unable to run {} on Kubernetes cluster {}", command, kubernetesCluster, e);
+            lastSshFailure = StringUtils.defaultString(e.getMessage());
             return null;
         }
     }
@@ -2355,12 +2391,17 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
 
     /** Checks the condition until it holds or the deadline passes; returns whether it held */
     public boolean pollUntil(final long deadline, final BooleanSupplier condition) {
-        do {
-            if (condition.getAsBoolean()) {
-                return true;
-            }
-        } while (System.currentTimeMillis() < deadline && sleepBeforeRetry(POLL_WAIT));
-        return false;
+        polling++;
+        try {
+            do {
+                if (condition.getAsBoolean()) {
+                    return true;
+                }
+            } while (System.currentTimeMillis() < deadline && sleepBeforeRetry(POLL_WAIT));
+            return false;
+        } finally {
+            polling--;
+        }
     }
 
     public long getNodeTimeout() {
