@@ -34,9 +34,11 @@ public class OwnApiKeyPairMigration extends KubernetesClusterMigration {
 
     public static final String ID = "own-api-key-pair";
     /** The SHA-256 of the API key in the cluster's cloudstack-secret, so that the key does not leave the node */
-    protected static final String SECRET_API_KEY_HASH_COMMAND = "bash -o pipefail -c '" + KubernetesClusterRollingUpdateWorker.KUBECTL
-            + "-n kube-system get secret cloudstack-secret -o jsonpath={.data.cloud-config} | base64 -d | sed -n \"s/^api-key *= *//p\" "
-            + "| tr -d \"[:space:]\" | sha256sum'";
+    public static final String SECRET_API_KEY_HASH_COMMAND = "bash -o pipefail -c '" + KubernetesClusterRollingUpdateWorker.KUBECTL
+            + "-n kube-system get secret cloudstack-secret -o jsonpath={.data.cloud-config} | base64 -d "
+            // exactly one api-key line with a key of the characters CloudStack makes them of: anything else fails, as unknown
+            + "| sed -n \"s/^api-key *= *\\([A-Za-z0-9_-]*\\) *$/\\1/p\" | awk \"END {if (NR != 1) exit 1} {printf \\\"%s\\\", \\$0}\" | sha256sum'";
+    private static final String EMPTY_SHA256 = DigestUtils.sha256Hex("");
     private static final Pattern SHA256 = Pattern.compile("\\b([0-9a-f]{64})\\b");
 
     public OwnApiKeyPairMigration(KubernetesClusterManagerImpl manager) {
@@ -52,7 +54,7 @@ public class OwnApiKeyPairMigration extends KubernetesClusterMigration {
     public String getDescription() {
         return "Moves the CloudStack components of the cluster (the CloudStack Kubernetes provider, the cluster autoscaler and, if the cluster has it, the CloudStack CSI driver) " +
                 "off the API key pair that older versions of CloudStack shared between all the clusters of an account or project, onto a key pair " +
-                "of the cluster's own that allows only the APIs they call, as rotateKubernetesClusterKeys does; their pods restart. Once no cluster of the account or project can use the shared key pair any more, it is deleted";
+                "of the cluster's own that allows only the APIs they call, as rotateKubernetesClusterKeys does; their pods restart. Once no cluster whose cloudstack-secret may hold the shared key pair is left without the migration, it is deleted";
     }
 
     @Override
@@ -80,11 +82,16 @@ public class OwnApiKeyPairMigration extends KubernetesClusterMigration {
         if (keyPair == null) {
             return false;
         }
-        String output = worker.runKubectl(SECRET_API_KEY_HASH_COMMAND);
+        return DigestUtils.sha256Hex(keyPair.getApiKey()).equals(parseSecretApiKeyHash(worker.runKubectl(SECRET_API_KEY_HASH_COMMAND)));
+    }
+
+    /** The hash in the output of SECRET_API_KEY_HASH_COMMAND, or null */
+    public static String parseSecretApiKeyHash(String output) {
         if (output == null) {
-            return false;
+            return null;
         }
         Matcher matcher = SHA256.matcher(output);
-        return matcher.find() && matcher.group(1).equals(DigestUtils.sha256Hex(keyPair.getApiKey()));
+        // the hash of nothing: the secret has no api-key line this command reads, so what it holds is not known
+        return matcher.find() && !EMPTY_SHA256.equals(matcher.group(1)) ? matcher.group(1) : null;
     }
 }

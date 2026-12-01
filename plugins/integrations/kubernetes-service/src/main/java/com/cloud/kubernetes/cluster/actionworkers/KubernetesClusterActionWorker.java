@@ -109,6 +109,7 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterAffinityGroupMapDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
+import com.cloud.kubernetes.cluster.migrations.OwnApiKeyPairMigration;
 import com.cloud.kubernetes.version.KubernetesSupportedVersion;
 import com.cloud.kubernetes.version.dao.KubernetesSupportedVersionDao;
 import com.cloud.network.IpAddress;
@@ -1342,6 +1343,19 @@ public class KubernetesClusterActionWorker {
         copyScriptFile(publicIpSshPort.first(), publicIpSshPort.second(), retrieveScriptFile(deploySecretsScriptFilename),
                 deploySecretsScriptFilename);
         return storeCloudStackSecret(keys, true);
+    }
+
+    /** The SHA-256 of the API key in the cluster's cloudstack-secret, read on the control node, or null if it could not be read */
+    public String getCloudStackSecretApiKeyHash() {
+        try {
+            Pair<String, Integer> publicIpSshPort = getKubernetesClusterServerIpSshPort(null);
+            Pair<Boolean, String> result = executeSshCommand(publicIpSshPort.first(), publicIpSshPort.second(),
+                    OwnApiKeyPairMigration.SECRET_API_KEY_HASH_COMMAND, 10000, 10000, 60000);
+            return Boolean.TRUE.equals(result.first()) ? OwnApiKeyPairMigration.parseSecretApiKeyHash(result.second()) : null;
+        } catch (Exception e) {
+            logger.debug("Unable to read the API key hash in the cloudstack-secret of Kubernetes cluster {}", kubernetesCluster, e);
+            return null;
+        }
     }
 
     /**
