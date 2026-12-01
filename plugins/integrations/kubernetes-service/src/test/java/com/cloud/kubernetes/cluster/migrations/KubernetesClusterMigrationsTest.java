@@ -1084,6 +1084,15 @@ public class KubernetesClusterMigrationsTest {
     }
 
     @Test
+    public void parseSecretApiKeyHashTakesTheHashButNotThatOfNothing() {
+        Assert.assertEquals(DigestUtils.sha256Hex("api-1"), OwnApiKeyPairMigration.parseSecretApiKeyHash(DigestUtils.sha256Hex("api-1") + "  -\n"));
+        // the secret has no api-key line the command reads
+        Assert.assertNull(OwnApiKeyPairMigration.parseSecretApiKeyHash(DigestUtils.sha256Hex("") + "  -\n"));
+        Assert.assertNull(OwnApiKeyPairMigration.parseSecretApiKeyHash("error"));
+        Assert.assertNull(OwnApiKeyPairMigration.parseSecretApiKeyHash(null));
+    }
+
+    @Test
     public void ownApiKeyPairDoesNotVerifyAClusterWithoutAKeyPairOfItsOwn() {
         OwnApiKeyPairMigration migration = new OwnApiKeyPairMigration(manager);
         secretHolds("api-shared");

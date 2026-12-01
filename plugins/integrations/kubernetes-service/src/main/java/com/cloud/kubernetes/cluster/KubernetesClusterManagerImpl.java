@@ -156,6 +156,7 @@ import org.apache.cloudstack.storage.datastore.db.TemplateDataStoreVO;
 import org.apache.cloudstack.utils.identity.ManagementServerNode;
 import org.apache.commons.beanutils.BeanUtils;
 import org.apache.commons.codec.binary.Base64;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.ObjectUtils;
@@ -377,6 +378,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             Stream.concat(CLUSTER_KEY_PAIR_ALLOWED_APIS.stream(), CSI_KEY_PAIR_ALLOWED_APIS.stream()).collect(Collectors.toList()));
     protected static final String KEY_PAIR_ID_DETAIL = "apiKeyPairId";
     protected static final String UPGRADED_KEY_PAIR_NAME = "Active key pair";
+    /** The SHA-256 of the API key the cluster's cloudstack-secret held before the cluster had a key pair of its own */
+    public static final String LEGACY_API_KEY_HASH_DETAIL = "legacyApiKeyHash";
     protected static final String KEY_ROTATION_LOCK = "KubernetesCluster.KeyRotation.";
     protected static final int KEY_ROTATION_LOCK_TIMEOUT = 1;
     private static final String NODE_SETTINGS_PARAMETERS = String.join(", ", ApiConstants.API_SERVER_ARGS, ApiConstants.ETCD_ARGS,
@@ -2684,6 +2687,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                         "that has finished", kubernetesCluster.getName()));
             }
             try {
+                // which shared key pair the cluster leaves, read before the secret holds the new one
+                String legacyApiKeyHash = recordLegacyApiKeyHash(kubernetesCluster);
                 ApiKeyPair newKeyPair = createKubernetesClusterKeyPair(kubernetesCluster);
                 // A deletion of the cluster deletes its key pairs once it is Destroyed, so one that started before the new
                 // key pair was created may have missed it
@@ -2711,7 +2716,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                 }
                 // every component runs on the new key pair: off the shared one, whatever the clean-up below does
                 markMigrationApplied(kubernetesCluster.getId(), OwnApiKeyPairMigration.ID);
-                retireSharedKeyPairs(kubernetesCluster.getAccountId());
+                retireSharedKeyPairs(kubernetesCluster.getAccountId(), legacyApiKeyHash);
                 deleteKubernetesClusterKeyPairs(kubernetesCluster, newKeyPair);
             } finally {
                 lock.unlock();
@@ -2722,12 +2727,93 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     /**
-     * Deletes the key pair that older versions shared between the clusters of the account once no cluster of the
-     * account may still use it: each has migration own-api-key-pair, which a cluster gets with a key pair of its own.
-     * Each caller records its cluster before it looks, so that of two clusters moved at the same time the last sees
-     * the other. The clusters are moved whether or not it is deleted, so a failure is only logged.
+     * The SHA-256 of the API key the cluster's cloudstack-secret held before the cluster had a key pair of its own,
+     * as recorded, or read and recorded if read is set and no key pair of its own was ever made for it (until then,
+     * nothing but a rotation changes the secret); null if unknown. The read takes the cluster's rotation lock, so that
+     * it never sees a key a rotation is storing; a rotation of the cluster holds it already.
      */
-    public void retireSharedKeyPairs(long accountId) {
+    public String getLegacyApiKeyHash(KubernetesCluster cluster, boolean read) {
+        KubernetesClusterDetailsVO detail = kubernetesClusterDetailsDao.findDetail(cluster.getId(), LEGACY_API_KEY_HASH_DETAIL);
+        if (detail != null || !read) {
+            return detail == null ? null : detail.getValue();
+        }
+        // off the shared key pair already: nothing to read, and no lock to take
+        if (kubernetesClusterMigrationDao.findByClusterIdAndMigrationId(cluster.getId(), OwnApiKeyPairMigration.ID) != null) {
+            return null;
+        }
+        GlobalLock lock = GlobalLock.getInternLock(KEY_ROTATION_LOCK + cluster.getId());
+        try {
+            if (!lock.lock(KEY_ROTATION_LOCK_TIMEOUT)) {
+                return null;
+            }
+            try {
+                return recordLegacyApiKeyHash(cluster);
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            lock.releaseRef();
+        }
+    }
+
+    /** As getLegacyApiKeyHash, for a caller that holds the cluster's rotation lock */
+    protected String recordLegacyApiKeyHash(KubernetesCluster cluster) {
+        KubernetesClusterDetailsVO detail = kubernetesClusterDetailsDao.findDetail(cluster.getId(), LEGACY_API_KEY_HASH_DETAIL);
+        if (detail != null) {
+            return detail.getValue();
+        }
+        if (hasHadKeyPair(cluster)) {
+            return null;
+        }
+        String hash = readCloudStackSecretApiKeyHash(cluster);
+        if (hash != null) {
+            kubernetesClusterDetailsDao.addDetail(cluster.getId(), LEGACY_API_KEY_HASH_DETAIL, hash, false);
+        }
+        return hash;
+    }
+
+    /** Whether a key pair of its own was made for the cluster: a rotation that failed may have stored it without recording it */
+    private boolean hasHadKeyPair(KubernetesCluster cluster) {
+        return kubernetesClusterDetailsDao.findDetail(cluster.getId(), KEY_PAIR_ID_DETAIL) != null
+                || !apiKeyPairDao.listByName(getKeyPairName(cluster)).isEmpty();
+    }
+
+    protected String readCloudStackSecretApiKeyHash(KubernetesCluster cluster) {
+        KubernetesClusterActionWorker worker = ComponentContext.inject(new KubernetesClusterActionWorker(cluster, this));
+        return worker.getCloudStackSecretApiKeyHash();
+    }
+
+    /**
+     * Deletes the key pairs that older versions shared between clusters once no cluster may still use them: that of
+     * the account, and, given the hash of the API key a cluster held, that of the account of the Kubernetes service
+     * user whose key pair it is, as a project cluster may hold that of the account that created it. A cluster uses none once it has
+     * migration own-api-key-pair, which it gets with a key pair of its own. Each caller records its cluster before it
+     * looks, so that of two clusters moved at the same time the last sees the other. The clusters are moved whether
+     * or not a key pair is deleted, so a failure is only logged.
+     */
+    public void retireSharedKeyPairs(long accountId, String legacyApiKeyHash) {
+        Set<Long> accountIds = new LinkedHashSet<>();
+        accountIds.add(accountId);
+        if (legacyApiKeyHash != null) {
+            try {
+                for (UserVO user : userDao.findUsersLike("-" + KUBEADMIN_ACCOUNT_NAME)) {
+                    if (!user.getUsername().endsWith("-" + KUBEADMIN_ACCOUNT_NAME)) {
+                        continue;
+                    }
+                    for (String name : List.of(UPGRADED_KEY_PAIR_NAME, String.valueOf(user.getId()))) {
+                        apiKeyPairDao.listByUserIdAndName(user.getId(), name).stream()
+                                .filter(keyPair -> legacyApiKeyHash.equals(DigestUtils.sha256Hex(keyPair.getApiKey())))
+                                .forEach(keyPair -> accountIds.add(keyPair.getAccountId()));
+                    }
+                }
+            } catch (RuntimeException e) {
+                logger.warn("Failed to look for the API key pair held by a Kubernetes cluster of account {}", accountId, e);
+            }
+        }
+        accountIds.forEach(this::retireSharedKeyPairs);
+    }
+
+    private void retireSharedKeyPairs(long accountId) {
         List<ApiKeyPairVO> shared;
         try {
             shared = listUnusedSharedKeyPairs(accountId);
@@ -2752,7 +2838,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      * "Active key pair" by the upgrade that moved the users' keys into key pairs, or after the user's ID, and without
      * rules of its own. Besides the account's clusters, any project cluster, or cluster of a removed account, may use
      * it: versions before 4.19.3 gave project clusters the service user of the account that created them, which may
-     * since have left the project, and older versions gave the clusters of a removed account that of the caller.
+     * since have left the project, and older versions gave the clusters of a removed account that of the caller. Of
+     * those, a cluster whose secret is known to hold another key does not; one that is not known is read if Running.
      */
     protected List<ApiKeyPairVO> listUnusedSharedKeyPairs(long accountId) {
         Account owner = accountService.getActiveAccountById(accountId);
@@ -2769,17 +2856,35 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             return shared;
         }
         boolean project = owner.getType() == Account.Type.PROJECT;
-        List<KubernetesClusterVO> using = kubernetesClusterDao.listAll().stream()
+        List<KubernetesClusterVO> mayUse = kubernetesClusterDao.listAll().stream()
                 .filter(cluster -> KubernetesCluster.ClusterType.CloudManaged.equals(cluster.getClusterType()))
                 .filter(cluster -> kubernetesClusterMigrationDao.findByClusterIdAndMigrationId(cluster.getId(), OwnApiKeyPairMigration.ID) == null)
                 .filter(cluster -> cluster.getAccountId() == accountId || (!project && mayUseAnotherAccountsKeyPair(cluster)))
                 .collect(Collectors.toList());
-        if (!using.isEmpty()) {
-            logger.info("Keeping the API key pair shared by the Kubernetes clusters of account {}, as {} clusters without migration {} may still use it, " +
-                    "such as {}", accountId, using.size(), OwnApiKeyPairMigration.ID, using.get(0));
-            return List.of();
+        Set<String> sharedHashes = shared.stream().map(keyPair -> DigestUtils.sha256Hex(keyPair.getApiKey())).collect(Collectors.toSet());
+        // the recorded hashes first, as reading one takes SSH
+        List<KubernetesClusterVO> unknown = new ArrayList<>();
+        for (KubernetesClusterVO cluster : mayUse) {
+            String hash = getLegacyApiKeyHash(cluster, false);
+            if (hash == null) {
+                unknown.add(cluster);
+            } else if (sharedHashes.contains(hash)) {
+                return keepSharedKeyPairs(accountId, cluster);
+            }
+        }
+        for (KubernetesClusterVO cluster : unknown) {
+            String hash = KubernetesCluster.State.Running.equals(cluster.getState()) ? getLegacyApiKeyHash(cluster, true) : null;
+            if (hash == null || sharedHashes.contains(hash)) {
+                return keepSharedKeyPairs(accountId, cluster);
+            }
         }
         return shared;
+    }
+
+    private List<ApiKeyPairVO> keepSharedKeyPairs(long accountId, KubernetesCluster using) {
+        logger.info("Keeping the API key pair shared by the Kubernetes clusters of account {}, as Kubernetes cluster {} without migration {} may still use it",
+                accountId, using, OwnApiKeyPairMigration.ID);
+        return List.of();
     }
 
     private boolean mayUseAnotherAccountsKeyPair(KubernetesCluster cluster) {
