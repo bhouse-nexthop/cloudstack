@@ -2764,4 +2764,68 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("another ISO"));
         Assert.assertTrue(calls.isEmpty());
     }
+
+    // kubectl retries and SSH addresses
+
+    private static final String FORBIDDEN = "Error from server (Forbidden): nodes \"c3\" is forbidden: User \"kubernetes-admin\" cannot get resource \"nodes\" in API group \"\" at the cluster scope";
+
+    private KubernetesClusterRollingUpdateWorker kubectlWorker(List<Pair<Boolean, String>> answers, List<String> commands) throws Exception {
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        Mockito.doCallRealMethod().when(worker).runKubectl(Mockito.anyString());
+        Mockito.doCallRealMethod().when(worker).runSshCommand(Mockito.any(), Mockito.anyString());
+        Mockito.doReturn(true).when(worker).sleepBeforeRetry(Mockito.anyLong());
+        Mockito.doAnswer(i -> {
+            commands.add(i.getArgument(0) + ":" + i.getArgument(1) + " " + i.getArgument(2));
+            return answers.size() > 1 ? answers.remove(0) : answers.get(0);
+        }).when(worker).executeSshCommand(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
+        return worker;
+    }
+
+    @Test
+    public void runKubectlRetriesWhileAnApiServerRefusesClusterAdmin() throws Exception {
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(new Pair<>(false, FORBIDDEN),
+                new Pair<>(false, "The connection to the server 10.0.0.1:6443 was refused - did you specify the right host or port?"),
+                new Pair<>(true, "node/c3 annotated"))), commands);
+        Assert.assertEquals("node/c3 annotated", worker.runKubectl("kubectl annotate node c3"));
+        Assert.assertEquals(3, commands.size());
+        Mockito.verify(worker, Mockito.times(2)).sleepBeforeRetry(KubernetesClusterRollingUpdateWorker.KUBECTL_RETRY_WAIT);
+    }
+
+    @Test
+    public void runKubectlDoesNotRetryAnyOtherFailure() throws Exception {
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(
+                new Pair<>(false, "Error from server (NotFound): nodes \"c9\" not found"))), commands);
+        Assert.assertNull(worker.runKubectl("kubectl cordon c9"));
+        Assert.assertEquals(1, commands.size());
+    }
+
+    @Test
+    public void runKubectlGivesUpAfterItsAttempts() throws Exception {
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(new Pair<>(false, FORBIDDEN))), commands);
+        Assert.assertNull(worker.runKubectl("kubectl cordon c3"));
+        Assert.assertEquals(KubernetesClusterRollingUpdateWorker.KUBECTL_ATTEMPTS, commands.size());
+    }
+
+    @Test
+    public void runKubectlDoesNotRetryInsideAPollWhichRetriesItself() throws Exception {
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(new Pair<>(false, FORBIDDEN))), commands);
+        Assert.assertFalse(worker.pollUntil(0, () -> worker.runKubectl("kubectl get --raw=/readyz/etcd") != null));
+        Assert.assertEquals(1, commands.size());
+        // and retries again once the poll is over
+        Assert.assertNull(worker.runKubectl("kubectl cordon c3"));
+        Assert.assertEquals(1 + KubernetesClusterRollingUpdateWorker.KUBECTL_ATTEMPTS, commands.size());
+    }
+
+    @Test
+    public void runKubectlStopsWhenTheWaitIsInterrupted() throws Exception {
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(new Pair<>(false, FORBIDDEN))), commands);
+        Mockito.doReturn(false).when(worker).sleepBeforeRetry(Mockito.anyLong());
+        Assert.assertNull(worker.runKubectl("kubectl cordon c3"));
+        Assert.assertEquals(1, commands.size());
+    }
 }
