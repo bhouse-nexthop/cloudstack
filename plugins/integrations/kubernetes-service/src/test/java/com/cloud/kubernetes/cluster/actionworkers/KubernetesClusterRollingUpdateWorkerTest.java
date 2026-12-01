@@ -2828,4 +2828,29 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertNull(worker.runKubectl("kubectl cordon c3"));
         Assert.assertEquals(1, commands.size());
     }
+
+    @Test
+    public void runOnNodeReachesAWorkerOnItsOwnPortForwardingRule() throws Exception {
+        addStackedControlPlane(1);
+        UserVmVO worker1 = addNode("w1", WORKER, OLD_OFFERING);
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(new Pair<>(true, "done"))), commands);
+        // as a rollout resolves them: control and etcd nodes only
+        worker.nodeSshAddresses = Map.of(1L, new Pair<>("10.0.0.1", 2222));
+        Mockito.doReturn(Map.of(worker1.getId(), new Pair<>("10.0.0.1", 2223))).when(worker).getClusterNodesSshIpPorts(List.of(worker1));
+        Pair<Boolean, String> result = worker.runOnNode(worker1, "sudo systemctl restart kubelet");
+        Assert.assertTrue(result.second(), result.first());
+        Assert.assertEquals(List.of("10.0.0.1:2223 sudo systemctl restart kubelet"), commands);
+    }
+
+    @Test
+    public void runOnNodeKeepsTheResolvedAddressOfAControlNode() throws Exception {
+        UserVmVO control = addNode("c1", CONTROL, OLD_OFFERING);
+        List<String> commands = new ArrayList<>();
+        KubernetesClusterRollingUpdateWorker worker = kubectlWorker(new ArrayList<>(List.of(new Pair<>(true, "done"))), commands);
+        worker.nodeSshAddresses = Map.of(control.getId(), new Pair<>("10.0.0.1", 2222));
+        worker.runOnNode(control, "true");
+        Assert.assertEquals(List.of("10.0.0.1:2222 true"), commands);
+        Mockito.verify(worker, Mockito.never()).getClusterNodesSshIpPorts(Mockito.anyList());
+    }
 }
