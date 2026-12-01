@@ -3331,7 +3331,7 @@ public class VolumeApiServiceImplTest {
     private VolumeVO mockRootVolumeOfSize(long size) {
         VolumeVO volume = Mockito.mock(VolumeVO.class);
         Mockito.when(volume.getSize()).thenReturn(size);
-        Mockito.when(volume.getVolumeType()).thenReturn(Volume.Type.ROOT);
+        Mockito.lenient().when(volume.getVolumeType()).thenReturn(Volume.Type.ROOT);
         return volume;
     }
 
@@ -3339,13 +3339,18 @@ public class VolumeApiServiceImplTest {
         VMInstanceVO vm = Mockito.mock(VMInstanceVO.class);
         Mockito.lenient().when(vm.getHypervisorType()).thenReturn(hypervisorType);
         Mockito.lenient().when(vm.getType()).thenReturn(VirtualMachine.Type.User);
-        Mockito.when(vm.getState()).thenReturn(state);
+        Mockito.lenient().when(vm.getState()).thenReturn(state);
         return vm;
     }
 
     @Test
     public void checkIfVolumeIsRootAndVmIsRunningAllowsGrowOnRunningKvmVm() {
         volumeApiServiceImpl.checkIfVolumeIsRootAndVmIsRunning(20L << 30, mockRootVolumeOfSize(10L << 30), mockVm(HypervisorType.KVM, State.Running));
+    }
+
+    @Test
+    public void checkIfVolumeIsRootAndVmIsRunningAllowsSameSizeOnRunningKvmVm() {
+        volumeApiServiceImpl.checkIfVolumeIsRootAndVmIsRunning(10L << 30, mockRootVolumeOfSize(10L << 30), mockVm(HypervisorType.KVM, State.Running));
     }
 
     @Test(expected = InvalidParameterValueException.class)
