@@ -1593,7 +1593,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
     }
 
     protected void checkIfVolumeIsRootAndVmIsRunning(Long newSize, VolumeVO volume, VMInstanceVO vmInstanceVO) {
-        if (!volume.getSize().equals(newSize) && volume.getVolumeType().equals(Volume.Type.ROOT) && !State.Stopped.equals(vmInstanceVO.getState())
+        if (!volume.getSize().equals(newSize) && Volume.Type.ROOT.equals(volume.getVolumeType()) && !State.Stopped.equals(vmInstanceVO.getState())
                 && !isGrowOfVolumeOnRunningKvmVm(newSize, volume, vmInstanceVO)) {
             throw new InvalidParameterValueException(String.format("Cannot resize ROOT volume [%s] when VM is not on Stopped State. VM %s is in state %s. "
                     + "Only growing the ROOT volume of a Running KVM user VM is allowed without stopping it.", volume.getName(), vmInstanceVO
