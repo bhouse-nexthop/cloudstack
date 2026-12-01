@@ -2592,6 +2592,22 @@ public class VolumeApiServiceImplTest {
     }
 
     @Test
+    public void validateVolumeResizeWithNewDiskOfferingRejectsSameNonCustomOffering() {
+        setupSameCustomDiskOfferingChange(10L << 30);
+        when(diskOfferingMock.isCustomized()).thenReturn(false);
+        when(diskOfferingMock.getDiskSize()).thenReturn(10L << 30);
+        Long[] newSize = {null};
+
+        try {
+            volumeApiServiceImpl.validateVolumeResizeWithNewDiskOfferingAndLoad(volumeVoMock, diskOfferingMock, diskOfferingMock,
+                    newSize, new Long[]{null}, new Long[]{null}, new Integer[]{null});
+            fail("Expected InvalidParameterValueException for an unchanged non-custom offering");
+        } catch (InvalidParameterValueException e) {
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("is already having disk offering"));
+        }
+    }
+
+    @Test
     public void validateVolumeResizeWithNewDiskOfferingAllowsSameCustomOfferingWithNewSize() {
         setupSameCustomDiskOfferingChange(10L << 30);
         Long[] newSize = {20L};
