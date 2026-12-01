@@ -2108,6 +2108,19 @@ public class VolumeApiServiceImplTest {
     }
 
     @Test
+    public void testResizeVolumeNamesTheExceptionWhenMigrationFailureHasNoMessage() throws ResourceAllocationException, ExecutionException, InterruptedException {
+        ResizeVolumeCmd cmd = setupResizeVolumeNeedingMigration();
+        doThrow(new CloudRuntimeException("")).when(volumeApiServiceImpl).migrateVolume(any());
+
+        try {
+            volumeApiServiceImpl.resizeVolume(cmd);
+            fail("Expected CloudRuntimeException when the migration fails");
+        } catch (CloudRuntimeException e) {
+            Assert.assertTrue(e.getMessage(), e.getMessage().endsWith("due to CloudRuntimeException"));
+        }
+    }
+
+    @Test
     public void testChangeDiskOfferingFailsCleanlyWhenMigrationReturnsNoVolume() throws ResourceAllocationException {
         long poolId = 11L;
         long newPoolId = 12L;

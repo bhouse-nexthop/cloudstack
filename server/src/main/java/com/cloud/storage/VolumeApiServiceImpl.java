@@ -2365,7 +2365,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
         try {
             result = migrateVolume(new MigrateVolumeCmd(volume.getId(), destPool.getId(), newDiskOfferingId, true));
         } catch (Exception e) {
-            throw new CloudRuntimeException(String.format("%s due to %s", failureMessage, ObjectUtils.defaultIfNull(e.getMessage(), e.getClass().getSimpleName())), e);
+            throw new CloudRuntimeException(String.format("%s due to %s", failureMessage, StringUtils.defaultIfBlank(e.getMessage(), e.getClass().getSimpleName())), e);
         }
         VolumeVO migratedVolume = result != null ? _volsDao.findById(result.getId()) : null;
         if (migratedVolume == null) {
