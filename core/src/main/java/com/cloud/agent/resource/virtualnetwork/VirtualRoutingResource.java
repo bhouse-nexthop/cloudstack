@@ -93,11 +93,13 @@ public class VirtualRoutingResource {
 
     protected Logger logger = LogManager.getLogger(getClass());
     private VirtualRouterDeployer _vrDeployer;
-    // Agent request threads run in parallel, so these maps are synchronized. The aggregation maps are
-    // only read and changed for a router while holding that router's lock from _vrLockMap.
+    // Router name -> commands queued between an aggregation Start and its Finish. Synchronized, as agent
+    // request threads run in parallel; read and changed for a router only while holding that router's lock.
     private Map<String, Queue<NetworkElementCommand>> _vrAggregateCommandsSet;
-    // Router name -> failure details of the last aggregated apply on it, if that apply failed
-    private Map<String, String> _vrAggregateFailures;
+    // Router name -> failure details of the last aggregated apply on that router; no entry when it succeeded.
+    // Holds one failure per router, not per aggregation. Synchronized and locked like _vrAggregateCommandsSet.
+    private Map<String, String> aggregatedApplyFailurePerRouter;
+    // Router name -> lock that serializes the commands for that router. Synchronized, as above.
     protected Map<String, Lock> _vrLockMap = Collections.synchronizedMap(new HashMap<>());
 
     private String _name;
@@ -563,7 +565,7 @@ public class VirtualRoutingResource {
         }
 
         _vrAggregateCommandsSet = Collections.synchronizedMap(new HashMap<>());
-        _vrAggregateFailures = Collections.synchronizedMap(new HashMap<>());
+        aggregatedApplyFailurePerRouter = Collections.synchronizedMap(new HashMap<>());
         return true;
     }
 
@@ -644,7 +646,7 @@ public class VirtualRoutingResource {
             if (queue == null) {
                 // A concurrent job joined this aggregation and its Finish has already applied the queued
                 // commands; commands sent since then were applied directly. Report the result of that apply.
-                String failure = _vrAggregateFailures.get(routerName);
+                String failure = aggregatedApplyFailurePerRouter.get(routerName);
                 logger.warn("No command aggregation in progress for router {}, the last aggregated apply {}", routerName,
                         failure == null ? "succeeded" : "failed: " + failure);
                 if (failure != null) {
@@ -698,9 +700,9 @@ public class VirtualRoutingResource {
                 return new Answer(cmd, true, "Command aggregation finished");
             } finally {
                 if (applied) {
-                    _vrAggregateFailures.remove(routerName);
+                    aggregatedApplyFailurePerRouter.remove(routerName);
                 } else {
-                    _vrAggregateFailures.put(routerName, failure);
+                    aggregatedApplyFailurePerRouter.put(routerName, failure);
                 }
                 queue.clear();
                 _vrAggregateCommandsSet.remove(routerName);
