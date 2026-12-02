@@ -997,7 +997,7 @@ public class StorageSystemSnapshotStrategy extends SnapshotStrategyBase {
                         if (volumeStoragePoolId != null) {
                             StoragePoolVO storagePoolVO = storagePoolDao.findById(volumeStoragePoolId);
 
-                            if (storagePoolVO.isManaged()) {
+                            if (storagePoolVO != null && storagePoolVO.isManaged()) {
                                 return StrategyPriority.HIGHEST;
                             }
                         }

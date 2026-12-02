@@ -193,4 +193,18 @@ public class StorageSystemSnapshotStrategyTest {
 
         Assert.assertEquals(StrategyPriority.HIGHEST, storageSystemSnapshotStrategy.canHandle(snapshot, null, SnapshotOperation.REVERT));
     }
+
+    @Test
+    public void canHandleRevertTestVolumeOnRemovedLastPool() {
+        VolumeVO volumeVO = Mockito.mock(VolumeVO.class);
+        Mockito.when(volumeVO.getRemoved()).thenReturn(null);
+        Mockito.when(volumeVO.getFormat()).thenReturn(ImageFormat.RAW);
+        Mockito.when(volumeVO.getPoolId()).thenReturn(null);
+        Mockito.when(volumeVO.getLastPoolId()).thenReturn(20L);
+        Snapshot snapshot = mockSnapshotOfVolume(volumeVO);
+
+        Mockito.when(storagePoolDao.findById(20L)).thenReturn(null);
+
+        Assert.assertEquals(StrategyPriority.CANT_HANDLE, storageSystemSnapshotStrategy.canHandle(snapshot, null, SnapshotOperation.REVERT));
+    }
 }
