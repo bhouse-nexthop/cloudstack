@@ -103,6 +103,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -1333,6 +1334,62 @@ public class KubernetesClusterManagerImplTest {
         Assert.assertEquals("listKubernetesClusters", rules.get(0));
         Assert.assertEquals("createVolume", rules.get(1));
         Assert.assertEquals(created, rules.subList(2, rules.size() - 1));
+        Assert.assertEquals("*", rules.get(rules.size() - 1));
+    }
+
+    private static List<String> allowedApiNames() {
+        return KubernetesClusterManagerImpl.PROJECT_KUBERNETES_ACCOUNT_ROLE_ALLOWED_APIS.stream()
+                .map(BaseCmd::getCommandNameByClass).collect(Collectors.toList());
+    }
+
+    @Test
+    public void projectKubernetesAccountRoleAllowsTheApisItsClientsCall() {
+        List<String> cloudControllerManager = Arrays.asList("listCapabilities", "listVirtualMachines", "listNetworks",
+                "listPublicIpAddresses", "associateIpAddress", "disassociateIpAddress", "listLoadBalancerRules",
+                "createLoadBalancerRule", "updateLoadBalancerRule", "deleteLoadBalancerRule", "assignToLoadBalancerRule",
+                "removeFromLoadBalancerRule", "listLoadBalancerRuleInstances", "listLBStickinessPolicies",
+                "createLBStickinessPolicy", "deleteLBStickinessPolicy", "listFirewallRules", "createFirewallRule",
+                "deleteFirewallRule", "listNetworkACLLists", "listNetworkACLs", "createNetworkACL", "updateNetworkACLItem",
+                "deleteNetworkACL", "queryAsyncJobResult");
+        List<String> clusterAutoscaler = Arrays.asList("listKubernetesClusters", "scaleKubernetesCluster", "queryAsyncJobResult");
+        List<String> allowed = allowedApiNames();
+        for (String api : cloudControllerManager) {
+            Assert.assertTrue("cloud controller manager API " + api, allowed.contains(api));
+        }
+        for (String api : clusterAutoscaler) {
+            Assert.assertTrue("cluster autoscaler API " + api, allowed.contains(api));
+        }
+    }
+
+    @Test
+    public void addMissingProjectKubernetesAccountRolePermissionsAddsTheCcmApisToAnOlderRole() {
+        Role role = mockProjectKubernetesAccountRole(KubernetesClusterService.PROJECT_KUBEADMIN_ACCOUNT_ROLE_NAME);
+        Mockito.when(role.getId()).thenReturn(1L);
+        Mockito.when(roleService.isEnabled()).thenReturn(true);
+        List<String> added = Arrays.asList("listCapabilities", "listLBStickinessPolicies", "createLBStickinessPolicy",
+                "deleteLBStickinessPolicy", "listNetworkACLLists", "updateNetworkACLItem");
+        List<RolePermission> permissions = new ArrayList<>();
+        for (String api : allowedApiNames()) {
+            if (!added.contains(api)) {
+                permissions.add(mockRolePermission(api));
+            }
+        }
+        permissions.add(mockRolePermission("*"));
+        Mockito.when(roleService.findAllPermissionsBy(1L)).thenReturn(permissions);
+        Mockito.when(roleService.updateRolePermission(Mockito.eq(role), Mockito.anyList())).thenReturn(true);
+        Mockito.when(roleService.createRolePermission(Mockito.eq(role), Mockito.any(Rule.class),
+                Mockito.eq(RolePermissionEntity.Permission.ALLOW), Mockito.anyString()))
+                .thenAnswer(invocation -> mockRolePermission(invocation.getArgument(1, Rule.class).toString()));
+
+        kubernetesClusterManager.addMissingProjectKubernetesAccountRolePermissions(role);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<RolePermission>> order = ArgumentCaptor.forClass(List.class);
+        Mockito.verify(roleService).updateRolePermission(Mockito.eq(role), order.capture());
+        List<String> rules = order.getValue().stream().map(p -> p.getRule().toString()).collect(Collectors.toList());
+        int old = permissions.size() - 1;
+        Assert.assertEquals(old + added.size() + 1, rules.size());
+        Assert.assertEquals(new HashSet<>(added), new HashSet<>(rules.subList(old, old + added.size())));
         Assert.assertEquals("*", rules.get(rules.size() - 1));
     }
 
