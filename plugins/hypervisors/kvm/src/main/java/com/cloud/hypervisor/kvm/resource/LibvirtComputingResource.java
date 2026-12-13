@@ -6320,6 +6320,15 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
         return false;
     }
 
+    /**
+     * Whether the {@code rbd} command line tool, shipped by ceph-common, is installed. Libvirt and
+     * qemu reach RBD images through librbd, so a host works as an RBD primary storage client without
+     * it; only tooling that runs {@code rbd} itself needs it.
+     */
+    public boolean hostHasRbdCli() {
+        return new File(Script.getExecutableAbsolutePath("rbd")).isAbsolute();
+    }
+
     public boolean hostSupportsInstanceConversion() {
         int exitValue = Script.runSimpleBashScriptForExitValue(INSTANCE_CONVERSION_SUPPORTED_CHECK_CMD);
         if (isUbuntuOrDebianHost() && exitValue == 0) {

@@ -29,8 +29,6 @@ import com.cloud.hypervisor.kvm.resource.LibvirtComputingResource;
 import com.cloud.hypervisor.kvm.resource.LibvirtDomainXMLParser;
 import com.cloud.storage.Storage.StoragePoolType;
 import com.cloud.agent.api.Answer;
-import com.cloud.storage.MigrationOptions;
-import com.cloud.storage.ScopeType;
 import org.apache.cloudstack.utils.qemu.QemuImg.PhysicalDiskFormat;
 import org.mockito.ArgumentCaptor;
 import org.apache.cloudstack.storage.to.PrimaryDataStoreTO;

@@ -3835,6 +3835,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
             throw new InvalidParameterValueException("Cannot migrate volume " + vol + "to the destination storage pool " + destPool.getName() + " as the storage pool is in maintenance mode.");
         }
 
+        StoragePoolVO destinationStoragePoolVO = _storagePoolDao.findById(storagePoolId);
         try {
             if (liveMigrateVolume || !isOfflineRbdMoveWithinCephCluster(vol, hypervisorType, srcStoragePoolVO, destinationStoragePoolVO)) {
                 snapshotHelper.checkKvmVolumeSnapshotsOnlyInPrimaryStorage(vol, hypervisorType);
