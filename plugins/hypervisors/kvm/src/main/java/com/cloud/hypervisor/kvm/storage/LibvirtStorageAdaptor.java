@@ -1393,7 +1393,7 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
         } else {
             r.confSet("auth_client_required", "none");
         }
-        r.confSet("client_mount_timeout", "30");
+        CephUtil.applyTimeouts(r);
         r.connect();
         return r;
     }

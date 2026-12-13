@@ -109,7 +109,7 @@ public final class CephUtil {
      * left unset, so librados uses its own default: waiting forever for the two operation timeouts, and
      * 300 seconds for the connect timeout.
      */
-    private static void applyTimeouts(Rados r) throws RadosException {
+    static void applyTimeouts(Rados r) throws RadosException {
         int mountTimeout = AgentPropertiesFileHandler.getPropertyValue(AgentProperties.RADOS_CLIENT_MOUNT_TIMEOUT);
         if (mountTimeout > 0) {
             r.confSet(CLIENT_MOUNT_TIMEOUT, String.valueOf(mountTimeout));
