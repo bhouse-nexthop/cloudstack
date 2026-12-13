@@ -109,7 +109,7 @@ jobs:
         env:
           # pinned rather than tracking the default branch: these jars end up
           # inside packages we deploy
-          NONOSS_SHA: f94b5cf
+          NONOSS_SHA: dc3f877
         run: |
           git clone --filter=blob:none --no-checkout \
             https://github.com/shapeblue/cloudstack-nonoss.git /tmp/nonoss
