@@ -23,6 +23,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Base64;
@@ -1167,5 +1168,29 @@ public class KubernetesClusterActionWorkerTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void testUpdateKubeConfigWithRegistryDetailsControlNodeWritesSetupScript() throws IOException {
+        List<KubernetesClusterDetailsVO> details = Arrays.asList(
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_USER_NAME, "user", true),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_PASSWORD, "pass", false),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_URL, "https://index.docker.io/v1/", true));
+        Mockito.when(kubernetesClusterDetailsDao.listDetails(DEFAULT_ID)).thenReturn(details);
+        String config = actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/k8s-control-node.yml"));
+        Assert.assertTrue(config.startsWith("## template: jinja"));
+        Assert.assertTrue(config.contains("{% if \"true\" == \"true\" %}"));
+        Assert.assertTrue(config.contains("- path: /opt/bin/setup-containerd"));
+        Assert.assertTrue(config.contains("- bash /opt/bin/setup-containerd"));
+        Assert.assertTrue(config.contains("aHR0cHM6Ly9pbmRleC5kb2NrZXIuaW8vdjEv"));
+    }
+
+    @Test
+    public void testUpdateKubeConfigWithRegistryDetailsControlNodeNoRegistry() throws IOException {
+        Mockito.when(kubernetesClusterDetailsDao.listDetails(DEFAULT_ID)).thenReturn(new ArrayList<>());
+        String config = actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/k8s-control-node.yml"));
+        Assert.assertTrue(config.contains("{% if \"false\" == \"true\" %}"));
+        Assert.assertFalse(config.contains("{{ registry.enabled }}"));
+        Assert.assertFalse(config.contains("- bash /opt/bin/setup-containerd"));
     }
 }
