@@ -22,6 +22,7 @@ import java.util.Map;
 import org.apache.cloudstack.api.command.user.vpc.CreatePrivateGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpc.CreateVPCCmd;
 import org.apache.cloudstack.api.command.user.vpc.ListPrivateGatewaysCmd;
+import org.apache.cloudstack.api.command.user.vpc.UpdatePrivateGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpc.ListStaticRoutesCmd;
 import org.apache.cloudstack.api.command.user.vpc.ListVPCsCmd;
 import org.apache.cloudstack.api.command.user.vpc.RestartVPCCmd;
@@ -196,6 +197,11 @@ public interface VpcService {
      * @throws ConcurrentOperationException
      */
     boolean deleteVpcPrivateGateway(long gatewayId) throws ConcurrentOperationException, ResourceUnavailableException;
+
+    /**
+     * Changes the BGP settings of a private gateway and applies them to the VPC's routers.
+     */
+    PrivateGateway updateVpcPrivateGateway(UpdatePrivateGatewayCmd command) throws ResourceUnavailableException;
 
     /**
      * Returns the list of Private gateways existing in the VPC

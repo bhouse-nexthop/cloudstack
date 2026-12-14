@@ -56,6 +56,17 @@ import org.apache.cloudstack.framework.config.ConfigKey;
 import org.apache.cloudstack.framework.config.impl.ConfigDepotImpl;
 import org.apache.cloudstack.network.BgpPeerVO;
 import org.apache.cloudstack.network.dao.BgpPeerDetailsDao;
+import org.apache.cloudstack.network.PrivateBgpPeerTO;
+import com.cloud.network.Site2SiteVpnConnection;
+import com.cloud.network.dao.Site2SiteVpnConnectionDao;
+import com.cloud.network.dao.Site2SiteVpnConnectionVO;
+import com.cloud.network.dao.Site2SiteVpnGatewayDao;
+import com.cloud.network.dao.Site2SiteVpnGatewayVO;
+import com.cloud.network.dao.Site2SiteVpnTunnelDao;
+import com.cloud.network.dao.Site2SiteVpnTunnelVO;
+import com.cloud.network.vpc.VpcGateway;
+import com.cloud.network.vpc.VpcGatewayVO;
+import com.cloud.network.vpc.dao.VpcGatewayDao;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -112,6 +123,14 @@ public class CommandSetupHelperTest {
     BgpPeerDetailsDao bgpPeerDetailsDao;
     @Mock
     NicNetworkMapDao nicNetworkMapDao;
+    @Mock
+    Site2SiteVpnGatewayDao s2sVpnGatewayDao;
+    @Mock
+    Site2SiteVpnConnectionDao s2sVpnConnectionDao;
+    @Mock
+    Site2SiteVpnTunnelDao s2sVpnTunnelDao;
+    @Mock
+    VpcGatewayDao vpcGatewayDao;
 
     @Before
     public void setUp() {
@@ -446,5 +465,63 @@ public class CommandSetupHelperTest {
         // Test that the ConfigKey is dynamic (can be updated at runtime)
         ConfigKey<Integer> configKey = NetworkOrchestrationService.DhcpLeaseTimeout;
         Assert.assertTrue("ConfigKey should be dynamic", configKey.isDynamic());
+    }
+
+    @Test
+    public void tunnelInsideAddressesGivesTheVpcTheFirstUsable() {
+        Assert.assertArrayEquals(new String[] {"169.254.10.1", "169.254.10.2"}, CommandSetupHelper.tunnelInsideAddresses("169.254.10.0/30"));
+        Assert.assertArrayEquals(new String[] {"10.255.0.4", "10.255.0.5"}, CommandSetupHelper.tunnelInsideAddresses("10.255.0.4/31"));
+    }
+
+    @Test
+    public void listPrivateBgpPeersTakesBgpTunnelsAndReadyPrivateGateways() {
+        ReflectionTestUtils.setField(commandSetupHelper, "_s2sVpnGatewayDao", s2sVpnGatewayDao);
+        ReflectionTestUtils.setField(commandSetupHelper, "_s2sVpnConnectionDao", s2sVpnConnectionDao);
+        ReflectionTestUtils.setField(commandSetupHelper, "_s2sVpnTunnelDao", s2sVpnTunnelDao);
+        ReflectionTestUtils.setField(commandSetupHelper, "_vpcGatewayDao", vpcGatewayDao);
+        Site2SiteVpnGatewayVO vpnGateway = Mockito.mock(Site2SiteVpnGatewayVO.class);
+        when(vpnGateway.getId()).thenReturn(4L);
+        when(s2sVpnGatewayDao.findByVpcId(3L)).thenReturn(vpnGateway);
+        Site2SiteVpnConnectionVO routeBased = Mockito.mock(Site2SiteVpnConnectionVO.class);
+        when(routeBased.getId()).thenReturn(6L);
+        when(routeBased.isRouteBased()).thenReturn(true);
+        when(routeBased.getState()).thenReturn(Site2SiteVpnConnection.State.Connected);
+        when(routeBased.getBgpAcceptCidrs()).thenReturn("10.8.0.0/16,10.9.0.0/16");
+        Site2SiteVpnConnectionVO policyBased = Mockito.mock(Site2SiteVpnConnectionVO.class);
+        when(policyBased.isRouteBased()).thenReturn(false);
+        when(s2sVpnConnectionDao.listByVpnGatewayId(4L)).thenReturn(List.of(routeBased, policyBased));
+        Site2SiteVpnTunnelVO bgp = new Site2SiteVpnTunnelVO(6L, 5L, 2, "169.254.10.0/30");
+        bgp.setPeerAsn(65001L);
+        bgp.setBfd(true);
+        Site2SiteVpnTunnelVO plain = new Site2SiteVpnTunnelVO(6L, 5L, 1, "169.254.10.4/30");
+        when(s2sVpnTunnelDao.listByVpnConnectionId(6L)).thenReturn(List.of(bgp, plain));
+        VpcGatewayVO ready = Mockito.mock(VpcGatewayVO.class);
+        when(ready.getId()).thenReturn(8L);
+        when(ready.getState()).thenReturn(VpcGateway.State.Ready);
+        when(ready.getBgpPeerAsn()).thenReturn(65002L);
+        when(ready.getIp4Address()).thenReturn("172.31.0.2");
+        when(ready.getGateway()).thenReturn("172.31.0.1");
+        VpcGatewayVO deleting = Mockito.mock(VpcGatewayVO.class);
+        when(deleting.getState()).thenReturn(VpcGateway.State.Deleting);
+        when(deleting.getBgpPeerAsn()).thenReturn(65003L);
+        VpcGatewayVO noBgp = Mockito.mock(VpcGatewayVO.class);
+        when(vpcGatewayDao.listByVpcIdAndType(3L, VpcGateway.Type.Private)).thenReturn(List.of(ready, deleting, noBgp));
+
+        List<PrivateBgpPeerTO> peers = commandSetupHelper.listPrivateBgpPeers(3L);
+
+        Assert.assertEquals(2, peers.size());
+        PrivateBgpPeerTO tunnel = peers.get(0);
+        Assert.assertEquals("169.254.10.1", tunnel.getLocalIp());
+        Assert.assertEquals("169.254.10.2", tunnel.getPeerIp());
+        Assert.assertEquals(65001L, tunnel.getPeerAsn());
+        Assert.assertTrue(tunnel.isBfd());
+        Assert.assertEquals(Integer.valueOf(2), tunnel.getPriority());
+        Assert.assertEquals(List.of("10.8.0.0/16", "10.9.0.0/16"), tunnel.getAcceptCidrs());
+        PrivateBgpPeerTO gateway = peers.get(1);
+        Assert.assertEquals("pg-8", gateway.getUplink());
+        Assert.assertNull(gateway.getInterfaceName());
+        Assert.assertEquals("172.31.0.1", gateway.getPeerIp());
+        Assert.assertNull(gateway.getPriority());
+        Assert.assertTrue(gateway.getAcceptCidrs().isEmpty());
     }
 }

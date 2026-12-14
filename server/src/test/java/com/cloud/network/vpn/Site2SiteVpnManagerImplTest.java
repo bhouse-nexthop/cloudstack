@@ -30,7 +30,12 @@ import com.cloud.network.dao.Site2SiteVpnTunnelDao;
 import com.cloud.network.dao.Site2SiteVpnTunnelVO;
 import com.cloud.network.vpc.dao.NetworkACLDao;
 import com.cloud.network.vpc.dao.StaticRouteDao;
-import org.apache.cloudstack.network.RoutedIpv4Manager;
+import com.cloud.network.vpc.dao.VpcGatewayDao;
+import com.cloud.dc.ASNumberVO;
+import com.cloud.dc.dao.ASNumberDao;
+import com.cloud.network.vpc.VpcGateway;
+import com.cloud.network.vpc.VpcGatewayVO;
+import com.cloud.network.router.VpcVirtualNetworkApplianceManager;
 import com.cloud.network.Site2SiteVpnConnection;
 import com.cloud.network.Site2SiteVpnConnection.State;
 import com.cloud.network.Site2SiteVpnGateway;
@@ -129,7 +134,11 @@ public class Site2SiteVpnManagerImplTest {
     @Mock
     StaticRouteDao staticRouteDao;
     @Mock
-    RoutedIpv4Manager routedIpv4Manager;
+    ASNumberDao asNumberDao;
+    @Mock
+    VpcGatewayDao vpcGatewayDao;
+    @Mock
+    VpcVirtualNetworkApplianceManager vpcRouterManager;
     @Mock
     DomainRouterDao domainRouterDao;
     @Mock
@@ -1019,6 +1028,36 @@ public class Site2SiteVpnManagerImplTest {
         Assert.assertEquals("192.168.255.0/30", site2SiteVpnManager.validateInsideCidr("192.168.255.0/30", vpc, customerGateway, VPN_GATEWAY_ID, 9L));
         Assert.assertThrows(InvalidParameterValueException.class,
                 () -> site2SiteVpnManager.validateInsideCidr("192.168.255.0/31", vpc, customerGateway, VPN_GATEWAY_ID, null));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void validateInsideCidrRefusesAPrivateGatewayNetwork() {
+        VpcGatewayVO privateGateway = mock(VpcGatewayVO.class);
+        when(privateGateway.getGateway()).thenReturn("192.168.255.1");
+        when(privateGateway.getNetmask()).thenReturn("255.255.255.0");
+        when(vpcGatewayDao.listByVpcIdAndType(VPC_ID, VpcGateway.Type.Private)).thenReturn(List.of(privateGateway));
+        site2SiteVpnManager.validateInsideCidr("192.168.255.4/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    private ASNumberVO vpcAsNumber(long asn) {
+        ASNumberVO asNumber = mock(ASNumberVO.class);
+        when(asNumber.getAsNumber()).thenReturn(asn);
+        return asNumber;
+    }
+
+    @Test
+    public void validateTunnelBgpRefusals() {
+        Assert.assertThrows("no VPC AS number", InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateTunnelBgp(vpc, vpnConnection, "192.168.255.0/30", 65001));
+        ASNumberVO asNumber = vpcAsNumber(65000);
+        when(asNumberDao.findByZoneAndVpcId(anyLong(), anyLong())).thenReturn(asNumber);
+        Assert.assertThrows("own AS number", InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateTunnelBgp(vpc, vpnConnection, "192.168.255.0/30", 65000));
+        Assert.assertThrows("no inside CIDR", InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateTunnelBgp(vpc, vpnConnection, null, 65001));
+        vpnConnection.setNarrowSelectors(true);
+        Assert.assertThrows("narrow selectors", InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateTunnelBgp(vpc, vpnConnection, "192.168.255.0/30", 65001));
     }
 
     @Test

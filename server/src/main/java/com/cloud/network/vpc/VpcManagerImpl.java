@@ -63,6 +63,7 @@ import org.apache.cloudstack.api.command.user.vpc.ListStaticRoutesCmd;
 import org.apache.cloudstack.api.command.user.vpc.ListVPCOfferingsCmd;
 import org.apache.cloudstack.api.command.user.vpc.ListVPCsCmd;
 import org.apache.cloudstack.api.command.user.vpc.RestartVPCCmd;
+import org.apache.cloudstack.api.command.user.vpc.UpdatePrivateGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpc.UpdateVPCCmd;
 import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.engine.orchestration.service.NetworkOrchestrationService;
@@ -87,6 +88,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 
 import com.cloud.agent.api.Answer;
 import com.cloud.agent.api.Command;
+import com.cloud.agent.api.GetRouterCapabilitiesCommand;
 import com.cloud.agent.api.to.IpAddressTO;
 import com.cloud.agent.manager.Commands;
 import com.cloud.alert.AlertManager;
@@ -2969,13 +2971,91 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
         Long aclId = command.getAclId();
         Long associatedNetworkId = command.getAssociatedNetworkId();
 
+        boolean bgp = command.getPeerAsn() != null && command.getPeerAsn() != 0;
+        String bgpPassword = PrivateBgpSettings.validatePassword(command.getBgpPassword());
+        String bgpAcceptCidrs = PrivateBgpSettings.acceptCidrs(command.getBgpAcceptCidrList());
+        if (bgp) {
+            Vpc vpc = vpcDao.findById(vpcId);
+            if (vpc == null) {
+                throw new InvalidParameterValueException("Unable to find the VPC");
+            }
+            validatePrivateGatewayBgp(vpc, ipAddress, gateway, command.getPeerAsn());
+        } else if (bgpPassword != null || command.isBfd() || bgpAcceptCidrs != null) {
+            throw new InvalidParameterValueException("A BGP password, BFD and a BGP accept list need a peer AS number");
+        }
+
+        PrivateGateway created;
         if (command instanceof CreatePrivateGatewayByAdminCmd) {
             Long physicalNetworkId = ((CreatePrivateGatewayByAdminCmd)command).getPhysicalNetworkId();
             String broadcastUri = ((CreatePrivateGatewayByAdminCmd)command).getBroadcastUri();
             Boolean bypassVlanOverlapCheck = ((CreatePrivateGatewayByAdminCmd)command).getBypassVlanOverlapCheck();
-            return createVpcPrivateGateway(vpcId, physicalNetworkId, broadcastUri, ipAddress, gateway, netmask, gatewayOwnerId, networkOfferingId, isSourceNat, aclId, bypassVlanOverlapCheck, associatedNetworkId);
+            created = createVpcPrivateGateway(vpcId, physicalNetworkId, broadcastUri, ipAddress, gateway, netmask, gatewayOwnerId, networkOfferingId, isSourceNat, aclId, bypassVlanOverlapCheck, associatedNetworkId);
+        } else {
+            created = createVpcPrivateGateway(vpcId, null, null, ipAddress, gateway, netmask, gatewayOwnerId, networkOfferingId, isSourceNat, aclId, false, associatedNetworkId);
         }
-        return createVpcPrivateGateway(vpcId, null, null, ipAddress, gateway, netmask, gatewayOwnerId, networkOfferingId, isSourceNat, aclId, false, associatedNetworkId);
+        if (bgp && created != null) {
+            VpcGatewayVO vo = _vpcGatewayDao.findById(created.getId());
+            vo.setBgpPeerAsn(command.getPeerAsn());
+            vo.setBgpPassword(bgpPassword);
+            vo.setBgpBfd(command.isBfd());
+            vo.setBgpAcceptCidrs(bgpAcceptCidrs);
+            _vpcGatewayDao.update(vo.getId(), vo);
+            created = getVpcPrivateGateway(vo.getId());
+        }
+        return created;
+    }
+
+    /**
+     * BGP on a private gateway peers with the gateway address, so the gateway must be a separate router.
+     */
+    protected void validatePrivateGatewayBgp(Vpc vpc, String ipAddress, String gateway, long peerAsn) {
+        ASNumberVO vpcAsn = asNumberDao.findByZoneAndVpcId(vpc.getZoneId(), vpc.getId());
+        PrivateBgpSettings.validatePeerAsn(peerAsn, vpcAsn != null ? vpcAsn.getAsNumber() : null, vpc);
+        if (gateway == null || gateway.equals(ipAddress)) {
+            throw new InvalidParameterValueException("BGP on a private gateway peers with the gateway address, which must differ from the VPC's own address on it");
+        }
+        _s2sVpnMgr.validateRoutersSupport(vpc, GetRouterCapabilitiesCommand.PRIVATE_BGP, "BGP on VPN tunnels and private gateways needs current virtual router scripts");
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_PRIVATE_GATEWAY_UPDATE, eventDescription = "updating the BGP settings of a private gateway", async = true)
+    public PrivateGateway updateVpcPrivateGateway(UpdatePrivateGatewayCmd cmd) throws ResourceUnavailableException {
+        final VpcGatewayVO vo = _vpcGatewayDao.findById(cmd.getId());
+        if (vo == null || vo.getType() != VpcGateway.Type.Private) {
+            throw new InvalidParameterValueException("Unable to find the private gateway");
+        }
+        _accountMgr.checkAccess(CallContext.current().getCallingAccount(), null, false, vo);
+        if (vo.getState() != VpcGateway.State.Ready) {
+            throw new InvalidParameterValueException(String.format("Private gateway %s is %s: only a ready gateway can change", vo.getUuid(), vo.getState()));
+        }
+        CallContext.current().setEventDetails("Private Gateway ID: " + vo.getUuid());
+        final Vpc vpc = vpcDao.findById(vo.getVpcId());
+        boolean hadBgp = vo.getBgpPeerAsn() != null;
+        if (cmd.getPeerAsn() != null) {
+            vo.setBgpPeerAsn(cmd.getPeerAsn() == 0 ? null : cmd.getPeerAsn());
+        }
+        if (cmd.getBgpPassword() != null) {
+            vo.setBgpPassword(PrivateBgpSettings.validatePassword(cmd.getBgpPassword()));
+        }
+        if (cmd.getBfd() != null) {
+            vo.setBgpBfd(cmd.getBfd());
+        }
+        if (cmd.getBgpAcceptCidrList() != null) {
+            vo.setBgpAcceptCidrs(PrivateBgpSettings.acceptCidrs(cmd.getBgpAcceptCidrList()));
+        }
+        boolean bgp = vo.getBgpPeerAsn() != null;
+        if (bgp) {
+            validatePrivateGatewayBgp(vpc, vo.getIp4Address(), vo.getGateway(), vo.getBgpPeerAsn());
+        } else {
+            vo.setBgpPassword(null);
+            vo.setBgpBfd(false);
+            vo.setBgpAcceptCidrs(null);
+        }
+        _vpcGatewayDao.update(vo.getId(), vo);
+        if ((bgp || hadBgp) && !_routerService.applyPrivateBgpPeers(vo.getVpcId())) {
+            throw new ResourceUnavailableException("Failed to apply the BGP peers of the VPC's private uplinks", Vpc.class, vo.getVpcId());
+        }
+        return getVpcPrivateGateway(vo.getId());
     }
 
     private PrivateGateway createVpcPrivateGateway(final long vpcId, Long physicalNetworkId, final String broadcastUri, final String ipAddress, final String gateway,
@@ -3192,6 +3272,9 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
                     vo.setState(VpcGateway.State.Ready);
                     _vpcGatewayDao.update(vo.getId(), vo);
                     logger.debug("Marke gateway " + gateway + " with state " + VpcGateway.State.Ready);
+                    if (vo.getBgpPeerAsn() != null && !_routerService.applyPrivateBgpPeers(vo.getVpcId())) {
+                        logger.warn("Failed to apply the BGP peer of private gateway {}; the routers get it when they restart", gateway);
+                    }
                 }
                 CallContext.current().setEventDetails("Private Gateway ID: " + gateway.getUuid());
                 return getVpcPrivateGateway(gatewayId);
@@ -3259,6 +3342,11 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
                     logger.debug("Marked gateway " + gatewayVO + " with state " + VpcGateway.State.Deleting);
                 }
             });
+
+            // The BGP session goes before its interface, so the router drops the routes it learned there.
+            if (gatewayVO.getBgpPeerAsn() != null && !_routerService.applyPrivateBgpPeers(gatewayVO.getVpcId())) {
+                logger.warn("Failed to remove the BGP peer of private gateway {} from the routers", gatewayVO);
+            }
 
             // 1) delete the gateway on the backend
             final List<Provider> providersToImplement = getVpcProviders(gatewayVO.getVpcId());
@@ -3809,7 +3897,8 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
         return new ConfigKey<?>[]{
                 VpcTierNamePrepend,
                 VpcTierNamePrependDelimiter,
-                VpcMaxNetworks
+                VpcMaxNetworks,
+                VpcPrivateBgpMaxPrefixes
         };
     }
 

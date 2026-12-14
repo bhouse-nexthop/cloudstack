@@ -109,6 +109,30 @@ public class PrivateGatewayResponse extends BaseResponseWithAssociatedNetwork im
     @Param(description = "ACL name set for private gateway")
     private String aclName;
 
+    @SerializedName(ApiConstants.PEER_ASN)
+    @Param(description = "AS number of the BGP peer at the gateway address; absent when the gateway runs no BGP", since = "24.0.0")
+    private Long peerAsn;
+
+    @SerializedName(ApiConstants.BFD)
+    @Param(description = "True if the router runs BFD with the BGP peer", since = "24.0.0")
+    private Boolean bfd;
+
+    @SerializedName(ApiConstants.BGP_ACCEPT_CIDR_LIST)
+    @Param(description = "Prefixes, and anything inside them, the router accepts from the BGP peer; absent means any", since = "24.0.0")
+    private String bgpAcceptCidrList;
+
+    public void setPeerAsn(Long peerAsn) {
+        this.peerAsn = peerAsn;
+    }
+
+    public void setBfd(Boolean bfd) {
+        this.bfd = bfd;
+    }
+
+    public void setBgpAcceptCidrList(String bgpAcceptCidrList) {
+        this.bgpAcceptCidrList = bgpAcceptCidrList;
+    }
+
     @Override
     public String getObjectId() {
         return this.id;

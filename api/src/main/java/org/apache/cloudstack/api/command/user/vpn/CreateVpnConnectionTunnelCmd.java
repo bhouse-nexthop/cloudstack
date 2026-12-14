@@ -33,7 +33,7 @@ import com.cloud.network.Site2SiteVpnTunnel;
 import com.cloud.user.Account;
 
 @APICommand(name = "createVpnConnectionTunnel", description = "Adds a tunnel to another customer gateway to a route-based site-to-site VPN connection", responseObject = Site2SiteVpnConnectionResponse.class, since = "24.0.0",
-        entityType = {Site2SiteVpnConnection.class}, requestHasSensitiveInfo = false, responseHasSensitiveInfo = false)
+        entityType = {Site2SiteVpnConnection.class}, requestHasSensitiveInfo = true, responseHasSensitiveInfo = false)
 public class CreateVpnConnectionTunnelCmd extends BaseAsyncCmd {
 
     /////////////////////////////////////////////////////
@@ -55,6 +55,17 @@ public class CreateVpnConnectionTunnelCmd extends BaseAsyncCmd {
             description = "IPv4 /30 or /31 for the tunnel interface; the VPC side takes its first usable address")
     private String insideCidr;
 
+    @Parameter(name = ApiConstants.PEER_ASN, type = CommandType.LONG,
+            description = "AS number of the BGP peer at the far end of the inside CIDR: the tunnel then runs BGP. Needs an inside CIDR and a VPC with an AS number")
+    private Long peerAsn;
+
+    @Parameter(name = ApiConstants.BGP_PASSWORD, type = CommandType.STRING,
+            description = "Password of the BGP session (TCP MD5), at most 80 printable characters without spaces")
+    private String bgpPassword;
+
+    @Parameter(name = ApiConstants.BFD, type = CommandType.BOOLEAN, description = "Run BFD with the BGP peer, for failover within a second")
+    private Boolean bfd;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -72,6 +83,18 @@ public class CreateVpnConnectionTunnelCmd extends BaseAsyncCmd {
 
     public String getInsideCidr() {
         return insideCidr;
+    }
+
+    public Long getPeerAsn() {
+        return peerAsn;
+    }
+
+    public String getBgpPassword() {
+        return bgpPassword;
+    }
+
+    public Boolean getBfd() {
+        return bfd;
     }
 
     private Site2SiteVpnConnection getConnection() {

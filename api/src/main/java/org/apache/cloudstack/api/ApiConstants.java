@@ -1089,6 +1089,12 @@ public class ApiConstants {
     public static final String NARROW_TRAFFIC_SELECTORS = "narrowtrafficselectors";
     public static final String ROUTE_GATEWAY_CIDRS = "routegatewaycidrs";
     public static final String INSIDE_CIDR = "insidecidr";
+    public static final String PEER_ASN = "peerasn";
+    public static final String BGP_PASSWORD = "bgppassword";
+    public static final String BFD = "bfd";
+    public static final String BGP_ACCEPT_CIDR_LIST = "bgpacceptcidrlist";
+    public static final String BGP_STATE = "bgpstate";
+    public static final String BGP_PREFIXES = "bgpprefixes";
     public static final String TUNNELS = "tunnels";
     public static final String TUNNEL_INTERFACE = "interface";
     public static final String TUNNEL_PRIORITY = "priority";

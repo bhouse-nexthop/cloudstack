@@ -448,6 +448,17 @@ public class VirtualNetworkApplianceManagerImplTest {
     }
 
     @Test
+    public void applyTunnelStatusParsesTheBgpSession() {
+        Site2SiteVpnTunnelVO tunnel = new Site2SiteVpnTunnelVO(1L, 2L, 0, "192.168.255.0/30");
+        VirtualNetworkApplianceManagerImpl.applyTunnelStatus(tunnel, true, "IPsec SA found;bgp=Established;bgpprefixes=12", new Date());
+        assertEquals("Established", tunnel.getBgpState());
+        assertEquals(12, (int) tunnel.getBgpPrefixes());
+        VirtualNetworkApplianceManagerImpl.applyTunnelStatus(tunnel, false, "IPsec SA not found;bgp=Active;bgpprefixes=x", new Date());
+        assertEquals("Active", tunnel.getBgpState());
+        assertEquals(12, (int) tunnel.getBgpPrefixes());
+    }
+
+    @Test
     public void applyTunnelStatusTakesTheRoutersStateWhenDown() {
         Site2SiteVpnTunnelVO tunnel = new Site2SiteVpnTunnelVO(1L, 2L, 0, "192.168.255.0/30");
         VirtualNetworkApplianceManagerImpl.applyTunnelStatus(tunnel, false, "IPsec SA not found;state=Error;error=needs swanctl", new Date());

@@ -64,6 +64,13 @@ public interface VpcManager {
             "Maximum number of networks per VPC",
             true,
             ConfigKey.Scope.Global);
+    ConfigKey<Integer> VpcPrivateBgpMaxPrefixes = new ConfigKey<>("Advanced",
+            Integer.class,
+            "vpc.private.bgp.max.prefixes",
+            "1000",
+            "Most prefixes a VPC router accepts from one BGP peer on a private gateway or VPN tunnel; above it the router closes the session for 5 minutes",
+            true,
+            ConfigKey.Scope.Zone);
 
     /**
      * Returns all the Guest networks that are part of VPC

@@ -93,6 +93,22 @@ public class Site2SiteVpnTunnelResponse extends BaseResponse {
     @Param(description = "Last error the router logged for the tunnel")
     private String lastError;
 
+    @SerializedName(ApiConstants.PEER_ASN)
+    @Param(description = "AS number of the BGP peer at the far end of the tunnel; absent when the tunnel runs no BGP", since = "24.0.0")
+    private Long peerAsn;
+
+    @SerializedName(ApiConstants.BFD)
+    @Param(description = "True if the router runs BFD with the BGP peer", since = "24.0.0")
+    private Boolean bfd;
+
+    @SerializedName(ApiConstants.BGP_STATE)
+    @Param(description = "State of the BGP session as last reported by the router, such as Established or Active", since = "24.0.0")
+    private String bgpState;
+
+    @SerializedName(ApiConstants.BGP_PREFIXES)
+    @Param(description = "Prefixes the router accepted from the BGP peer, as last reported", since = "24.0.0")
+    private Integer bgpPrefixes;
+
     @SerializedName(ApiConstants.STATUS_UPDATED)
     @Param(description = "When the router last reported the status")
     private Date statusUpdated;
@@ -131,6 +147,22 @@ public class Site2SiteVpnTunnelResponse extends BaseResponse {
 
     public void setInterfaceName(String interfaceName) {
         this.interfaceName = interfaceName;
+    }
+
+    public void setPeerAsn(Long peerAsn) {
+        this.peerAsn = peerAsn;
+    }
+
+    public void setBfd(Boolean bfd) {
+        this.bfd = bfd;
+    }
+
+    public void setBgpState(String bgpState) {
+        this.bgpState = bgpState;
+    }
+
+    public void setBgpPrefixes(Integer bgpPrefixes) {
+        this.bgpPrefixes = bgpPrefixes;
     }
 
     public void setState(String state) {

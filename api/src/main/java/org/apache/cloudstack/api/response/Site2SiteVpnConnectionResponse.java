@@ -173,6 +173,10 @@ public class Site2SiteVpnConnectionResponse extends BaseResponse implements Cont
     @Param(description = "True if a route-based connection routes the customer gateways' CIDR lists through its tunnels", since = "24.0.0")
     private Boolean routeGatewayCidrs;
 
+    @SerializedName(ApiConstants.BGP_ACCEPT_CIDR_LIST)
+    @Param(description = "Prefixes, and anything inside them, the router accepts from the BGP peers of the connection's tunnels; absent means any", since = "24.0.0")
+    private String bgpAcceptCidrList;
+
     @SerializedName(ApiConstants.TUNNELS)
     @Param(description = "Tunnels of a route-based connection, preferred first", responseObject = Site2SiteVpnTunnelResponse.class, since = "24.0.0")
     private List<Site2SiteVpnTunnelResponse> tunnels;
@@ -203,6 +207,10 @@ public class Site2SiteVpnConnectionResponse extends BaseResponse implements Cont
 
     public void setRouteGatewayCidrs(Boolean routeGatewayCidrs) {
         this.routeGatewayCidrs = routeGatewayCidrs;
+    }
+
+    public void setBgpAcceptCidrList(String bgpAcceptCidrList) {
+        this.bgpAcceptCidrList = bgpAcceptCidrList;
     }
 
     public void setTunnels(List<Site2SiteVpnTunnelResponse> tunnels) {

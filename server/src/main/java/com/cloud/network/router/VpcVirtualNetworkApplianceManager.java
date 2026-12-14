@@ -81,4 +81,10 @@ public interface VpcVirtualNetworkApplianceManager extends VirtualNetworkApplian
      * @throws ResourceUnavailableException
      */
     boolean startSite2SiteVpn(DomainRouterVO router) throws ResourceUnavailableException;
+
+    /**
+     * Sends the BGP neighbors of the VPC's private uplinks to its running routers, which replace theirs with them.
+     * A router that is not running gets them when it starts.
+     */
+    boolean applyPrivateBgpPeers(long vpcId) throws ResourceUnavailableException;
 }

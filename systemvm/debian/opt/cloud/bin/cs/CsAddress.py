@@ -21,6 +21,7 @@ import subprocess
 import time
 
 from . import CsHelper
+from . import CsPrivateBgp
 from .CsDatabag import CsDataBag
 from .CsApp import CsApache, CsDnsmasq, CsPasswdSvc
 from .CsGuestNetwork import CsGuestNetwork
@@ -589,12 +590,19 @@ class CsIP:
 
         if self.is_private_gateway():
             network = self.address['network']
-            self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ip daddr %s jump ACL_INBOUND_%s' % (self.dev, network, self.dev)])
-            self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ip daddr %s ct state related,established accept' % (self.dev, network)])
+            if self.dev in CsPrivateBgp.devices():
+                # With BGP any prefix can be behind the gateway: its ACL applies to everything through the interface
+                self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" jump ACL_INBOUND_%s' % (self.dev, self.dev)])
+                self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ct state related,established accept' % self.dev])
+                self.fw.append(["mangle", "", "PREROUTING", 'iifname "%s" ip daddr != %s ct state new jump ACL_OUTBOUND_%s' %
+                                (self.dev, self.address['public_ip'], self.dev)])
+            else:
+                self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ip daddr %s jump ACL_INBOUND_%s' % (self.dev, network, self.dev)])
+                self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ip daddr %s ct state related,established accept' % (self.dev, network)])
+                self.fw.append(["mangle", "", "PREROUTING", 'iifname "%s" ip saddr %s ip daddr != %s ct state new jump ACL_OUTBOUND_%s' %
+                                (self.dev, network, self.address['gateway'], self.dev)])
             self.fw.append(["filter", "", "ACL_INBOUND_%s" % self.dev, "drop"])
             self.fw.append(["mangle", "", "ACL_OUTBOUND_%s" % self.dev, "return"])
-            self.fw.append(["mangle", "", "PREROUTING", 'iifname "%s" ip saddr %s ip daddr != %s ct state new jump ACL_OUTBOUND_%s' %
-                            (self.dev, network, self.address['gateway'], self.dev)])
             self.fw.append(["mangle", "front", "PREROUTING", "ip saddr %s ip daddr %s ct state new meta mark set %s" %
                             (self.cl.get_vpccidr(), network, hex(100 + int(self.dev[3:])))])
 

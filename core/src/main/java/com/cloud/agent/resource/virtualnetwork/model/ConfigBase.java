@@ -40,6 +40,7 @@ public abstract class ConfigBase {
     public static final String DHCP_CONFIG = "dhcpconfig";
     public static final String LOAD_BALANCER = "loadbalancer";
     public final static String BGP_PEERS = "bgppeers";
+    public final static String PRIVATE_BGP_PEERS = "privatebgppeers";
 
     private String type = UNKNOWN;
 

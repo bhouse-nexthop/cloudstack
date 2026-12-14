@@ -86,6 +86,9 @@ public class Site2SiteVpnConnectionVO implements Site2SiteVpnConnection, Interna
     @Column(name = "route_gateway_cidrs")
     private boolean routeGatewayCidrs;
 
+    @Column(name = "bgp_accept_cidrs")
+    private String bgpAcceptCidrs;
+
     @Column(name = "mtu")
     private Integer mtu;
 
@@ -249,5 +252,14 @@ public class Site2SiteVpnConnectionVO implements Site2SiteVpnConnection, Interna
         return String.format("Site2SiteVpnConnection %s",
                 ReflectionToStringBuilderUtils.reflectOnlySelectedFields(
                         this, "id", "uuid", "state"));
+    }
+
+    @Override
+    public String getBgpAcceptCidrs() {
+        return bgpAcceptCidrs;
+    }
+
+    public void setBgpAcceptCidrs(String bgpAcceptCidrs) {
+        this.bgpAcceptCidrs = bgpAcceptCidrs;
     }
 }

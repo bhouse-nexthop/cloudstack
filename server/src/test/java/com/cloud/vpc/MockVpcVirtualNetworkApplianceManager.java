@@ -312,4 +312,9 @@ public class MockVpcVirtualNetworkApplianceManager extends ManagerBase implement
         // TODO Auto-generated method stub
         return;
     }
+
+    @Override
+    public boolean applyPrivateBgpPeers(long vpcId) {
+        return true;
+    }
 }

@@ -180,6 +180,7 @@ def sync(down_if_id=None):
         chosen = plan(desired_routes(entries, vpn_routes()), up_interfaces)
         logging.info("Route-based VPN routes: %s", chosen)
         apply(chosen)
+        return up_ids
 
 
 def configure_interface(tunnel, dev, active):
@@ -214,6 +215,25 @@ def set_interfaces(active):
         if os.path.exists("/sys/class/net/%s" % name):
             run(["ip", "link", "set", name, "up" if active else "down"])
     sync()
+
+
+def clear_bgp(name):
+    """The tunnel's BGP peer is unreachable now: drop its routes at once instead of after the hold time."""
+    from . import CsPrivateBgp
+    for peer in CsPrivateBgp.peer_of_interface(name):
+        logging.info("Tunnel %s is down: clearing its BGP session with %s", name, peer)
+        run(["timeout", "5", "vtysh", "-c", "clear bgp %s" % peer])
+
+
+def bgp_status(peer):
+    """(state, accepted prefixes) of a BGP session, from FRR."""
+    out = run(["timeout", "5", "vtysh", "-c", "show bgp neighbors %s json" % peer]).stdout
+    try:
+        info = json.loads(out).get(peer, {})
+    except ValueError:
+        return None, None
+    prefixes = info.get('addressFamilyInfo', {}).get('ipv4Unicast', {}).get('acceptedPrefixCounter')
+    return info.get('bgpState'), prefixes
 
 
 def initiate(name):
@@ -282,7 +302,9 @@ def main(argv):
         down = None
         if len(argv) == 2 and os.environ.get("PLUTO_VERB", "").startswith("down") and os.environ.get("PLUTO_IF_ID_OUT"):
             down = int(os.environ["PLUTO_IF_ID_OUT"], 0)
-        sync(down)
+        up_ids = sync(down)
+        if down is not None and down not in up_ids:
+            clear_bgp(ifname(down))
         return 0
     if len(argv) >= 3 and argv[1] == "status":
         peer = argv[2]
@@ -294,6 +316,12 @@ def main(argv):
         available = CsSwanctl.available()
         sas = run(["swanctl", "--list-sas", "--ike", name, "--raw"]).stdout if available else ""
         code, line = status(available, sas, interface_counters(ifname(tunnel['if_id'])), last_error(name) if available else "")
+        from . import CsPrivateBgp
+        for bgp_peer in CsPrivateBgp.peer_of_interface(ifname(tunnel['if_id'])):
+            state, prefixes = bgp_status(bgp_peer)
+            line += ";bgp=%s" % _sanitize(state or "Unknown")
+            if prefixes is not None:
+                line += ";bgpprefixes=%d" % int(prefixes)
         print(line)
         if code != 0 and available and not has_ike_sa(sas) and not tunnel.get('passive'):
             # No IKE SA at all: charon gave up on a peer's error reply (keyingtries counts timeouts), so each poll tries again

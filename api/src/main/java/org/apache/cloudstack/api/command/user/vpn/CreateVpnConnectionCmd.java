@@ -16,6 +16,8 @@
 // under the License.
 package org.apache.cloudstack.api.command.user.vpn;
 
+import java.util.List;
+
 
 import org.apache.cloudstack.acl.RoleType;
 import org.apache.cloudstack.api.APICommand;
@@ -88,6 +90,11 @@ public class CreateVpnConnectionCmd extends BaseAsyncCreateCmd {
                     "Refused for 0.0.0.0/0 and for CIDRs that overlap the VPC or its tiers")
     private Boolean routeGatewayCidrs;
 
+    @Parameter(name = ApiConstants.BGP_ACCEPT_CIDR_LIST, type = CommandType.LIST, collectionType = CommandType.STRING, since = "24.0.0",
+            description = "Route-based only: the prefixes, and anything inside them, accepted from the BGP peers of the tunnels. " +
+                    "Default: any prefix but a default route, the VPC's own networks and the peers' addresses")
+    private List<String> bgpAcceptCidrList;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -125,6 +132,10 @@ public class CreateVpnConnectionCmd extends BaseAsyncCreateCmd {
 
     public boolean isRouteGatewayCidrs() {
         return Boolean.TRUE.equals(routeGatewayCidrs);
+    }
+
+    public List<String> getBgpAcceptCidrList() {
+        return bgpAcceptCidrList;
     }
 
     @Deprecated

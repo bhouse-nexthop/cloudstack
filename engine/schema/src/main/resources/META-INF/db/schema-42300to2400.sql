@@ -463,3 +463,12 @@ CREATE TABLE IF NOT EXISTS `cloud`.`s2s_vpn_tunnel` (
   CONSTRAINT `fk_s2s_vpn_tunnel__vpn_connection_id` FOREIGN KEY (`vpn_connection_id`) REFERENCES `s2s_vpn_connection`(`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_s2s_vpn_tunnel__customer_gateway_id` FOREIGN KEY (`customer_gateway_id`) REFERENCES `s2s_customer_gateway`(`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COMMENT='tunnels of route-based site-to-site VPN connections';
+
+-- BGP on private uplinks: route-based VPN tunnels and VPC private gateways
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_tunnel', 'bgp_state', 'varchar(32) DEFAULT NULL COMMENT "last BGP session state the router reported"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_tunnel', 'bgp_prefixes', 'int unsigned DEFAULT NULL COMMENT "prefixes accepted from the BGP peer"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_connection', 'bgp_accept_cidrs', 'varchar(1024) DEFAULT NULL COMMENT "prefixes accepted from the BGP peers of the tunnels; NULL for any"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.vpc_gateways', 'bgp_peer_asn', 'bigint unsigned DEFAULT NULL COMMENT "AS number of the BGP peer at the gateway address"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.vpc_gateways', 'bgp_password', 'varchar(255) DEFAULT NULL COMMENT "encrypted BGP password"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.vpc_gateways', 'bgp_bfd', 'tinyint(1) NOT NULL DEFAULT 0 COMMENT "1 to run BFD with the BGP peer"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.vpc_gateways', 'bgp_accept_cidrs', 'varchar(1024) DEFAULT NULL COMMENT "prefixes accepted from the BGP peer; NULL for any"');

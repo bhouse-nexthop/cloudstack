@@ -27,6 +27,7 @@ import com.cloud.agent.api.routing.NetworkElementCommand;
  */
 public class GetRouterCapabilitiesCommand extends NetworkElementCommand {
     public static final String SWANCTL = "swanctl";
+    public static final String PRIVATE_BGP = "privatebgp";
 
     public GetRouterCapabilitiesCommand() {
         super();
