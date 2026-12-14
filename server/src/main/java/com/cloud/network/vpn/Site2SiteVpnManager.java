@@ -39,4 +39,7 @@ public interface Site2SiteVpnManager extends Site2SiteVpnService {
     boolean deleteCustomerGatewayByAccount(long accountId);
 
     void reconnectDisconnectedVpnByVpc(Long vpcId);
+
+    /** Sends the ACL list to the routers again for every started route-based connection that uses it. */
+    void reapplyVpnConnectionsWithAcl(long aclId);
 }

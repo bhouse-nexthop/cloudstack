@@ -24,6 +24,7 @@ public class StaticRoute {
     private String ipAddress;
     private String gateway;
     private String network;
+    private Long vpnConnectionId;
 
     public StaticRoute() {
         // Empty constructor for (de)serialization
@@ -69,4 +70,12 @@ public class StaticRoute {
         this.network = network;
     }
 
+
+    public Long getVpnConnectionId() {
+        return vpnConnectionId;
+    }
+
+    public void setVpnConnectionId(Long vpnConnectionId) {
+        this.vpnConnectionId = vpnConnectionId;
+    }
 }

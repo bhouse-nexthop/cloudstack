@@ -19,15 +19,19 @@ package com.cloud.network.vpn;
 import java.util.List;
 
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnCustomerGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnCustomerGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.ListVpnConnectionsCmd;
 import org.apache.cloudstack.api.command.user.vpn.ListVpnCustomerGatewaysCmd;
 import org.apache.cloudstack.api.command.user.vpn.ListVpnGatewaysCmd;
 import org.apache.cloudstack.api.command.user.vpn.ResetVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.UpdateVpnCustomerGatewayCmd;
 
 import com.cloud.exception.NetworkRuleConflictException;
@@ -35,6 +39,7 @@ import com.cloud.exception.ResourceUnavailableException;
 import com.cloud.network.Site2SiteCustomerGateway;
 import com.cloud.network.Site2SiteVpnConnection;
 import com.cloud.network.Site2SiteVpnGateway;
+import com.cloud.network.Site2SiteVpnTunnel;
 import com.cloud.utils.Pair;
 
 public interface Site2SiteVpnService {
@@ -66,7 +71,19 @@ public interface Site2SiteVpnService {
 
     Site2SiteCustomerGateway updateCustomerGateway(UpdateVpnCustomerGatewayCmd updateVpnCustomerGatewayCmd);
 
-    Site2SiteVpnConnection updateVpnConnection(long id, String customId, Boolean forDisplay);
+    Site2SiteVpnConnection updateVpnConnection(UpdateVpnConnectionCmd cmd) throws ResourceUnavailableException;
+
+    Site2SiteVpnTunnel createVpnConnectionTunnel(CreateVpnConnectionTunnelCmd cmd) throws ResourceUnavailableException;
+
+    Site2SiteVpnTunnel updateVpnConnectionTunnel(UpdateVpnConnectionTunnelCmd cmd) throws ResourceUnavailableException;
+
+    boolean deleteVpnConnectionTunnel(DeleteVpnConnectionTunnelCmd cmd) throws ResourceUnavailableException;
+
+    List<? extends Site2SiteVpnTunnel> listTunnels(long vpnConnectionId);
+
+    Site2SiteVpnTunnel getVpnConnectionTunnel(long id);
+
+    boolean replaceNetworkACLOnVpnConnection(long aclId, long vpnConnectionId) throws ResourceUnavailableException;
 
     Site2SiteVpnGateway updateVpnGateway(Long id, String customId, Boolean forDisplay);
 }

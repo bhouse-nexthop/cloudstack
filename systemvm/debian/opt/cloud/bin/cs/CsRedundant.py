@@ -34,6 +34,7 @@ import os
 import logging
 from . import CsHelper
 from . import CsSwanctl
+from . import CsXfrm
 from .CsFile import CsFile
 from .CsProcess import CsProcess
 from .CsApp import CsPasswdSvc
@@ -245,6 +246,7 @@ class CsRedundant(object):
         cmd = "%s -C %s" % (self.CONNTRACKD_BIN, self.CONNTRACKD_CONF)
         CsHelper.execute("%s -s" % cmd)
         CsHelper.service(CsSwanctl.service_name(), "stop")
+        self._set_route_based_vpn(False)
         CsHelper.service("xl2tpd", "stop")
         CsHelper.service("dnsmasq", "stop")
         CsHelper.service("radvd", "stop")
@@ -287,6 +289,7 @@ class CsRedundant(object):
         else:
             CsHelper.service("conntrackd", "stop")
         CsHelper.service(CsSwanctl.service_name(), "stop")
+        self._set_route_based_vpn(False)
         CsHelper.service("xl2tpd", "stop")
 
         interfaces = [interface for interface in self.address.get_interfaces() if interface.needs_vrrp()]
@@ -354,6 +357,7 @@ class CsRedundant(object):
         CsHelper.execute("%s -R" % cmd)
         CsHelper.execute("%s -B" % cmd)
         CsHelper.service(CsSwanctl.service_name(), "restart")
+        self._set_route_based_vpn(True)
         CsHelper.service("xl2tpd", "restart")
 
         interfaces = [interface for interface in self.address.get_interfaces() if interface.needs_vrrp()]
@@ -396,6 +400,14 @@ class CsRedundant(object):
                         CsHelper.execute("arping -I %s -U %s -c 1" % (device, interface.get_ip()))
 
         logging.info("Router switched to primary mode")
+
+    def _set_route_based_vpn(self, active):
+        """
+        Only the primary runs the route-based tunnels: their interfaces follow the state, and their routes the SAs
+        the restarted strongSwan brings up.
+        """
+        if CsSwanctl.available():
+            CsXfrm.set_interfaces(active)
 
     def _collect_ignore_ips(self):
         """

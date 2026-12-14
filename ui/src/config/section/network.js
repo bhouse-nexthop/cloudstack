@@ -1106,8 +1106,24 @@ export default {
       docHelp: 'adminguide/networking_and_traffic.html#setting-up-a-site-to-site-vpn-connection',
       icon: 'sync-outlined',
       permission: ['listVpnConnections'],
-      columns: ['publicip', 'state', 'gateway', 'ipsecpsk', 'ikepolicy', 'esppolicy'],
-      details: ['publicip', 'gateway', 'passive', 'cidrlist', 'ipsecpsk', 'ikepolicy', 'esppolicy', 'ikelifetime', 'ikeversion', 'esplifetime', 'dpd', 'splitconnections', 'forceencap', 'created'],
+      columns: ['publicip', 'state', 'gateway', 'routebased', 'ipsecpsk', 'ikepolicy', 'esppolicy'],
+      details: ['publicip', 'gateway', 'passive', 'routebased', 'aclname', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs', 'cidrlist', 'ipsecpsk', 'ikepolicy', 'esppolicy', 'ikelifetime', 'ikeversion', 'esplifetime', 'dpd', 'splitconnections', 'forceencap', 'created'],
+      tabs: [
+        {
+          name: 'details',
+          component: shallowRef(defineAsyncComponent(() => import('@/components/view/DetailsTab.vue')))
+        },
+        {
+          name: 'tunnels',
+          component: shallowRef(defineAsyncComponent(() => import('@/views/network/VpnConnectionTunnelsTab.vue'))),
+          show: (record) => { return record.routebased }
+        },
+        {
+          name: 'static.routes',
+          component: shallowRef(defineAsyncComponent(() => import('@/views/network/StaticRoutesTab.vue'))),
+          show: (record) => { return record.routebased }
+        }
+      ],
       actions: [
         {
           api: 'createVpnConnection',
@@ -1115,13 +1131,58 @@ export default {
           label: 'label.create.vpn.connection',
           docHelp: 'adminguide/networking_and_traffic.html#creating-a-vpn-connection',
           listView: true,
-          args: ['s2scustomergatewayid', 's2svpngatewayid', 'passive'],
+          args: ['s2scustomergatewayid', 's2svpngatewayid', 'passive', 'routebased', 'aclid', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs'],
           mapping: {
             s2scustomergatewayid: {
               api: 'listVpnCustomerGateways'
             },
             s2svpngatewayid: {
               api: 'listVpnGateways'
+            },
+            aclid: {
+              api: 'listNetworkACLLists'
+            }
+          }
+        },
+        {
+          api: 'updateVpnConnection',
+          icon: 'edit-outlined',
+          label: 'label.update.vpn.connection',
+          message: 'message.update.vpn.connection.route.based',
+          dataView: true,
+          args: ['routebased', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs']
+        },
+        {
+          api: 'replaceNetworkACLList',
+          icon: 'swap-outlined',
+          label: 'label.replace.acl',
+          message: 'message.confirm.replace.acl.new.one',
+          dataView: true,
+          show: (record) => { return record.routebased },
+          args: ['aclid', 'vpnconnectionid'],
+          mapping: {
+            aclid: {
+              api: 'listNetworkACLLists',
+              params: (record) => { return { vpcid: record.vpcid } }
+            },
+            vpnconnectionid: {
+              value: (record) => { return record.id }
+            }
+          }
+        },
+        {
+          api: 'createVpnConnectionTunnel',
+          icon: 'plus-square-outlined',
+          label: 'label.add.vpn.connection.tunnel',
+          dataView: true,
+          show: (record) => { return record.routebased },
+          args: ['vpnconnectionid', 's2scustomergatewayid', 'priority', 'insidecidr'],
+          mapping: {
+            vpnconnectionid: {
+              value: (record) => { return record.id }
+            },
+            s2scustomergatewayid: {
+              api: 'listVpnCustomerGateways'
             }
           }
         },

@@ -17,6 +17,7 @@
 package org.apache.cloudstack.api.response;
 
 import java.util.Date;
+import java.util.List;
 
 import org.apache.cloudstack.acl.RoleType;
 import org.apache.cloudstack.api.ApiConstants;
@@ -143,6 +144,70 @@ public class Site2SiteVpnConnectionResponse extends BaseResponse implements Cont
     @SerializedName(ApiConstants.IKE_VERSION)
     @Param(description = "Which IKE Version to use, one of ike (autoselect), IKEv1, or IKEv2. Defaults to ike")
     private String ikeVersion;
+
+    @SerializedName(ApiConstants.VPC_ID)
+    @Param(description = "ID of the VPC the connection belongs to", since = "24.0.0")
+    private String vpcId;
+
+    @SerializedName(ApiConstants.ROUTE_BASED)
+    @Param(description = "True if the connection is route-based", since = "24.0.0")
+    private Boolean routeBased;
+
+    @SerializedName(ApiConstants.ACL_ID)
+    @Param(description = "ID of the ACL list on the tunnels of a route-based connection", since = "24.0.0")
+    private String aclId;
+
+    @SerializedName(ApiConstants.ACL_NAME)
+    @Param(description = "Name of the ACL list on the tunnels of a route-based connection", since = "24.0.0")
+    private String aclName;
+
+    @SerializedName(ApiConstants.MTU)
+    @Param(description = "MTU of the tunnel interfaces of a route-based connection", since = "24.0.0")
+    private Integer mtu;
+
+    @SerializedName(ApiConstants.NARROW_TRAFFIC_SELECTORS)
+    @Param(description = "True if a route-based connection negotiates the VPC and routed CIDRs instead of 0.0.0.0/0", since = "24.0.0")
+    private Boolean narrowTrafficSelectors;
+
+    @SerializedName(ApiConstants.ROUTE_GATEWAY_CIDRS)
+    @Param(description = "True if a route-based connection routes the customer gateways' CIDR lists through its tunnels", since = "24.0.0")
+    private Boolean routeGatewayCidrs;
+
+    @SerializedName(ApiConstants.TUNNELS)
+    @Param(description = "Tunnels of a route-based connection, preferred first", responseObject = Site2SiteVpnTunnelResponse.class, since = "24.0.0")
+    private List<Site2SiteVpnTunnelResponse> tunnels;
+
+    public void setVpcId(String vpcId) {
+        this.vpcId = vpcId;
+    }
+
+    public void setRouteBased(Boolean routeBased) {
+        this.routeBased = routeBased;
+    }
+
+    public void setAclId(String aclId) {
+        this.aclId = aclId;
+    }
+
+    public void setAclName(String aclName) {
+        this.aclName = aclName;
+    }
+
+    public void setMtu(Integer mtu) {
+        this.mtu = mtu;
+    }
+
+    public void setNarrowTrafficSelectors(Boolean narrowTrafficSelectors) {
+        this.narrowTrafficSelectors = narrowTrafficSelectors;
+    }
+
+    public void setRouteGatewayCidrs(Boolean routeGatewayCidrs) {
+        this.routeGatewayCidrs = routeGatewayCidrs;
+    }
+
+    public void setTunnels(List<Site2SiteVpnTunnelResponse> tunnels) {
+        this.tunnels = tunnels;
+    }
 
     public void setId(String id) {
         this.id = id;

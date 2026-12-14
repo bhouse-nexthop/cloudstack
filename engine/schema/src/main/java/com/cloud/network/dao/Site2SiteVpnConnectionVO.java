@@ -74,6 +74,21 @@ public class Site2SiteVpnConnectionVO implements Site2SiteVpnConnection, Interna
     @Column(name = "display", updatable = true, nullable = false)
     protected boolean display = true;
 
+    @Column(name = "route_based")
+    private boolean routeBased;
+
+    @Column(name = "network_acl_id")
+    private Long networkAclId;
+
+    @Column(name = "narrow_selectors")
+    private boolean narrowSelectors;
+
+    @Column(name = "route_gateway_cidrs")
+    private boolean routeGatewayCidrs;
+
+    @Column(name = "mtu")
+    private Integer mtu;
+
     public Site2SiteVpnConnectionVO() {
     }
 
@@ -172,6 +187,51 @@ public class Site2SiteVpnConnectionVO implements Site2SiteVpnConnection, Interna
     @Override
     public boolean isDisplay() {
         return display;
+    }
+
+    @Override
+    public boolean isRouteBased() {
+        return routeBased;
+    }
+
+    public void setRouteBased(boolean routeBased) {
+        this.routeBased = routeBased;
+    }
+
+    @Override
+    public Long getNetworkAclId() {
+        return networkAclId;
+    }
+
+    public void setNetworkAclId(Long networkAclId) {
+        this.networkAclId = networkAclId;
+    }
+
+    @Override
+    public boolean isNarrowSelectors() {
+        return narrowSelectors;
+    }
+
+    public void setNarrowSelectors(boolean narrowSelectors) {
+        this.narrowSelectors = narrowSelectors;
+    }
+
+    @Override
+    public boolean isRouteGatewayCidrs() {
+        return routeGatewayCidrs;
+    }
+
+    public void setRouteGatewayCidrs(boolean routeGatewayCidrs) {
+        this.routeGatewayCidrs = routeGatewayCidrs;
+    }
+
+    @Override
+    public Integer getMtu() {
+        return mtu;
+    }
+
+    public void setMtu(Integer mtu) {
+        this.mtu = mtu;
     }
 
     @Override

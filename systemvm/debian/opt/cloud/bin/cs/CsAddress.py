@@ -560,7 +560,7 @@ class CsIP:
                 if item == "id":
                     continue
                 static_route = static_routes.get_bag()[item]
-                if static_route['revoke']:
+                if static_route['revoke'] or static_route.get('vpn_connection_id'):
                     continue
 
                 # Check if this static route applies to this interface

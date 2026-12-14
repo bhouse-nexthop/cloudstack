@@ -17,6 +17,7 @@
 package com.cloud.network.vpn;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -36,24 +37,34 @@ import org.apache.cloudstack.alert.AlertService;
 import org.apache.cloudstack.annotation.AnnotationService;
 import org.apache.cloudstack.annotation.dao.AnnotationDao;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnCustomerGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnCustomerGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.ListVpnConnectionsCmd;
 import org.apache.cloudstack.api.command.user.vpn.ListVpnCustomerGatewaysCmd;
 import org.apache.cloudstack.api.command.user.vpn.ListVpnGatewaysCmd;
 import org.apache.cloudstack.api.command.user.vpn.ResetVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.UpdateVpnCustomerGatewayCmd;
 import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
 import org.apache.cloudstack.framework.config.ConfigKey;
 import org.apache.cloudstack.framework.config.ConfigKeyScheduledExecutionWrapper;
 import org.apache.cloudstack.managed.context.ManagedContextRunnable;
+import org.apache.cloudstack.network.RoutedIpv4Manager;
 
 import com.cloud.utils.concurrency.NamedThreadFactory;
 
+import com.cloud.agent.AgentManager;
+import com.cloud.agent.api.Answer;
+import com.cloud.agent.api.GetRouterCapabilitiesCommand;
+import com.cloud.agent.api.UnsupportedAnswer;
+import com.cloud.agent.api.routing.NetworkElementCommand;
 import com.cloud.alert.AlertManager;
 import com.cloud.configuration.Config;
 import com.cloud.event.ActionEvent;
@@ -68,19 +79,29 @@ import com.cloud.network.Site2SiteCustomerGateway;
 import com.cloud.network.Site2SiteVpnConnection;
 import com.cloud.network.Site2SiteVpnConnection.State;
 import com.cloud.network.Site2SiteVpnGateway;
+import com.cloud.network.Site2SiteVpnTunnel;
 import com.cloud.network.dao.IPAddressDao;
 import com.cloud.network.dao.IPAddressVO;
+import com.cloud.network.dao.NetworkDao;
+import com.cloud.network.dao.NetworkVO;
 import com.cloud.network.dao.Site2SiteCustomerGatewayDao;
 import com.cloud.network.dao.Site2SiteCustomerGatewayVO;
 import com.cloud.network.dao.Site2SiteVpnConnectionDao;
 import com.cloud.network.dao.Site2SiteVpnConnectionVO;
 import com.cloud.network.dao.Site2SiteVpnGatewayDao;
 import com.cloud.network.dao.Site2SiteVpnGatewayVO;
+import com.cloud.network.dao.Site2SiteVpnTunnelDao;
+import com.cloud.network.dao.Site2SiteVpnTunnelVO;
 import com.cloud.network.element.Site2SiteVpnServiceProvider;
+import com.cloud.network.router.RouterControlHelper;
+import com.cloud.network.vpc.NetworkACL;
+import com.cloud.network.vpc.NetworkACLVO;
 import com.cloud.network.vpc.Vpc;
 import com.cloud.network.vpc.VpcManager;
 import com.cloud.network.vpc.VpcVO;
 import com.cloud.network.vpc.VpcOfferingServiceMapVO;
+import com.cloud.network.vpc.dao.NetworkACLDao;
+import com.cloud.network.vpc.dao.StaticRouteDao;
 import com.cloud.network.vpc.dao.VpcDao;
 import com.cloud.network.vpc.dao.VpcOfferingServiceMapDao;
 import com.cloud.projects.Project.ListProjectResourcesCriteria;
@@ -101,6 +122,7 @@ import com.cloud.utils.db.SearchCriteria;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.utils.net.NetUtils;
 import com.cloud.vm.DomainRouterVO;
+import com.cloud.vm.VirtualMachine;
 import com.cloud.vm.dao.DomainRouterDao;
 
 @Component
@@ -159,6 +181,14 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     @Inject
     Site2SiteVpnConnectionDao _vpnConnectionDao;
     @Inject
+    Site2SiteVpnTunnelDao vpnTunnelDao;
+    @Inject
+    NetworkACLDao networkAclDao;
+    @Inject
+    RoutedIpv4Manager routedIpv4Manager;
+    @Inject
+    StaticRouteDao staticRouteDao;
+    @Inject
     VpcDao _vpcDao;
     @Inject
     IPAddressDao _ipAddressDao;
@@ -180,6 +210,16 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     private VpcManager vpcManager;
     @Inject
     private AlertManager _alertMgr;
+    @Inject
+    private NetworkDao networkDao;
+    @Inject
+    private AgentManager agentMgr;
+    @Inject
+    private RouterControlHelper routerControlHelper;
+
+    static final int MIN_TUNNEL_MTU = 576;
+    static final int ROUTER_CAPABILITIES_WAIT = 60;
+    static final int MAX_TUNNEL_MTU = 1500;
 
     int _connLimit;
     int _subnetsLimit;
@@ -481,6 +521,19 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         validateVpnConnectionOfTheRightAccount(customerGateway, vpnGateway);
         validateVpnConnectionDoesntExist(customerGateway, vpnGateway);
         validatePrerequisiteVpnGateway(vpnGateway);
+        if (!cmd.isRouteBased() && (cmd.getAclId() != null || cmd.getMtu() != null || cmd.isNarrowTrafficSelectors() || cmd.isRouteGatewayCidrs())) {
+            throw new InvalidParameterValueException("ACL, MTU, narrow traffic selectors and gateway CIDR routes apply to route-based connections only");
+        }
+        validateTunnelGatewayAddress(customerGateway, vpnGateway, null, !cmd.isRouteBased());
+        if (cmd.isRouteBased()) {
+            Vpc routeBasedVpc = _vpcDao.findById(vpnGateway.getVpcId());
+            validateRouteBasedVpc(routeBasedVpc);
+            if (cmd.isRouteGatewayCidrs()) {
+                validateGatewayCidrRoutes(routeBasedVpc, customerGateway.getName(), customerGateway.getGuestCidrList());
+            }
+            validateRoutersSupportRouteBased(routeBasedVpc);
+        }
+        validateTunnelMtu(cmd.getMtu());
 
         String[] cidrList = customerGateway.getGuestCidrList().split(",");
 
@@ -498,11 +551,59 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         if (conns.size() >= _connLimit) {
             throw new InvalidParameterValueException("There are too many VPN connections with current VPN gateway! The limit is " + _connLimit);
         }
-        for (Site2SiteVpnConnectionVO vc : conns) {
-            if (vc == null) {
+        validateRemoteCidrsDoNotOverlap(cidrList, vpnGatewayId, null);
+
+        Long aclId = null;
+        if (cmd.isRouteBased()) {
+            aclId = cmd.getAclId() != null ? cmd.getAclId() : NetworkACL.DEFAULT_DENY;
+            validateVpnConnectionAcl(aclId, vpc);
+        }
+
+        Site2SiteVpnConnectionVO conn = new Site2SiteVpnConnectionVO(owner.getAccountId(), owner.getDomainId(), vpnGatewayId, customerGatewayId, cmd.isPassive());
+        conn.setState(State.Pending);
+        if (cmd.getDisplay() != null) {
+            conn.setDisplay(cmd.getDisplay());
+        }
+        conn.setRouteBased(cmd.isRouteBased());
+        conn.setNetworkAclId(aclId);
+        conn.setMtu(cmd.getMtu());
+        conn.setNarrowSelectors(cmd.isNarrowTrafficSelectors());
+        conn.setRouteGatewayCidrs(cmd.isRouteBased() && cmd.isRouteGatewayCidrs());
+
+        _vpnConnectionDao.persist(conn);
+        if (conn.isRouteBased()) {
+            vpnTunnelDao.persist(new Site2SiteVpnTunnelVO(conn.getId(), customerGatewayId, 0, null));
+        }
+
+        return conn;
+    }
+
+    /**
+     * Customer gateways of the connections and tunnels on a VPN gateway, but for one connection.
+     */
+    private List<Site2SiteCustomerGatewayVO> listPeersOfVpnGateway(long vpnGatewayId, Long exceptConnectionId, boolean routeBasedOnly) {
+        List<Site2SiteCustomerGatewayVO> peers = new ArrayList<>();
+        Set<Long> seen = new HashSet<>();
+        for (Site2SiteVpnConnectionVO vc : _vpnConnectionDao.listByVpnGatewayId(vpnGatewayId)) {
+            if (vc == null || (exceptConnectionId != null && vc.getId() == exceptConnectionId) || (routeBasedOnly && !vc.isRouteBased())) {
                 continue;
             }
-            Site2SiteCustomerGatewayVO gw = _customerGatewayDao.findById(vc.getCustomerGatewayId());
+            List<Long> gatewayIds = new ArrayList<>();
+            gatewayIds.add(vc.getCustomerGatewayId());
+            for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByVpnConnectionId(vc.getId())) {
+                gatewayIds.add(tunnel.getCustomerGatewayId());
+            }
+            for (Long gatewayId : gatewayIds) {
+                if (seen.add(gatewayId)) {
+                    peers.add(_customerGatewayDao.findById(gatewayId));
+                }
+            }
+        }
+        return peers;
+    }
+
+    private void validateRemoteCidrsDoNotOverlap(String[] cidrList, long vpnGatewayId, Long exceptConnectionId) {
+        for (Site2SiteCustomerGatewayVO gw : listPeersOfVpnGateway(vpnGatewayId, exceptConnectionId, false)) {
             String[] oldCidrList = gw.getGuestCidrList().split(",");
             for (String oldCidr : oldCidrList) {
                 for (String cidr : cidrList) {
@@ -513,16 +614,153 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
                 }
             }
         }
+    }
 
-        Site2SiteVpnConnectionVO conn = new Site2SiteVpnConnectionVO(owner.getAccountId(), owner.getDomainId(), vpnGatewayId, customerGatewayId, cmd.isPassive());
-        conn.setState(State.Pending);
-        if (cmd.getDisplay() != null) {
-            conn.setDisplay(cmd.getDisplay());
+    /**
+     * The router keys each tunnel by the peer address, so the address of a route-based tunnel is used once per VPN
+     * gateway. A new policy-based connection is checked against the route-based ones only.
+     */
+    private void validateTunnelGatewayAddress(Site2SiteCustomerGateway customerGateway, Site2SiteVpnGateway vpnGateway, Long exceptConnectionId, boolean routeBasedOnly) {
+        for (Site2SiteCustomerGatewayVO gw : listPeersOfVpnGateway(vpnGateway.getId(), exceptConnectionId, routeBasedOnly)) {
+            if (gw.getId() == customerGateway.getId()) {
+                throw new InvalidParameterValueException(String.format("Customer gateway %s is already used on VPN gateway %s", customerGateway, vpnGateway));
+            }
+            if (gw.getGatewayIp().equals(customerGateway.getGatewayIp())) {
+                throw new InvalidParameterValueException(String.format("Customer gateway %s has the address %s, already used by customer gateway %s on VPN gateway %s",
+                        customerGateway, customerGateway.getGatewayIp(), gw, vpnGateway));
+            }
         }
+    }
 
-        _vpnConnectionDao.persist(conn);
+    /**
+     * The tunnel ACL is applied like a private gateway's, which the router does for NAT'd VPCs.
+     */
+    private void validateRouteBasedVpc(Vpc vpc) {
+        if (routedIpv4Manager.isRoutedVpc(vpc)) {
+            throw new InvalidParameterValueException("Route-based VPN connections are supported on VPCs with NAT'd tiers only");
+        }
+    }
 
-        return conn;
+    /**
+     * Customer gateways are shared between VPCs, so their CIDR lists are routed through a connection's tunnels only
+     * when the connection asks for it, and never a default route or the VPC's own networks.
+     */
+    protected void validateGatewayCidrRoutes(Vpc vpc, String gatewayName, String guestCidrList) {
+        List<NetworkVO> tiers = networkDao.listByVpc(vpc.getId());
+        for (String cidr : guestCidrList.split(",")) {
+            cidr = cidr.trim();
+            if (cidr.isEmpty()) {
+                continue;
+            }
+            if (cidr.endsWith("/0")) {
+                throw new InvalidParameterValueException(String.format("Customer gateway %s lists %s: a default route is not routed from a customer gateway's CIDR list. " +
+                        "Add a VPC static route through the connection instead", gatewayName, cidr));
+            }
+            if (NetUtils.isNetworksOverlap(cidr, vpc.getCidr())) {
+                throw new InvalidParameterValueException(String.format("Customer gateway %s lists %s, which overlaps the CIDR %s of VPC %s", gatewayName, cidr, vpc.getCidr(), vpc.getName()));
+            }
+            for (NetworkVO tier : tiers) {
+                if (tier.getCidr() != null && NetUtils.isNetworksOverlap(cidr, tier.getCidr())) {
+                    throw new InvalidParameterValueException(String.format("Customer gateway %s lists %s, which overlaps the CIDR %s of tier %s", gatewayName, cidr, tier.getCidr(), tier.getName()));
+                }
+            }
+        }
+    }
+
+    private void validateGatewayCidrRoutes(Vpc vpc, Site2SiteVpnConnection conn) {
+        Set<Long> gatewayIds = new HashSet<>();
+        gatewayIds.add(conn.getCustomerGatewayId());
+        for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+            gatewayIds.add(tunnel.getCustomerGatewayId());
+        }
+        for (Long gatewayId : gatewayIds) {
+            Site2SiteCustomerGatewayVO gw = _customerGatewayDao.findById(gatewayId);
+            if (gw != null) {
+                validateGatewayCidrRoutes(vpc, gw.getName(), gw.getGuestCidrList());
+            }
+        }
+    }
+
+    /**
+     * A route-based connection needs routers with swanctl and the XFRM scripts. Each running router of the VPC is
+     * asked. A router that is not running cannot be asked; if it comes back without them, it reports its tunnels Error.
+     */
+    protected void validateRoutersSupportRouteBased(Vpc vpc) {
+        for (DomainRouterVO router : domainRouterDao.listByVpcId(vpc.getId())) {
+            if (router.getState() != VirtualMachine.State.Running || router.getHostId() == null) {
+                continue;
+            }
+            GetRouterCapabilitiesCommand command = new GetRouterCapabilitiesCommand();
+            command.setAccessDetail(NetworkElementCommand.ROUTER_IP, routerControlHelper.getRouterControlIp(router.getId()));
+            command.setAccessDetail(NetworkElementCommand.ROUTER_NAME, router.getInstanceName());
+            // An agent that predates the command never answers it: do not wait the global timeout for that
+            command.setWait(ROUTER_CAPABILITIES_WAIT);
+            Answer answer = agentMgr.easySend(router.getHostId(), command);
+            if (answer == null) {
+                throw new InvalidParameterValueException(String.format("Unable to check whether router %s supports route-based VPN: the router is unreachable, " +
+                        "or the agent on its host predates route-based VPN and needs an upgrade", router.getInstanceName()));
+            }
+            if (answer instanceof UnsupportedAnswer) {
+                throw new InvalidParameterValueException(String.format("Route-based VPN is not available on the hypervisor of router %s", router.getInstanceName()));
+            }
+            String details = answer.getDetails() == null ? "" : answer.getDetails().trim();
+            if (!answer.getResult() || !Arrays.asList(details.split("\\s+")).contains(GetRouterCapabilitiesCommand.SWANCTL)) {
+                throw new InvalidParameterValueException(String.format("Route-based VPN needs a virtual router with swanctl. Router %s of VPC %s runs an older " +
+                        "system VM template or older scripts: restart the VPC with cleanup to recreate its routers on the current template", router.getInstanceName(), vpc.getName()));
+            }
+        }
+    }
+
+    protected void validateTunnelMtu(Integer mtu) {
+        if (mtu != null && (mtu < MIN_TUNNEL_MTU || mtu > MAX_TUNNEL_MTU)) {
+            throw new InvalidParameterValueException(String.format("The tunnel MTU must be between %d and %d", MIN_TUNNEL_MTU, MAX_TUNNEL_MTU));
+        }
+    }
+
+    private void validateVpnConnectionAcl(long aclId, Vpc vpc) {
+        NetworkACLVO acl = networkAclDao.findById(aclId);
+        if (acl == null) {
+            throw new InvalidParameterValueException("Unable to find the ACL list " + aclId);
+        }
+        if (aclId != NetworkACL.DEFAULT_DENY && aclId != NetworkACL.DEFAULT_ALLOW && acl.getVpcId() != vpc.getId()) {
+            throw new InvalidParameterValueException(String.format("ACL list %s does not belong to VPC %s", acl.getUuid(), vpc));
+        }
+    }
+
+    /**
+     * An inside CIDR is a /30 or /31 that overlaps nothing the VPC routes.
+     */
+    protected String validateInsideCidr(String insideCidr, Vpc vpc, Site2SiteCustomerGateway customerGateway, long vpnGatewayId, Long tunnelId) {
+        if (StringUtils.isBlank(insideCidr)) {
+            return null;
+        }
+        if (!NetUtils.isValidIp4Cidr(insideCidr)) {
+            throw new InvalidParameterValueException("Invalid inside CIDR " + insideCidr);
+        }
+        String[] parts = insideCidr.split("/");
+        int size = Integer.parseInt(parts[1]);
+        if (size != 30 && size != 31) {
+            throw new InvalidParameterValueException("The inside CIDR must be a /30 or a /31");
+        }
+        if (!parts[0].equals(NetUtils.getCidrSubNet(insideCidr))) {
+            throw new InvalidParameterValueException("The inside CIDR must start at its network address: " + NetUtils.getCidrSubNet(insideCidr) + "/" + size);
+        }
+        if (NetUtils.isNetworksOverlap(insideCidr, vpc.getCidr())) {
+            throw new InvalidParameterValueException("The inside CIDR overlaps the VPC CIDR " + vpc.getCidr());
+        }
+        for (String cidr : customerGateway.getGuestCidrList().split(",")) {
+            if (NetUtils.isNetworksOverlap(insideCidr, cidr)) {
+                throw new InvalidParameterValueException("The inside CIDR overlaps the customer gateway CIDR " + cidr);
+            }
+        }
+        for (Site2SiteVpnConnectionVO vc : _vpnConnectionDao.listByVpnGatewayId(vpnGatewayId)) {
+            for (Site2SiteVpnTunnelVO other : vpnTunnelDao.listByVpnConnectionId(vc.getId())) {
+                if ((tunnelId == null || other.getId() != tunnelId) && other.getInsideCidr() != null && NetUtils.isNetworksOverlap(insideCidr, other.getInsideCidr())) {
+                    throw new InvalidParameterValueException("The inside CIDR overlaps the inside CIDR of tunnel " + other.getUuid());
+                }
+            }
+        }
+        return insideCidr;
     }
 
     private Site2SiteCustomerGateway getAndValidateSite2SiteCustomerGateway(Long customerGatewayId, Account caller) {
@@ -633,7 +871,7 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     protected boolean doDeleteCustomerGateway(Site2SiteCustomerGateway gw) {
         long id = gw.getId();
         List<Site2SiteVpnConnectionVO> vpnConnections = _vpnConnectionDao.listByCustomerGatewayId(id);
-        if (!CollectionUtils.isEmpty(vpnConnections)) {
+        if (!CollectionUtils.isEmpty(vpnConnections) || !vpnTunnelDao.listByCustomerGatewayId(id).isEmpty()) {
             throw new InvalidParameterValueException(String.format("Unable to delete VPN customer gateway %s because there is still related VPN connections!", gw));
         }
         annotationDao.removeByEntityType(AnnotationService.EntityType.VPN_CUSTOMER_GATEWAY.name(), gw.getUuid());
@@ -739,6 +977,37 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
             throw new InvalidParameterValueException("The customer gateway with name " + name + " already exists!");
         }
 
+        // Routers key a tunnel by the peer address: take route-based tunnels down under the old one
+        List<Site2SiteVpnConnectionVO> routeBasedConns = listRouteBasedConnectionsOfCustomerGateway(id);
+        // The gateway may serve other VPCs: each connection that routes its CIDR list must still be able to
+        for (Site2SiteVpnConnectionVO conn : routeBasedConns) {
+            if (conn.isRouteGatewayCidrs()) {
+                validateGatewayCidrRoutes(_vpcDao.findById(_vpnGatewayDao.findById(conn.getVpnGatewayId()).getVpcId()), name, guestCidrList);
+            }
+        }
+        if (!gatewayIp.equals(gw.getGatewayIp())) {
+            List<Site2SiteVpnConnectionVO> usingGateway = new ArrayList<>(routeBasedConns);
+            usingGateway.addAll(_vpnConnectionDao.listByCustomerGatewayId(id));
+            for (Site2SiteVpnConnectionVO conn : usingGateway) {
+                Site2SiteVpnGatewayVO vpnGateway = _vpnGatewayDao.findById(conn.getVpnGatewayId());
+                // A policy-based connection's address collides only with route-based peers, like at create
+                for (Site2SiteCustomerGatewayVO peer : listPeersOfVpnGateway(vpnGateway.getId(), null, !conn.isRouteBased())) {
+                    if (peer.getId() != id && peer.getGatewayIp().equals(gatewayIp)) {
+                        throw new InvalidParameterValueException(String.format("The address %s is already used by customer gateway %s on VPN gateway %s", gatewayIp, peer, vpnGateway));
+                    }
+                }
+            }
+            for (Site2SiteVpnConnectionVO conn : routeBasedConns) {
+                if (conn.getState() != State.Pending) {
+                    try {
+                        stopVpnConnection(conn.getId());
+                    } catch (ResourceUnavailableException e) {
+                        logger.warn("Failed to stop VPN connection {} before changing the address of customer gateway {}", conn, gw);
+                    }
+                }
+            }
+        }
+
         gw.setName(name);
         gw.setGatewayIp(gatewayIp);
         gw.setGuestCidrList(guestCidrList);
@@ -760,8 +1029,24 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         return gw;
     }
 
+    private List<Site2SiteVpnConnectionVO> listRouteBasedConnectionsOfCustomerGateway(long customerGatewayId) {
+        List<Site2SiteVpnConnectionVO> conns = new ArrayList<>();
+        for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByCustomerGatewayId(customerGatewayId)) {
+            Site2SiteVpnConnectionVO conn = _vpnConnectionDao.findById(tunnel.getVpnConnectionId());
+            if (conn != null) {
+                conns.add(conn);
+            }
+        }
+        return conns;
+    }
+
     private void setupVpnConnection(Account caller, Long vpnCustomerGwIp) {
-        List<Site2SiteVpnConnectionVO> conns = _vpnConnectionDao.listByCustomerGatewayId(vpnCustomerGwIp);
+        List<Site2SiteVpnConnectionVO> conns = new ArrayList<>(_vpnConnectionDao.listByCustomerGatewayId(vpnCustomerGwIp));
+        for (Site2SiteVpnConnectionVO conn : listRouteBasedConnectionsOfCustomerGateway(vpnCustomerGwIp)) {
+            if (conns.stream().noneMatch(c -> c.getId() == conn.getId())) {
+                conns.add(conn);
+            }
+        }
         if (conns != null) {
             for (Site2SiteVpnConnection conn : conns) {
                 try {
@@ -804,6 +1089,10 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
 
         _accountMgr.checkAccess(caller, null, false, conn);
 
+        if (!staticRouteDao.listByVpnConnectionId(id).isEmpty()) {
+            throw new InvalidParameterValueException("Delete the static routes through the VPN connection first");
+        }
+
         if (conn.getState() != State.Pending) {
             stopVpnConnection(id);
         }
@@ -819,6 +1108,7 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         }
 
         _vpnConnectionDao.remove(id);
+        vpnTunnelDao.removeByVpnConnectionId(id);
 
         return true;
     }
@@ -1025,6 +1315,7 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         List<Site2SiteVpnConnectionVO> conns = _vpnConnectionDao.listByVpcId(vpcId);
         for (Site2SiteVpnConnection conn : conns) {
             _vpnConnectionDao.remove(conn.getId());
+            vpnTunnelDao.removeByVpnConnectionId(conn.getId());
         }
         return true;
     }
@@ -1112,25 +1403,278 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     }
 
     @Override
-    @ActionEvent(eventType = EventTypes.EVENT_S2S_VPN_CONNECTION_UPDATE, eventDescription = "creating s2s vpn gateway", async = true)
-    public Site2SiteVpnConnection updateVpnConnection(long id, String customId, Boolean forDisplay) {
+    @ActionEvent(eventType = EventTypes.EVENT_S2S_VPN_CONNECTION_UPDATE, eventDescription = "updating s2s vpn connection", async = true)
+    public Site2SiteVpnConnection updateVpnConnection(UpdateVpnConnectionCmd cmd) throws ResourceUnavailableException {
         Account caller = CallContext.current().getCallingAccount();
+        long id = cmd.getId();
         Site2SiteVpnConnectionVO conn = _vpnConnectionDao.findById(id);
         if (conn == null) {
             throw new InvalidParameterValueException("Fail to find site to site VPN connection " + id);
         }
 
         _accountMgr.checkAccess(caller, null, false, conn);
-        if (customId != null) {
-            conn.setUuid(customId);
+        if (cmd.getCustomId() != null) {
+            conn.setUuid(cmd.getCustomId());
         }
 
-        if (forDisplay != null) {
-            conn.setDisplay(forDisplay);
+        if (cmd.getDisplay() != null) {
+            conn.setDisplay(cmd.getDisplay());
         }
 
-        _vpnConnectionDao.update(id, conn);
+        boolean routeBased = cmd.getRouteBased() != null ? cmd.getRouteBased() : conn.isRouteBased();
+        boolean switching = routeBased != conn.isRouteBased();
+        // A policy-based connection has no MTU or selectors of its own. The UI's form sends them anyway, so they are
+        // ignored, but asking a policy-based connection that stays so for narrow selectors is refused
+        if (!routeBased && !switching && (Boolean.TRUE.equals(cmd.getNarrowTrafficSelectors()) || Boolean.TRUE.equals(cmd.getRouteGatewayCidrs()))) {
+            throw new InvalidParameterValueException("Narrow traffic selectors and gateway CIDR routes apply to route-based connections only");
+        }
+        Integer mtu = routeBased ? cmd.getMtu() : null;
+        Boolean narrow = routeBased ? cmd.getNarrowTrafficSelectors() : null;
+        Boolean routeCidrs = routeBased ? cmd.getRouteGatewayCidrs() : null;
+        validateTunnelMtu(mtu);
+        if (switching && !routeBased) {
+            if (vpnTunnelDao.listByVpnConnectionId(id).size() > 1) {
+                throw new InvalidParameterValueException("Delete the connection's other tunnels before switching it to policy-based");
+            }
+            if (!staticRouteDao.listByVpnConnectionId(id).isEmpty()) {
+                throw new InvalidParameterValueException("Delete the static routes through the connection before switching it to policy-based");
+            }
+        }
+        Vpc vpc = routeBased ? _vpcDao.findById(_vpnGatewayDao.findById(conn.getVpnGatewayId()).getVpcId()) : null;
+        if (switching && routeBased) {
+            validateRouteBasedVpc(vpc);
+            validateTunnelGatewayAddress(_customerGatewayDao.findById(conn.getCustomerGatewayId()), _vpnGatewayDao.findById(conn.getVpnGatewayId()), id, false);
+        }
+        // Turned on, or kept on through a switch, the connection's gateway CIDR lists must be routable
+        boolean routeCidrsWanted = routeCidrs != null ? routeCidrs : (!switching && conn.isRouteGatewayCidrs());
+        if (routeBased && routeCidrsWanted && (switching || !conn.isRouteGatewayCidrs())) {
+            validateGatewayCidrRoutes(vpc, conn);
+        }
+        boolean changed = switching
+                || (mtu != null && !mtu.equals(conn.getMtu()))
+                || (narrow != null && narrow != conn.isNarrowSelectors())
+                || (routeCidrs != null && routeCidrs != conn.isRouteGatewayCidrs());
+        if (routeBased && changed) {
+            validateRoutersSupportRouteBased(vpc);
+        }
+        boolean applied = conn.getState() != State.Pending;
+
+        if (switching && applied) {
+            // Takes the current type off the routers while its tunnel list still describes it
+            stopVpnConnection(id);
+            conn = _vpnConnectionDao.findById(id);
+            if (cmd.getCustomId() != null) {
+                conn.setUuid(cmd.getCustomId());
+            }
+            if (cmd.getDisplay() != null) {
+                conn.setDisplay(cmd.getDisplay());
+            }
+        }
+        if (switching) {
+            conn.setRouteBased(routeBased);
+            if (routeBased) {
+                conn.setNetworkAclId(NetworkACL.DEFAULT_DENY);
+                vpnTunnelDao.persist(new Site2SiteVpnTunnelVO(id, conn.getCustomerGatewayId(), 0, null));
+            } else {
+                conn.setNetworkAclId(null);
+                conn.setMtu(null);
+                conn.setNarrowSelectors(false);
+                conn.setRouteGatewayCidrs(false);
+                vpnTunnelDao.removeByVpnConnectionId(id);
+            }
+        }
+        if (mtu != null) {
+            conn.setMtu(mtu);
+        }
+        if (narrow != null) {
+            conn.setNarrowSelectors(narrow);
+        }
+        if (routeCidrs != null) {
+            conn.setRouteGatewayCidrs(routeCidrs);
+        }
+        _vpnConnectionDao.update(conn.getId(), conn);
+
+        if (changed && applied) {
+            if (switching) {
+                startVpnConnection(id);
+            } else {
+                reapplyVpnConnection(conn);
+            }
+        }
         return _vpnConnectionDao.findById(id);
+    }
+
+    /**
+     * Sends a started connection's configuration to the routers again, without a state change; the router applies only
+     * what differs.
+     */
+    private void reapplyVpnConnection(Site2SiteVpnConnection conn) throws ResourceUnavailableException {
+        boolean result = true;
+        for (Site2SiteVpnServiceProvider element : _s2sProviders) {
+            result = result & element.startSite2SiteVpn(conn);
+        }
+        if (!result) {
+            throw new ResourceUnavailableException("Failed to apply site-to-site VPN", Site2SiteVpnConnection.class, conn.getId());
+        }
+    }
+
+    @Override
+    public void reapplyVpnConnectionsWithAcl(long aclId) {
+        for (Site2SiteVpnConnectionVO listed : _vpnConnectionDao.listRouteBasedByNetworkAclId(aclId)) {
+            // Under the lock, so a delete in between cannot be followed by this re-send
+            Site2SiteVpnConnectionVO conn = _vpnConnectionDao.acquireInLockTable(listed.getId());
+            if (conn == null) {
+                logger.warn("Unable to lock VPN connection {} to apply its ACL list", listed);
+                continue;
+            }
+            try {
+                if (conn.getState() == State.Pending || conn.getState() == State.Removed || conn.getRemoved() != null) {
+                    continue;
+                }
+                reapplyVpnConnection(conn);
+            } catch (ResourceUnavailableException e) {
+                // A router that is down gets the ACL list when it starts
+                logger.warn("Unable to apply the ACL list to VPN connection {}: {}", conn, e.getMessage());
+            } finally {
+                _vpnConnectionDao.releaseFromLockTable(conn.getId());
+            }
+        }
+    }
+
+    private Site2SiteVpnConnectionVO getRouteBasedConnectionForTunnelChange(long vpnConnectionId) {
+        Site2SiteVpnConnectionVO conn = _vpnConnectionDao.findById(vpnConnectionId);
+        if (conn == null) {
+            throw new InvalidParameterValueException("Unable to find site to site VPN connection " + vpnConnectionId);
+        }
+        _accountMgr.checkAccess(CallContext.current().getCallingAccount(), null, false, conn);
+        if (!conn.isRouteBased()) {
+            throw new InvalidParameterValueException("Tunnels can only be managed on a route-based connection");
+        }
+        return conn;
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_S2S_VPN_CONNECTION_UPDATE, eventDescription = "adding a tunnel to s2s vpn connection", async = true)
+    public Site2SiteVpnTunnel createVpnConnectionTunnel(CreateVpnConnectionTunnelCmd cmd) throws ResourceUnavailableException {
+        Site2SiteVpnConnectionVO conn = getRouteBasedConnectionForTunnelChange(cmd.getVpnConnectionId());
+        Site2SiteCustomerGateway customerGateway = getAndValidateSite2SiteCustomerGateway(cmd.getCustomerGatewayId(), CallContext.current().getCallingAccount());
+        Site2SiteVpnGatewayVO vpnGateway = _vpnGatewayDao.findById(conn.getVpnGatewayId());
+        validateVpnConnectionOfTheRightAccount(customerGateway, vpnGateway);
+        validateTunnelGatewayAddress(customerGateway, vpnGateway, null, false);
+
+        Vpc vpc = _vpcDao.findById(vpnGateway.getVpcId());
+        String[] cidrList = customerGateway.getGuestCidrList().split(",");
+        for (String cidr : cidrList) {
+            if (NetUtils.isNetworksOverlap(vpc.getCidr(), cidr)) {
+                throw new InvalidParameterValueException(String.format("The subnets of customer gateway %s subnet %s is overlapped with VPC cidr %s!", customerGateway, cidr, vpc.getCidr()));
+            }
+        }
+        // Tunnels of one connection may lead to the same subnets: that is the failover case
+        validateRemoteCidrsDoNotOverlap(cidrList, vpnGateway.getId(), conn.getId());
+        if (listPeersOfVpnGateway(vpnGateway.getId(), null, false).size() >= _connLimit) {
+            throw new InvalidParameterValueException("There are too many VPN connections and tunnels with current VPN gateway! The limit is " + _connLimit);
+        }
+        String insideCidr = validateInsideCidr(cmd.getInsideCidr(), vpc, customerGateway, vpnGateway.getId(), null);
+        if (conn.isRouteGatewayCidrs()) {
+            validateGatewayCidrRoutes(vpc, customerGateway.getName(), customerGateway.getGuestCidrList());
+        }
+        validateRoutersSupportRouteBased(vpc);
+
+        Integer priority = cmd.getPriority();
+        if (priority == null) {
+            priority = 0;
+            for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+                priority = Math.max(priority, tunnel.getPriority() + 1);
+            }
+        } else if (priority < 0) {
+            throw new InvalidParameterValueException("The tunnel priority cannot be negative");
+        }
+
+        Site2SiteVpnTunnelVO tunnel = vpnTunnelDao.persist(new Site2SiteVpnTunnelVO(conn.getId(), customerGateway.getId(), priority, insideCidr));
+        CallContext.current().setEventDetails("Tunnel ID: " + tunnel.getUuid());
+        if (conn.getState() != State.Pending) {
+            reapplyVpnConnection(conn);
+        }
+        return tunnel;
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_S2S_VPN_CONNECTION_UPDATE, eventDescription = "updating a tunnel of s2s vpn connection", async = true)
+    public Site2SiteVpnTunnel updateVpnConnectionTunnel(UpdateVpnConnectionTunnelCmd cmd) throws ResourceUnavailableException {
+        Site2SiteVpnTunnelVO tunnel = vpnTunnelDao.findById(cmd.getId());
+        if (tunnel == null) {
+            throw new InvalidParameterValueException("Unable to find tunnel " + cmd.getId());
+        }
+        Site2SiteVpnConnectionVO conn = getRouteBasedConnectionForTunnelChange(tunnel.getVpnConnectionId());
+        if (cmd.getPriority() != null) {
+            if (cmd.getPriority() < 0) {
+                throw new InvalidParameterValueException("The tunnel priority cannot be negative");
+            }
+            tunnel.setPriority(cmd.getPriority());
+        }
+        if (cmd.getInsideCidr() != null) {
+            Site2SiteVpnGatewayVO vpnGateway = _vpnGatewayDao.findById(conn.getVpnGatewayId());
+            tunnel.setInsideCidr(validateInsideCidr(cmd.getInsideCidr(), _vpcDao.findById(vpnGateway.getVpcId()),
+                    _customerGatewayDao.findById(tunnel.getCustomerGatewayId()), vpnGateway.getId(), tunnel.getId()));
+        }
+        vpnTunnelDao.update(tunnel.getId(), tunnel);
+        if (conn.getState() != State.Pending) {
+            reapplyVpnConnection(conn);
+        }
+        return vpnTunnelDao.findById(tunnel.getId());
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_S2S_VPN_CONNECTION_UPDATE, eventDescription = "deleting a tunnel of s2s vpn connection", async = true)
+    public boolean deleteVpnConnectionTunnel(DeleteVpnConnectionTunnelCmd cmd) throws ResourceUnavailableException {
+        Site2SiteVpnTunnelVO tunnel = vpnTunnelDao.findById(cmd.getId());
+        if (tunnel == null) {
+            throw new InvalidParameterValueException("Unable to find tunnel " + cmd.getId());
+        }
+        Site2SiteVpnConnectionVO conn = getRouteBasedConnectionForTunnelChange(tunnel.getVpnConnectionId());
+        if (tunnel.getCustomerGatewayId() == conn.getCustomerGatewayId()) {
+            throw new InvalidParameterValueException("The tunnel to the connection's own customer gateway goes only with the connection");
+        }
+        boolean applied = conn.getState() != State.Pending;
+        if (applied) {
+            // The routers drop a tunnel only when told to; stopping the connection tells them for all of its tunnels
+            stopVpnConnection(conn.getId());
+        }
+        vpnTunnelDao.remove(tunnel.getId());
+        if (applied) {
+            startVpnConnection(conn.getId());
+        }
+        return true;
+    }
+
+    @Override
+    public List<? extends Site2SiteVpnTunnel> listTunnels(long vpnConnectionId) {
+        return vpnTunnelDao.listByVpnConnectionId(vpnConnectionId);
+    }
+
+    @Override
+    public Site2SiteVpnTunnel getVpnConnectionTunnel(long id) {
+        return vpnTunnelDao.findById(id);
+    }
+
+    @Override
+    public boolean replaceNetworkACLOnVpnConnection(long aclId, long vpnConnectionId) throws ResourceUnavailableException {
+        Site2SiteVpnConnectionVO conn = _vpnConnectionDao.findById(vpnConnectionId);
+        if (conn == null) {
+            throw new InvalidParameterValueException("Unable to find site to site VPN connection " + vpnConnectionId);
+        }
+        _accountMgr.checkAccess(CallContext.current().getCallingAccount(), null, false, conn);
+        if (!conn.isRouteBased()) {
+            throw new InvalidParameterValueException("An ACL list applies to route-based connections only");
+        }
+        Site2SiteVpnGatewayVO vpnGateway = _vpnGatewayDao.findById(conn.getVpnGatewayId());
+        validateVpnConnectionAcl(aclId, _vpcDao.findById(vpnGateway.getVpcId()));
+        conn.setNetworkAclId(aclId);
+        _vpnConnectionDao.update(conn.getId(), conn);
+        if (conn.getState() != State.Pending) {
+            reapplyVpnConnection(conn);
+        }
+        return true;
     }
 
     @Override

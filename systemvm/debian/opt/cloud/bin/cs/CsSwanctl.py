@@ -36,6 +36,8 @@ REKEY_MARGIN = 540
 
 IKE_VERSIONS = {'ike': 0, 'ikev1': 1, 'ikev2': 2}
 
+XFRM_UPDOWN = "/opt/cloud/bin/xfrm_updown.sh"
+
 
 def available():
     return os.path.exists("/usr/sbin/swanctl") and os.path.exists("/usr/sbin/charon-systemd")
@@ -96,8 +98,10 @@ def site2site(local_ip, obj, peers):
     """Lines of a swanctl file for one site-to-site VPN.
 
     peers holds one remote subnet list per child: one entry, or one per
-    subnet with split_connections.
+    subnet with split_connections. A route-based tunnel has one child bound
+    to its XFRM interface; peers then holds its routed CIDRs.
     """
+    route_based = obj.get('route_based', False)
     leftpeer = obj['local_public_ip']
     rightpeer = obj['peer_gateway_ip']
     name = s2s_name(rightpeer)
@@ -113,14 +117,16 @@ def site2site(local_ip, obj, peers):
         "        remote_addrs = %s" % rightpeer,
         "        proposals = %s,default" % obj['ike_policy'].replace(';', '-'),
         "        encap = %s" % CsHelper.bool_to_yn(obj.get('encap', False)),
-        "        keyingtries = 2",
+        # A route-based tunnel has no trap to bring it back: keep trying
+        "        keyingtries = %d" % (0 if route_based else 2),
         "        unique = replace",
         "        reauth_time = %ds" % max(ike_life - REKEY_MARGIN, 0),
         "        rekey_time = 0s",
         "        over_time = %ds" % REKEY_MARGIN,
         "        rand_time = %ds" % REKEY_MARGIN,
     ]
-    if obj['dpd']:
+    # A route-based tunnel always checks its peer: a dead tunnel has to give its routes to the next one
+    if obj['dpd'] or route_based:
         lines += ["        dpd_delay = 30s", "        dpd_timeout = 120s"]
     lines += [
         "        local {",
@@ -135,18 +141,32 @@ def site2site(local_ip, obj, peers):
     ]
     for idx, remote_ts in enumerate(peers):
         child = name if idx == 0 else "%s-%d" % (name, idx + 1)
+        local_ts = obj['local_guest_cidr']
+        if route_based and not obj.get('narrow_selectors'):
+            local_ts = remote_ts = "0.0.0.0/0"
         lines += [
             "            %s {" % child,
-            "                local_ts = %s" % obj['local_guest_cidr'],
+            "                local_ts = %s" % local_ts,
             "                remote_ts = %s" % remote_ts,
             "                esp_proposals = %s,default" % obj['esp_policy'].replace(';', '-'),
             "                rekey_time = %ds" % max(esp_life - REKEY_MARGIN, 0),
             "                life_time = %ds" % esp_life,
             "                rand_time = %ds" % REKEY_MARGIN,
-            "                start_action = trap",
         ]
-        if obj['dpd']:
-            lines.append("                dpd_action = restart")
+        if route_based:
+            # Routes choose the tunnel; the tunnel is kept up so a route can fail over to it
+            lines += [
+                "                if_id_in = %d" % obj['if_id'],
+                "                if_id_out = %d" % obj['if_id'],
+                "                updown = %s" % XFRM_UPDOWN,
+                "                start_action = %s" % ("none" if obj.get('passive') else "start"),
+                "                close_action = %s" % ("none" if obj.get('passive') else "start"),
+                "                dpd_action = restart",
+            ]
+        else:
+            lines.append("                start_action = trap")
+            if obj['dpd']:
+                lines.append("                dpd_action = restart")
         lines.append("            }")
     lines += ["        }", "    }", "}"]
     return lines + _secret(name, obj['ipsec_psk'], [leftpeer, rightpeer])

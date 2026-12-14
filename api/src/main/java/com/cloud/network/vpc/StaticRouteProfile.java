@@ -25,6 +25,7 @@ public class StaticRouteProfile implements StaticRoute {
     private long domainId;
     private Long gatewayId;
     private String nextHop;
+    private Long vpnConnectionId;
     private StaticRoute.State state;
     private long vpcId;
     String vlanTag;
@@ -57,6 +58,7 @@ public class StaticRouteProfile implements StaticRoute {
         state = staticRoute.getState();
         vpcId = staticRoute.getVpcId();
         gateway = staticRoute.getNextHop();
+        vpnConnectionId = staticRoute.getVpnConnectionId();
     }
 
     @Override
@@ -77,6 +79,11 @@ public class StaticRouteProfile implements StaticRoute {
     @Override
     public String getNextHop() {
         return nextHop;
+    }
+
+    @Override
+    public Long getVpnConnectionId() {
+        return vpnConnectionId;
     }
 
     @Override

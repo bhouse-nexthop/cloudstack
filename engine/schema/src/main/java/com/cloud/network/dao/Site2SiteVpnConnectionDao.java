@@ -27,6 +27,8 @@ public interface Site2SiteVpnConnectionDao extends GenericDao<Site2SiteVpnConnec
 
     List<Site2SiteVpnConnectionVO> listByVpcId(long vpcId);
 
+    List<Site2SiteVpnConnectionVO> listRouteBasedByNetworkAclId(long networkAclId);
+
     Site2SiteVpnConnectionVO findByVpnGatewayIdAndCustomerGatewayId(long vpnId, long customerId);
 
     Site2SiteVpnConnectionVO findByCustomerGatewayId(long customerId);

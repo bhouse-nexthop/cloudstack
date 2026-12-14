@@ -25,6 +25,7 @@ import org.apache.cloudstack.api.BaseAsyncCmd;
 import org.apache.cloudstack.api.BaseAsyncCreateCmd;
 import org.apache.cloudstack.api.Parameter;
 import org.apache.cloudstack.api.ServerApiException;
+import org.apache.cloudstack.api.response.NetworkACLResponse;
 import org.apache.cloudstack.api.response.Site2SiteCustomerGatewayResponse;
 import org.apache.cloudstack.api.response.Site2SiteVpnConnectionResponse;
 import org.apache.cloudstack.api.response.Site2SiteVpnGatewayResponse;
@@ -65,6 +66,28 @@ public class CreateVpnConnectionCmd extends BaseAsyncCreateCmd {
     @Parameter(name = ApiConstants.FOR_DISPLAY, type = CommandType.BOOLEAN, description = "An optional field, whether to the display the VPN to the end User or not", since = "4.4", authorized = {RoleType.Admin})
     private Boolean display;
 
+    @Parameter(name = ApiConstants.ROUTE_BASED, type = CommandType.BOOLEAN, since = "24.0.0",
+            description = "Route-based connection: each tunnel gets its own interface, traffic goes through it by route, and an ACL list filters it. Default false (policy-based)")
+    private Boolean routeBased;
+
+    @Parameter(name = ApiConstants.ACL_ID, type = CommandType.UUID, entityType = NetworkACLResponse.class, since = "24.0.0",
+            description = "ACL list applied on the tunnels of a route-based connection. Default default_deny")
+    private Long aclId;
+
+    @Parameter(name = ApiConstants.MTU, type = CommandType.INTEGER, since = "24.0.0",
+            description = "MTU of the tunnel interfaces of a route-based connection, 576-1500. TCP MSS is clamped to it. Default 1400")
+    private Integer mtu;
+
+    @Parameter(name = ApiConstants.NARROW_TRAFFIC_SELECTORS, type = CommandType.BOOLEAN, since = "24.0.0",
+            description = "Route-based only: negotiate the VPC CIDR and the routed CIDRs instead of 0.0.0.0/0, for peers that require it. Default false")
+    private Boolean narrowTrafficSelectors;
+
+    @Parameter(name = ApiConstants.ROUTE_GATEWAY_CIDRS, type = CommandType.BOOLEAN, since = "24.0.0",
+            description = "Route-based only: route the customer gateways' CIDR lists through the tunnels. Customer gateways are shared " +
+                    "between VPCs, so this is off by default and VPC static routes through the connection pick what goes to it. " +
+                    "Refused for 0.0.0.0/0 and for CIDRs that overlap the VPC or its tiers")
+    private Boolean routeGatewayCidrs;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -82,6 +105,26 @@ public class CreateVpnConnectionCmd extends BaseAsyncCreateCmd {
             return false;
         }
         return passive;
+    }
+
+    public boolean isRouteBased() {
+        return Boolean.TRUE.equals(routeBased);
+    }
+
+    public Long getAclId() {
+        return aclId;
+    }
+
+    public Integer getMtu() {
+        return mtu;
+    }
+
+    public boolean isNarrowTrafficSelectors() {
+        return Boolean.TRUE.equals(narrowTrafficSelectors);
+    }
+
+    public boolean isRouteGatewayCidrs() {
+        return Boolean.TRUE.equals(routeGatewayCidrs);
     }
 
     @Deprecated

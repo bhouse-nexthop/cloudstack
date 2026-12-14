@@ -116,6 +116,8 @@ import com.cloud.network.dao.Site2SiteCustomerGatewayDao;
 import com.cloud.network.dao.Site2SiteCustomerGatewayVO;
 import com.cloud.network.dao.Site2SiteVpnGatewayDao;
 import com.cloud.network.dao.Site2SiteVpnGatewayVO;
+import com.cloud.network.dao.Site2SiteVpnTunnelDao;
+import com.cloud.network.dao.Site2SiteVpnTunnelVO;
 import com.cloud.network.dao.VirtualRouterProviderDao;
 import com.cloud.network.dao.VpnUserDao;
 import com.cloud.network.lb.LoadBalancingRule;
@@ -135,6 +137,7 @@ import com.cloud.network.vpc.StaticRouteProfile;
 import com.cloud.network.vpc.Vpc;
 import com.cloud.network.vpc.VpcGateway;
 import com.cloud.network.vpc.VpcVO;
+import com.cloud.network.vpc.NetworkACLItemDao;
 import com.cloud.network.vpc.dao.VpcDao;
 import com.cloud.offering.NetworkOffering;
 import com.cloud.offerings.NetworkOfferingVO;
@@ -170,6 +173,10 @@ public class CommandSetupHelper {
 
     protected Logger logger = LogManager.getLogger(getClass());
 
+    @Inject
+    private Site2SiteVpnTunnelDao _s2sVpnTunnelDao;
+    @Inject
+    private NetworkACLItemDao _networkACLItemDao;
     @Inject
     private EntityManager _entityMgr;
 
@@ -1230,7 +1237,29 @@ public class CommandSetupHelper {
     }
 
     public void createSite2SiteVpnCfgCommands(final Site2SiteVpnConnection conn, final boolean isCreate, final VirtualRouter router, final Commands cmds) {
-        final Site2SiteCustomerGatewayVO gw = _s2sCustomerGatewayDao.findById(conn.getCustomerGatewayId());
+        if (!conn.isRouteBased()) {
+            createSite2SiteVpnCfgCommand(conn, _s2sCustomerGatewayDao.findById(conn.getCustomerGatewayId()), null, isCreate, router, cmds);
+            return;
+        }
+        // One command per tunnel; the router keys them by peer address
+        final List<NetworkACLTO> aclRules = new ArrayList<>();
+        if (isCreate && conn.getNetworkAclId() != null) {
+            for (final NetworkACLItem rule : _networkACLItemDao.listByACL(conn.getNetworkAclId())) {
+                if (rule.getState() != NetworkACLItem.State.Revoke) {
+                    aclRules.add(new NetworkACLTO(rule, null, rule.getTrafficType()));
+                }
+            }
+        }
+        // The rules travel with each tunnel's command: the tunnel interface has no NIC for SetNetworkACLCommand
+        final String[] rules = new SetNetworkACLCommand(aclRules, null).generateFwRules()[0];
+        for (final Site2SiteVpnTunnelVO tunnel : _s2sVpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+            final Site2SiteCustomerGatewayVO gw = _s2sCustomerGatewayDao.findByIdIncludingRemoved(tunnel.getCustomerGatewayId());
+            createSite2SiteVpnCfgCommand(conn, gw, tunnel, isCreate, router, cmds).setAclRules(rules);
+        }
+    }
+
+    private Site2SiteVpnCfgCommand createSite2SiteVpnCfgCommand(final Site2SiteVpnConnection conn, final Site2SiteCustomerGatewayVO gw, final Site2SiteVpnTunnelVO tunnel, final boolean isCreate,
+            final VirtualRouter router, final Commands cmds) {
         final Site2SiteVpnGatewayVO vpnGw = _s2sVpnGatewayDao.findById(conn.getVpnGatewayId());
         final IpAddress ip = _ipAddressDao.findById(vpnGw.getAddrId());
         final Vpc vpc = _vpcDao.findById(ip.getVpcId());
@@ -1251,12 +1280,22 @@ public class CommandSetupHelper {
 
         final Site2SiteVpnCfgCommand cmd = new Site2SiteVpnCfgCommand(isCreate, localPublicIp, localPublicGateway, localGuestCidr, peerGatewayIp, peerGuestCidrList, ikePolicy,
                 espPolicy, ipsecPsk, ikeLifetime, espLifetime, dpd, conn.isPassive(), encap, splitConnections, ikeVersion);
-        cmd.setAccessDetail(NetworkElementCommand.ROUTER_IP, _routerControlHelper.getRouterControlIp(router.getId()));
+        if (tunnel != null) {
+            cmd.setRouteBased(true);
+            cmd.setIfId(tunnel.getId());
+            cmd.setConnectionId(conn.getId());
+            cmd.setPriority(tunnel.getPriority());
+            cmd.setMtu(conn.getMtu() != null ? conn.getMtu() : Site2SiteVpnConnection.DEFAULT_TUNNEL_MTU);
+            cmd.setNarrowSelectors(conn.isNarrowSelectors());
+            cmd.setRouteGatewayCidrs(conn.isRouteGatewayCidrs());
+            cmd.setInsideCidr(tunnel.getInsideCidr());
+        }
         cmd.setAccessDetail(NetworkElementCommand.ROUTER_IP, _routerControlHelper.getRouterControlIp(router.getId()));
         cmd.setAccessDetail(NetworkElementCommand.ROUTER_NAME, router.getInstanceName());
         final DataCenterVO dcVo = _dcDao.findById(router.getDataCenterId());
         cmd.setAccessDetail(NetworkElementCommand.ZONE_NETWORK_TYPE, dcVo.getNetworkType().toString());
         cmds.addCommand("applyS2SVpn", cmd);
+        return cmd;
     }
 
     public void createVpcAssociatePrivateIPCommands(final VirtualRouter router, final List<PrivateIpAddress> ips, final Commands cmds, final boolean add) {

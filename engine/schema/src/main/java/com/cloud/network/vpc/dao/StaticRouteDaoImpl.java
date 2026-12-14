@@ -49,6 +49,7 @@ public class StaticRouteDaoImpl extends GenericDaoBase<StaticRouteVO, Long> impl
 
         AllFieldsSearch = createSearchBuilder();
         AllFieldsSearch.and("gatewayId", AllFieldsSearch.entity().getVpcGatewayId(), Op.EQ);
+        AllFieldsSearch.and("vpnConnectionId", AllFieldsSearch.entity().getVpnConnectionId(), Op.EQ);
         AllFieldsSearch.and("vpcId", AllFieldsSearch.entity().getVpcId(), Op.EQ);
         AllFieldsSearch.and("state", AllFieldsSearch.entity().getState(), Op.EQ);
         AllFieldsSearch.and("id", AllFieldsSearch.entity().getId(), Op.EQ);
@@ -89,6 +90,13 @@ public class StaticRouteDaoImpl extends GenericDaoBase<StaticRouteVO, Long> impl
     public List<StaticRouteVO> listByVpcId(long vpcId) {
         SearchCriteria<StaticRouteVO> sc = AllFieldsSearch.create();
         sc.setParameters("vpcId", vpcId);
+        return listBy(sc);
+    }
+
+    @Override
+    public List<StaticRouteVO> listByVpnConnectionId(long vpnConnectionId) {
+        SearchCriteria<StaticRouteVO> sc = AllFieldsSearch.create();
+        sc.setParameters("vpnConnectionId", vpnConnectionId);
         return listBy(sc);
     }
 

@@ -167,6 +167,7 @@ import org.apache.cloudstack.api.response.SharedFSResponse;
 import org.apache.cloudstack.api.response.Site2SiteCustomerGatewayResponse;
 import org.apache.cloudstack.api.response.Site2SiteVpnConnectionResponse;
 import org.apache.cloudstack.api.response.Site2SiteVpnGatewayResponse;
+import org.apache.cloudstack.api.response.Site2SiteVpnTunnelResponse;
 import org.apache.cloudstack.api.response.SnapshotPolicyResponse;
 import org.apache.cloudstack.api.response.SnapshotResponse;
 import org.apache.cloudstack.api.response.SnapshotScheduleResponse;
@@ -342,6 +343,7 @@ import com.cloud.network.RouterHealthCheckResult;
 import com.cloud.network.Site2SiteCustomerGateway;
 import com.cloud.network.Site2SiteVpnConnection;
 import com.cloud.network.Site2SiteVpnGateway;
+import com.cloud.network.Site2SiteVpnTunnel;
 import com.cloud.network.VirtualRouterProvider;
 import com.cloud.network.VpnUser;
 import com.cloud.network.VpnUserVO;
@@ -385,6 +387,7 @@ import com.cloud.network.vpc.VpcOffering;
 import com.cloud.network.vpc.VpcVO;
 import com.cloud.network.vpc.dao.VpcOfferingDao;
 import com.cloud.network.vpn.Site2SiteVpnManager;
+import com.cloud.network.vpn.Site2SiteVpnService;
 import com.cloud.offering.DiskOffering;
 import com.cloud.offering.NetworkOffering;
 import com.cloud.offering.NetworkOffering.Detail;
@@ -472,6 +475,8 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
     protected Logger logger = LogManager.getLogger(ApiResponseHelper.class);
     private static final DecimalFormat s_percentFormat = new DecimalFormat("##.##");
 
+    @Inject
+    private Site2SiteVpnService _s2sVpnService;
     @Inject
     private FirewallRuleDetailsDao firewallRuleDetailsDao;
     @Inject
@@ -3972,6 +3977,12 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
                 response.setVpcGatewayIp(vpcGateway.getIp4Address());
             }
         }
+        if (result.getVpnConnectionId() != null) {
+            Site2SiteVpnConnection vpnConnection = _entityMgr.findByIdIncludingRemoved(Site2SiteVpnConnection.class, result.getVpnConnectionId());
+            if (vpnConnection != null) {
+                response.setVpnConnectionId(vpnConnection.getUuid());
+            }
+        }
         if (result.getNextHop() != null) {
             response.setNextHop(result.getNextHop());
         }
@@ -4054,6 +4065,45 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         return response;
     }
 
+    private void setSite2SiteVpnRouteBasedResponse(Site2SiteVpnConnectionResponse response, Site2SiteVpnConnection result) {
+        if (result.getNetworkAclId() != null) {
+            NetworkACL acl = _entityMgr.findById(NetworkACL.class, result.getNetworkAclId());
+            if (acl != null) {
+                response.setAclId(acl.getUuid());
+                response.setAclName(acl.getName());
+            }
+        }
+        response.setMtu(result.getMtu() != null ? result.getMtu() : Site2SiteVpnConnection.DEFAULT_TUNNEL_MTU);
+        response.setNarrowTrafficSelectors(result.isNarrowSelectors());
+        response.setRouteGatewayCidrs(result.isRouteGatewayCidrs());
+        List<Site2SiteVpnTunnelResponse> tunnels = new ArrayList<>();
+        for (Site2SiteVpnTunnel tunnel : _s2sVpnService.listTunnels(result.getId())) {
+            Site2SiteVpnTunnelResponse tunnelResponse = new Site2SiteVpnTunnelResponse();
+            tunnelResponse.setId(tunnel.getUuid());
+            tunnelResponse.setVpnConnectionId(result.getUuid());
+            Site2SiteCustomerGateway customerGateway = ApiDBUtils.findCustomerGatewayById(tunnel.getCustomerGatewayId());
+            if (customerGateway != null) {
+                tunnelResponse.setCustomerGatewayId(customerGateway.getUuid());
+                tunnelResponse.setGatewayIp(customerGateway.getGatewayIp());
+                tunnelResponse.setCidrList(customerGateway.getGuestCidrList());
+            }
+            tunnelResponse.setPriority(tunnel.getPriority());
+            tunnelResponse.setInsideCidr(tunnel.getInsideCidr());
+            tunnelResponse.setInterfaceName(tunnel.getInterfaceName());
+            tunnelResponse.setState(tunnel.getState());
+            tunnelResponse.setEstablished(tunnel.getEstablished());
+            tunnelResponse.setLastRekey(tunnel.getLastRekey());
+            tunnelResponse.setBytesIn(tunnel.getBytesIn());
+            tunnelResponse.setBytesOut(tunnel.getBytesOut());
+            tunnelResponse.setPacketsIn(tunnel.getPacketsIn());
+            tunnelResponse.setPacketsOut(tunnel.getPacketsOut());
+            tunnelResponse.setLastError(tunnel.getLastError());
+            tunnelResponse.setStatusUpdated(tunnel.getStatusUpdated());
+            tunnels.add(tunnelResponse);
+        }
+        response.setTunnels(tunnels);
+    }
+
     @Override
     public Site2SiteVpnConnectionResponse createSite2SiteVpnConnectionResponse(Site2SiteVpnConnection result) {
         Site2SiteVpnConnectionResponse response = new Site2SiteVpnConnectionResponse();
@@ -4068,7 +4118,16 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
                 long ipId = vpnGateway.getAddrId();
                 IPAddressVO ipObj = ApiDBUtils.findIpAddressById(ipId);
                 response.setIp(ipObj.getAddress().addr());
+                Vpc vpc = ApiDBUtils.findVpcById(vpnGateway.getVpcId());
+                if (vpc != null) {
+                    response.setVpcId(vpc.getUuid());
+                }
             }
+        }
+
+        response.setRouteBased(result.isRouteBased());
+        if (result.isRouteBased()) {
+            setSite2SiteVpnRouteBasedResponse(response, result);
         }
 
         Long customerGatewayId = result.getCustomerGatewayId();

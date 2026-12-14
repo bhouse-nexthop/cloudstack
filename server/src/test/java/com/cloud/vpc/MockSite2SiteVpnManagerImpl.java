@@ -21,12 +21,17 @@ import com.cloud.exception.ResourceUnavailableException;
 import com.cloud.network.Site2SiteCustomerGateway;
 import com.cloud.network.Site2SiteVpnConnection;
 import com.cloud.network.Site2SiteVpnGateway;
+import com.cloud.network.Site2SiteVpnTunnel;
 import com.cloud.network.dao.Site2SiteVpnConnectionVO;
 import com.cloud.network.vpn.Site2SiteVpnManager;
 import com.cloud.utils.Pair;
 import com.cloud.utils.component.ManagerBase;
 import com.cloud.vm.DomainRouterVO;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionTunnelCmd;
+import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionTunnelCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionTunnelCmd;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnCustomerGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionCmd;
@@ -265,9 +270,42 @@ public class MockSite2SiteVpnManagerImpl extends ManagerBase implements Site2Sit
     }
 
     @Override
-    public Site2SiteVpnConnection updateVpnConnection(long id, String customId, Boolean forDisplay) {
-        // TODO Auto-generated method stub
+    public Site2SiteVpnConnection updateVpnConnection(UpdateVpnConnectionCmd cmd) {
         return null;
+    }
+
+    @Override
+    public Site2SiteVpnTunnel createVpnConnectionTunnel(CreateVpnConnectionTunnelCmd cmd) {
+        return null;
+    }
+
+    @Override
+    public Site2SiteVpnTunnel updateVpnConnectionTunnel(UpdateVpnConnectionTunnelCmd cmd) {
+        return null;
+    }
+
+    @Override
+    public boolean deleteVpnConnectionTunnel(DeleteVpnConnectionTunnelCmd cmd) {
+        return false;
+    }
+
+    @Override
+    public List<? extends Site2SiteVpnTunnel> listTunnels(long vpnConnectionId) {
+        return null;
+    }
+
+    @Override
+    public Site2SiteVpnTunnel getVpnConnectionTunnel(long id) {
+        return null;
+    }
+
+    @Override
+    public boolean replaceNetworkACLOnVpnConnection(long aclId, long vpnConnectionId) {
+        return false;
+    }
+
+    @Override
+    public void reapplyVpnConnectionsWithAcl(long aclId) {
     }
 
     @Override

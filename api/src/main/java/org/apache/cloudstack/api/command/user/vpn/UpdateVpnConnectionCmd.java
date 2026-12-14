@@ -19,12 +19,17 @@ package org.apache.cloudstack.api.command.user.vpn;
 import org.apache.cloudstack.acl.RoleType;
 import org.apache.cloudstack.api.APICommand;
 import org.apache.cloudstack.api.ApiConstants;
+import org.apache.cloudstack.api.ApiErrorCode;
+import org.apache.cloudstack.api.BaseAsyncCmd;
 import org.apache.cloudstack.api.BaseAsyncCustomIdCmd;
 import org.apache.cloudstack.api.Parameter;
+import org.apache.cloudstack.api.ServerApiException;
 import org.apache.cloudstack.api.response.Site2SiteVpnConnectionResponse;
 
 import com.cloud.event.EventTypes;
+import com.cloud.exception.ResourceUnavailableException;
 import com.cloud.network.Site2SiteVpnConnection;
+import com.cloud.network.Site2SiteVpnGateway;
 import com.cloud.user.Account;
 
 @APICommand(name = "updateVpnConnection", description = "Updates site to site VPN connection", responseObject = Site2SiteVpnConnectionResponse.class, since = "4.4",
@@ -41,6 +46,23 @@ public class UpdateVpnConnectionCmd extends BaseAsyncCustomIdCmd {
     @Parameter(name = ApiConstants.FOR_DISPLAY, type = CommandType.BOOLEAN, description = "An optional field, whether to the display the VPN to the end User or not", since = "4.4", authorized = {RoleType.Admin})
     private Boolean display;
 
+    @Parameter(name = ApiConstants.ROUTE_BASED, type = CommandType.BOOLEAN, since = "24.0.0",
+            description = "Switch the connection between route-based and policy-based. The tunnels go down and come back with the new type; the peer must be reconfigured to match")
+    private Boolean routeBased;
+
+    @Parameter(name = ApiConstants.MTU, type = CommandType.INTEGER, since = "24.0.0",
+            description = "MTU of the tunnel interfaces of a route-based connection, 576-1500. TCP MSS is clamped to it")
+    private Integer mtu;
+
+    @Parameter(name = ApiConstants.NARROW_TRAFFIC_SELECTORS, type = CommandType.BOOLEAN, since = "24.0.0",
+            description = "Route-based only: negotiate the VPC CIDR and the routed CIDRs instead of 0.0.0.0/0")
+    private Boolean narrowTrafficSelectors;
+
+    @Parameter(name = ApiConstants.ROUTE_GATEWAY_CIDRS, type = CommandType.BOOLEAN, since = "24.0.0",
+            description = "Route-based only: route the customer gateways' CIDR lists through the tunnels. " +
+                    "Refused for 0.0.0.0/0 and for CIDRs that overlap the VPC or its tiers")
+    private Boolean routeGatewayCidrs;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -50,6 +72,22 @@ public class UpdateVpnConnectionCmd extends BaseAsyncCustomIdCmd {
 
     public Boolean getDisplay() {
         return display;
+    }
+
+    public Boolean getRouteBased() {
+        return routeBased;
+    }
+
+    public Integer getMtu() {
+        return mtu;
+    }
+
+    public Boolean getNarrowTrafficSelectors() {
+        return narrowTrafficSelectors;
+    }
+
+    public Boolean getRouteGatewayCidrs() {
+        return routeGatewayCidrs;
     }
     /////////////////////////////////////////////////////
     /////////////// API Implementation///////////////////
@@ -76,10 +114,30 @@ public class UpdateVpnConnectionCmd extends BaseAsyncCustomIdCmd {
 
     @Override
     public void execute() {
-        Site2SiteVpnConnection result = _s2sVpnService.updateVpnConnection(id, this.getCustomId(), getDisplay());
-        Site2SiteVpnConnectionResponse response = _responseGenerator.createSite2SiteVpnConnectionResponse(result);
-        response.setResponseName(getCommandName());
-        setResponseObject(response);
+        try {
+            Site2SiteVpnConnection result = _s2sVpnService.updateVpnConnection(this);
+            Site2SiteVpnConnectionResponse response = _responseGenerator.createSite2SiteVpnConnectionResponse(result);
+            response.setResponseName(getCommandName());
+            setResponseObject(response);
+        } catch (ResourceUnavailableException ex) {
+            logger.warn("Exception: ", ex);
+            throw new ServerApiException(ApiErrorCode.RESOURCE_UNAVAILABLE_ERROR, ex.getMessage());
+        }
+    }
+
+    @Override
+    public String getSyncObjType() {
+        return BaseAsyncCmd.vpcSyncObject;
+    }
+
+    @Override
+    public Long getSyncObjId() {
+        Site2SiteVpnConnection conn = _entityMgr.findById(Site2SiteVpnConnection.class, getId());
+        if (conn == null) {
+            return null;
+        }
+        Site2SiteVpnGateway vpnGw = _s2sVpnService.getVpnGateway(conn.getVpnGatewayId());
+        return vpnGw != null ? vpnGw.getVpcId() : null;
     }
 
     @Override

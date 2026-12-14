@@ -66,6 +66,7 @@ import com.cloud.service.dao.ServiceOfferingDao;
 import com.cloud.storage.Storage;
 import com.cloud.storage.dao.GuestOSDao;
 import com.cloud.storage.dao.VMTemplateDao;
+import com.cloud.network.dao.Site2SiteVpnTunnelVO;
 import com.cloud.storage.dao.VolumeDao;
 import com.cloud.user.dao.UserDao;
 import com.cloud.user.dao.UserStatisticsDao;
@@ -414,5 +415,42 @@ public class VirtualNetworkApplianceManagerImplTest {
         virtualNetworkApplianceManagerImpl.updateWithLbRuleSslCertificates(loadBalancingData, loadBalancer, sourceIp);
 
         Assert.assertEquals(",sslcert=1_2_3_4-443.pem",  loadBalancingData.toString());
+    }
+
+    @Test
+    public void applyTunnelStatusParsesTheRouterFields() {
+        Site2SiteVpnTunnelVO tunnel = new Site2SiteVpnTunnelVO(1L, 2L, 0, "192.168.255.0/30");
+        Date now = new Date();
+        VirtualNetworkApplianceManagerImpl.applyTunnelStatus(tunnel, true,
+                "IPsec SA found;Site-to-site VPN have connected;established=1700000000;rekey=1700000600;bytesin=10;bytesout=20;"
+                        + "packetsin=1;packetsout=2;error=none", now);
+        assertEquals("Connected", tunnel.getState());
+        assertEquals(new Date(1700000000000L), tunnel.getEstablished());
+        assertEquals(new Date(1700000600000L), tunnel.getLastRekey());
+        assertEquals(10L, (long) tunnel.getBytesIn());
+        assertEquals(20L, (long) tunnel.getBytesOut());
+        assertEquals(2L, (long) tunnel.getPacketsOut());
+        Assert.assertNull(tunnel.getLastError());
+        assertEquals(now, tunnel.getStatusUpdated());
+    }
+
+    @Test
+    public void applyTunnelStatusKeepsCountersAndRecordsTheError() {
+        Site2SiteVpnTunnelVO tunnel = new Site2SiteVpnTunnelVO(1L, 2L, 0, "192.168.255.0/30");
+        tunnel.setBytesIn(5L);
+        tunnel.setEstablished(new Date());
+        VirtualNetworkApplianceManagerImpl.applyTunnelStatus(tunnel, false,
+                "IPsec SA not found;Site-to-site VPN have not connected;bytesin=bogus;error=AUTHENTICATION_FAILED", new Date());
+        assertEquals("Disconnected", tunnel.getState());
+        Assert.assertNull(tunnel.getEstablished());
+        assertEquals(5L, (long) tunnel.getBytesIn());
+        assertEquals("AUTHENTICATION_FAILED", tunnel.getLastError());
+    }
+
+    @Test
+    public void applyTunnelStatusTakesTheRoutersStateWhenDown() {
+        Site2SiteVpnTunnelVO tunnel = new Site2SiteVpnTunnelVO(1L, 2L, 0, "192.168.255.0/30");
+        VirtualNetworkApplianceManagerImpl.applyTunnelStatus(tunnel, false, "IPsec SA not found;state=Error;error=needs swanctl", new Date());
+        assertEquals("Error", tunnel.getState());
     }
 }

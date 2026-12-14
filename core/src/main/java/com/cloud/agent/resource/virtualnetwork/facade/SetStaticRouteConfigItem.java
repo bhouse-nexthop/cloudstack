@@ -46,7 +46,9 @@ public class SetStaticRouteConfigItem extends AbstractConfigItemFacade {
             final String cidrSize = cidr.split("\\/")[1];
             final boolean keep = profile.getState() == com.cloud.network.vpc.StaticRoute.State.Active || profile.getState() == com.cloud.network.vpc.StaticRoute.State.Add;
 
-            routes.add(new StaticRoute(!keep, profile.getIp4Address(), profile.getGateway(), subnet + "/" + cidrSize));
+            final StaticRoute route = new StaticRoute(!keep, profile.getIp4Address(), profile.getGateway(), subnet + "/" + cidrSize);
+            route.setVpnConnectionId(profile.getVpnConnectionId());
+            routes.add(route);
         }
 
         return generateConfigItems(new StaticRoutes(routes));

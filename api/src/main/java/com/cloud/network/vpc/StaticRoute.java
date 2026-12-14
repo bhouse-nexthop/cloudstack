@@ -37,6 +37,9 @@ public interface StaticRoute extends ControlledEntity, Identity, InternalIdentit
 
     String getNextHop();
 
+    /** The route-based VPN connection the route goes through, or null. */
+    Long getVpnConnectionId();
+
     /**
      * @return
      */

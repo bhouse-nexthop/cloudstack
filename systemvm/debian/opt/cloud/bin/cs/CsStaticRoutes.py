@@ -35,6 +35,9 @@ class CsStaticRoutes(CsDataBag):
 
 
     def __update(self, route):
+        if route.get('vpn_connection_id'):
+            # Routes through a route-based VPN follow its tunnels' state: CsXfrm
+            return
         network = route['network']
         gateway = route['gateway']
 
