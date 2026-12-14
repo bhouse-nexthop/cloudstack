@@ -38,6 +38,7 @@ import cs_remoteaccessvpn
 import cs_vpnusers
 import cs_staticroutes
 import cs_bgppeers
+import cs_privatebgppeers
 
 
 class DataBag:
@@ -135,6 +136,8 @@ class updateDataBag:
             dbag = self.process_staticroutes(self.db.getDataBag())
         elif self.qFile.type == 'bgppeers':
             dbag = self.process_bgppeers(self.db.getDataBag())
+        elif self.qFile.type == 'privatebgppeers':
+            dbag = cs_privatebgppeers.merge(self.db.getDataBag(), self.qFile.data)
         elif self.qFile.type == 'ipaliases':
             self.db.setKey('ips')
             self.db.load()

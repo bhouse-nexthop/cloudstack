@@ -3789,6 +3789,12 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
 
         setResponseAssociatedNetworkInformation(response, result.getNetworkId());
 
+        if (result.getBgpPeerAsn() != null) {
+            response.setPeerAsn(result.getBgpPeerAsn());
+            response.setBfd(result.isBgpBfd());
+            response.setBgpAcceptCidrList(result.getBgpAcceptCidrs());
+        }
+
         response.setObjectName("privategateway");
 
         return response;
@@ -4076,6 +4082,7 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         response.setMtu(result.getMtu() != null ? result.getMtu() : Site2SiteVpnConnection.DEFAULT_TUNNEL_MTU);
         response.setNarrowTrafficSelectors(result.isNarrowSelectors());
         response.setRouteGatewayCidrs(result.isRouteGatewayCidrs());
+        response.setBgpAcceptCidrList(result.getBgpAcceptCidrs());
         List<Site2SiteVpnTunnelResponse> tunnels = new ArrayList<>();
         for (Site2SiteVpnTunnel tunnel : _s2sVpnService.listTunnels(result.getId())) {
             Site2SiteVpnTunnelResponse tunnelResponse = new Site2SiteVpnTunnelResponse();
@@ -4090,6 +4097,12 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
             tunnelResponse.setPriority(tunnel.getPriority());
             tunnelResponse.setInsideCidr(tunnel.getInsideCidr());
             tunnelResponse.setInterfaceName(tunnel.getInterfaceName());
+            if (tunnel.getPeerAsn() != null) {
+                tunnelResponse.setPeerAsn(tunnel.getPeerAsn());
+                tunnelResponse.setBfd(tunnel.isBfd());
+                tunnelResponse.setBgpState(tunnel.getBgpState());
+                tunnelResponse.setBgpPrefixes(tunnel.getBgpPrefixes());
+            }
             tunnelResponse.setState(tunnel.getState());
             tunnelResponse.setEstablished(tunnel.getEstablished());
             tunnelResponse.setLastRekey(tunnel.getLastRekey());

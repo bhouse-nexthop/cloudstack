@@ -24,6 +24,7 @@ import com.cloud.network.Site2SiteVpnGateway;
 import com.cloud.network.Site2SiteVpnTunnel;
 import com.cloud.network.dao.Site2SiteVpnConnectionVO;
 import com.cloud.network.vpn.Site2SiteVpnManager;
+import com.cloud.network.vpc.Vpc;
 import com.cloud.utils.Pair;
 import com.cloud.utils.component.ManagerBase;
 import com.cloud.vm.DomainRouterVO;
@@ -326,4 +327,8 @@ public class MockSite2SiteVpnManagerImpl extends ManagerBase implements Site2Sit
         return new HashSet<>();
     }
 
+
+    @Override
+    public void validateRoutersSupport(Vpc vpc, String capability, String need) {
+    }
 }

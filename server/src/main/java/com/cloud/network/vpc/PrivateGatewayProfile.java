@@ -112,6 +112,21 @@ public class PrivateGatewayProfile implements PrivateGateway {
     }
 
     @Override
+    public Long getBgpPeerAsn() {
+        return vpcGateway.getBgpPeerAsn();
+    }
+
+    @Override
+    public boolean isBgpBfd() {
+        return vpcGateway.isBgpBfd();
+    }
+
+    @Override
+    public String getBgpAcceptCidrs() {
+        return vpcGateway.getBgpAcceptCidrs();
+    }
+
+    @Override
     public Class<?> getEntityType() {
         return VpcGateway.class;
     }

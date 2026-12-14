@@ -34,6 +34,7 @@ import org.apache.cloudstack.engine.orchestration.service.NetworkOrchestrationSe
 import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
 import org.apache.cloudstack.network.BgpPeer;
 import org.apache.cloudstack.network.BgpPeerTO;
+import org.apache.cloudstack.network.PrivateBgpPeerTO;
 import org.apache.cloudstack.network.dao.BgpPeerDetailsDao;
 import org.apache.cloudstack.resourcedetail.FirewallRuleDetailVO;
 import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
@@ -57,6 +58,7 @@ import com.cloud.agent.api.routing.NetworkElementCommand;
 import com.cloud.agent.api.routing.RemoteAccessVpnCfgCommand;
 import com.cloud.agent.api.routing.SavePasswordCommand;
 import com.cloud.agent.api.routing.SetBgpPeersCommand;
+import com.cloud.agent.api.routing.SetPrivateBgpPeersCommand;
 import com.cloud.agent.api.routing.SetFirewallRulesCommand;
 import com.cloud.agent.api.routing.SetIpv6FirewallRulesCommand;
 import com.cloud.agent.api.routing.SetNetworkACLCommand;
@@ -114,6 +116,8 @@ import com.cloud.network.dao.NetworkDetailsDao;
 import com.cloud.network.dao.NetworkVO;
 import com.cloud.network.dao.Site2SiteCustomerGatewayDao;
 import com.cloud.network.dao.Site2SiteCustomerGatewayVO;
+import com.cloud.network.dao.Site2SiteVpnConnectionDao;
+import com.cloud.network.dao.Site2SiteVpnConnectionVO;
 import com.cloud.network.dao.Site2SiteVpnGatewayDao;
 import com.cloud.network.dao.Site2SiteVpnGatewayVO;
 import com.cloud.network.dao.Site2SiteVpnTunnelDao;
@@ -136,6 +140,9 @@ import com.cloud.network.vpc.PrivateIpAddress;
 import com.cloud.network.vpc.StaticRouteProfile;
 import com.cloud.network.vpc.Vpc;
 import com.cloud.network.vpc.VpcGateway;
+import com.cloud.network.vpc.VpcGatewayVO;
+import com.cloud.network.vpc.VpcManager;
+import com.cloud.network.vpc.dao.VpcGatewayDao;
 import com.cloud.network.vpc.VpcVO;
 import com.cloud.network.vpc.NetworkACLItemDao;
 import com.cloud.network.vpc.dao.VpcDao;
@@ -175,6 +182,10 @@ public class CommandSetupHelper {
 
     @Inject
     private Site2SiteVpnTunnelDao _s2sVpnTunnelDao;
+    @Inject
+    private Site2SiteVpnConnectionDao _s2sVpnConnectionDao;
+    @Inject
+    private VpcGatewayDao _vpcGatewayDao;
     @Inject
     private NetworkACLItemDao _networkACLItemDao;
     @Inject
@@ -1635,6 +1646,71 @@ public class CommandSetupHelper {
         command.setAccessDetail(NetworkElementCommand.ROUTER_IP, _routerControlHelper.getRouterControlIp(router.getId()));
         command.setAccessDetail(NetworkElementCommand.ROUTER_NAME, router.getInstanceName());
         cmds.addCommand("handleCksIso", command);
+    }
+
+    /**
+     * The BGP neighbors on the private uplinks of the router's VPC: route-based VPN tunnels with a peer AS number,
+     * and private gateways with one. Empty when the VPC has none, or no AS number.
+     */
+    public List<PrivateBgpPeerTO> listPrivateBgpPeers(final long vpcId) {
+        final List<PrivateBgpPeerTO> peers = new ArrayList<>();
+        final Site2SiteVpnGatewayVO vpnGateway = _s2sVpnGatewayDao.findByVpcId(vpcId);
+        if (vpnGateway != null) {
+            for (final Site2SiteVpnConnectionVO conn : _s2sVpnConnectionDao.listByVpnGatewayId(vpnGateway.getId())) {
+                if (!conn.isRouteBased() || conn.getState() == Site2SiteVpnConnection.State.Removed) {
+                    continue;
+                }
+                for (final Site2SiteVpnTunnelVO tunnel : _s2sVpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+                    if (tunnel.getPeerAsn() == null || tunnel.getInsideCidr() == null) {
+                        continue;
+                    }
+                    final String[] inside = tunnelInsideAddresses(tunnel.getInsideCidr());
+                    final PrivateBgpPeerTO peer = new PrivateBgpPeerTO("vpn-" + tunnel.getId(), tunnel.getInterfaceName(), inside[0], inside[1], tunnel.getPeerAsn(),
+                            tunnel.getBgpPassword(), tunnel.isBfd(), splitCidrs(conn.getBgpAcceptCidrs()));
+                    peer.setPriority(tunnel.getPriority());
+                    peers.add(peer);
+                }
+            }
+        }
+        for (final VpcGatewayVO gateway : _vpcGatewayDao.listByVpcIdAndType(vpcId, VpcGateway.Type.Private)) {
+            if (gateway.getBgpPeerAsn() == null || gateway.getState() != VpcGateway.State.Ready) {
+                continue;
+            }
+            peers.add(new PrivateBgpPeerTO("pg-" + gateway.getId(), null, gateway.getIp4Address(), gateway.getGateway(), gateway.getBgpPeerAsn(),
+                    gateway.getBgpPassword(), gateway.isBgpBfd(), splitCidrs(gateway.getBgpAcceptCidrs())));
+        }
+        return peers;
+    }
+
+    /**
+     * The VPC side and the peer side of a tunnel's inside /30 or /31.
+     */
+    public static String[] tunnelInsideAddresses(final String insideCidr) {
+        final String[] parts = insideCidr.split("/");
+        final long network = NetUtils.ip2Long(NetUtils.getCidrSubNet(insideCidr));
+        final long local = "31".equals(parts[1]) ? network : network + 1;
+        return new String[] {NetUtils.long2Ip(local), NetUtils.long2Ip(local + 1)};
+    }
+
+    private static List<String> splitCidrs(final String cidrs) {
+        final List<String> list = new ArrayList<>();
+        if (cidrs != null) {
+            for (final String cidr : cidrs.split(",")) {
+                if (!cidr.isBlank()) {
+                    list.add(cidr.trim());
+                }
+            }
+        }
+        return list;
+    }
+
+    public void createPrivateBgpPeersCommand(final VirtualRouter router, final List<PrivateBgpPeerTO> peers, final Commands cmds) {
+        final ASNumberVO asNumber = asNumberDao.findByZoneAndVpcId(router.getDataCenterId(), router.getVpcId());
+        final SetPrivateBgpPeersCommand cmd = new SetPrivateBgpPeersCommand(asNumber != null ? asNumber.getAsNumber() : null,
+                VpcManager.VpcPrivateBgpMaxPrefixes.valueIn(router.getDataCenterId()), asNumber != null ? peers : new ArrayList<>());
+        cmd.setAccessDetail(NetworkElementCommand.ROUTER_IP, _routerControlHelper.getRouterControlIp(router.getId()));
+        cmd.setAccessDetail(NetworkElementCommand.ROUTER_NAME, router.getInstanceName());
+        cmds.addCommand("privateBgpPeersCommand", cmd);
     }
 
     public void createBgpPeersCommands(final List<? extends BgpPeer> bgpPeers, final VirtualRouter router, final Commands cmds, final Network network) {

@@ -18,16 +18,26 @@
 # under the License.
 
 import logging
+import os
+import subprocess
 from . import CsHelper
+from . import CsPrivateBgp
 from .CsDatabag import CsDataBag
 from .CsFile import CsFile
 
 FRR_DIR = "/etc/frr/"
 FRR_DAEMONS = "/etc/frr/daemons"
 FRR_CONFIG = "/etc/frr/frr.conf"
+FRR_RELOAD = "/usr/lib/frr/frr-reload.py"
 
 
 class CsBgpPeers(CsDataBag):
+
+    # The peers on the VPC's private uplinks (CsPrivateBgp), in the same BGP instance
+    private = []
+    private_asn = None
+    private_limit = 1000
+    tiers = []
 
     def process(self):
         logging.info("Processing CsBgpPeers file ==> %s" % self.dbag)
@@ -43,11 +53,26 @@ class CsBgpPeers(CsDataBag):
                 continue
             self._process_dbag_item(self.dbag[item])
 
+        self.private = CsPrivateBgp.peers() if self.config.is_vpc() else []
+        if self.private:
+            self.private_asn = CsPrivateBgp.local_asn()
+            self.private_limit = CsPrivateBgp.max_prefixes()
+            self.tiers = CsPrivateBgp.tier_cidrs()
+            self.peers.setdefault(self.private_asn, {'ip4_peers': [], 'ip6_peers': []})
+            if not self.public_ip:
+                # A VPC with only private gateways has no source NAT address
+                self.public_ip = CsPrivateBgp.router_id(self.private)
+            public_peers = [p.get('ip4_address') for a in self.peers.values() for p in a['ip4_peers']]
+            inside, covering = CsPrivateBgp.protected_networks(self.cl.get_vpccidr(), public_peers=public_peers)
+            self.private_deny = CsPrivateBgp.deny_lines(inside, covering)
+
         restart_frr = False
 
         CsHelper.mkdir(FRR_DIR, 0o755, False)
         self.frr_daemon = CsFile(FRR_DAEMONS)
         self.frr_daemon.replaceIfFound("bgpd=no", "bgpd=yes")
+        if any(p.get('bfd') for p in self.private):
+            self.frr_daemon.replaceIfFound("bfdd=no", "bfdd=yes")
         if self.frr_daemon.commit():
             restart_frr = True
 
@@ -58,12 +83,27 @@ class CsBgpPeers(CsDataBag):
         self._process_peers()
         self._route_map_set()
         self._post_set()
-        if self.frr_conf.commit():
-            restart_frr = True
+        changed = self.frr_conf.commit()
+        if self.private:
+            # It holds the session passwords
+            os.chmod(FRR_CONFIG, 0o640)
+            CsHelper.execute("chown frr:frr %s" % FRR_CONFIG)
 
-        if restart_frr:
+        if restart_frr or (changed and not self._reload()):
             CsHelper.execute("systemctl enable frr")
             CsHelper.execute("systemctl restart frr")
+
+    @staticmethod
+    def _reload():
+        """ Apply a changed frr.conf to a running FRR without dropping the sessions it does not touch """
+        if not os.path.exists(FRR_RELOAD) or subprocess.run(["systemctl", "is-active", "--quiet", "frr"]).returncode != 0:
+            return False
+        result = subprocess.run(["timeout", "60", "python3", FRR_RELOAD, "--reload", FRR_CONFIG],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if result.returncode != 0:
+            logging.error("frr-reload failed (%d), restarting FRR: %s", result.returncode, result.stdout[-2000:])
+            return False
+        return True
 
     def _process_dbag_item(self, item):
         as_number = item['network_as_number']
@@ -102,6 +142,9 @@ class CsBgpPeers(CsDataBag):
         for seq, ip6_cidr in enumerate(sorted(ip6_cidrs), start=1):
             self.frr_conf.add("ipv6 prefix-list local-v6 seq {} permit {}".format(seq, ip6_cidr))
 
+        if self.private:
+            for line in self.private_deny + CsPrivateBgp.prefix_list_lines(self.private, self.tiers):
+                self.frr_conf.add(line)
         return
 
     def _process_peers(self):
@@ -124,7 +167,10 @@ class CsBgpPeers(CsDataBag):
                 if 'details' in ip6_peer:
                     if 'EBGP_MultiHop' in ip6_peer['details']:
                         self.frr_conf.add(" neighbor {} ebgp-multihop {}".format(ip6_peer['ip6_address'], ip6_peer['details']['EBGP_MultiHop']))
-            if self.peers[as_number]['ip4_peers']:
+            private = self.private if as_number == self.private_asn else []
+            for line in CsPrivateBgp.neighbor_lines(private):
+                self.frr_conf.add(line)
+            if self.peers[as_number]['ip4_peers'] or private:
                 self.frr_conf.add(" address-family ipv4 unicast")
                 for ip4_peer in self.peers[as_number]['ip4_peers']:
                     self.frr_conf.add("  neighbor {} route-map upstream-v4-in in".format(ip4_peer['ip4_address']))
@@ -133,9 +179,14 @@ class CsBgpPeers(CsDataBag):
                 ip4_cidrs = set({ip4_peer['guest_ip4_cidr'] for ip4_peer in self.peers[as_number]['ip4_peers']})
                 for ip4_cidr in ip4_cidrs:
                     self.frr_conf.add("  network {}".format(ip4_cidr))
+                for line in CsPrivateBgp.af_lines(private, [t for t in self.tiers if t not in ip4_cidrs], self.private_limit):
+                    self.frr_conf.add(line)
                 self.frr_conf.add(" exit-address-family")
             if self.peers[as_number]['ip6_peers']:
                 self.frr_conf.add(" address-family ipv6 unicast")
+                for peer in private:
+                    # bgp default ipv6-unicast would also activate the IPv4-only private peers here
+                    self.frr_conf.add("  no neighbor {} activate".format(peer['peer_ip']))
                 for ip6_peer in self.peers[as_number]['ip6_peers']:
                     self.frr_conf.add("  neighbor {} route-map upstream-v6-in in".format(ip6_peer['ip6_address']))
                     self.frr_conf.add("  neighbor {} route-map upstream-v6-out out".format(ip6_peer['ip6_address']))
@@ -165,6 +216,8 @@ class CsBgpPeers(CsDataBag):
         self.frr_conf.add("  match ipv6 address prefix-list local-v6")
         self.frr_conf.add("route-map upstream-v6-out deny 1000")
         self.frr_conf.add("  match ipv6 address prefix-list all-v6")
+        for line in CsPrivateBgp.route_map_lines(self.private):
+            self.frr_conf.add(line)
         return
 
     def _post_set(self):

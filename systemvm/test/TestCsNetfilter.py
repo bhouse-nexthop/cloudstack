@@ -188,6 +188,16 @@ class TestCsNetfilter(unittest.TestCase):
             CsNetfilters(FakeConfig(routed=True)).apply()
         checksum_fill.assert_not_called()
 
+    def test_front_entries_go_ahead_of_the_established_accept(self):
+        table = CsNetfilters(FakeConfig(routed=True)).build_nft(
+            "ip", "ip4_acl", [("FORWARD", "forward", "accept")],
+            [{'type': "", 'chain': "FORWARD", 'rule': "ip daddr 10.0.1.0/24 accept"},
+             {'type': "front", 'chain': "FORWARD", 'rule': 'oifname "xfrm7" tcp flags syn tcp option maxseg size set rt mtu'}],
+            "icmp type echo-request accept", ("forward",))
+        self.assertEqual(['oifname "xfrm7" tcp flags syn tcp option maxseg size set rt mtu',
+                          "ct state established,related accept", "ip daddr 10.0.1.0/24 accept"],
+                         table.chains["FORWARD"].rules)
+
 
 if __name__ == '__main__':
     unittest.main()

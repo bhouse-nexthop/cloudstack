@@ -964,6 +964,12 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
                 case "error":
                     tunnel.setLastError("none".equals(kv[1]) ? null : StringUtils.left(kv[1], 1024));
                     break;
+                case "bgp":
+                    tunnel.setBgpState(StringUtils.left(kv[1], 32));
+                    break;
+                case "bgpprefixes":
+                    tunnel.setBgpPrefixes(Integer.parseInt(kv[1]));
+                    break;
                 default:
                     break;
                 }

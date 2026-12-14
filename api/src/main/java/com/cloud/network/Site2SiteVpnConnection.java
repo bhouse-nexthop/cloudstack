@@ -52,6 +52,9 @@ public interface Site2SiteVpnConnection extends ControlledEntity, InternalIdenti
      */
     boolean isRouteGatewayCidrs();
 
+    /** Comma-separated prefixes accepted from the BGP peers of the tunnels; null accepts any that pass the router's fixed filter. */
+    String getBgpAcceptCidrs();
+
     Integer getMtu();
 
     public Date getCreated();

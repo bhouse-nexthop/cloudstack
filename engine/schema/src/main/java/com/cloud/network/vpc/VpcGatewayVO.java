@@ -28,6 +28,7 @@ import javax.persistence.GenerationType;
 import javax.persistence.Id;
 import javax.persistence.Table;
 
+import com.cloud.utils.db.Encrypt;
 import com.cloud.utils.db.GenericDao;
 import org.apache.cloudstack.utils.reflectiontostringbuilderutils.ReflectionToStringBuilderUtils;
 
@@ -89,6 +90,19 @@ public class VpcGatewayVO implements VpcGateway {
 
     @Column(name = "network_acl_id")
     long networkACLId;
+
+    @Column(name = "bgp_peer_asn")
+    private Long bgpPeerAsn;
+
+    @Encrypt
+    @Column(name = "bgp_password")
+    private String bgpPassword;
+
+    @Column(name = "bgp_bfd")
+    private boolean bgpBfd;
+
+    @Column(name = "bgp_accept_cidrs")
+    private String bgpAcceptCidrs;
 
     protected VpcGatewayVO() {
         uuid = UUID.randomUUID().toString();
@@ -229,5 +243,40 @@ public class VpcGatewayVO implements VpcGateway {
 
     public void setVpcId(Long vpcId) {
         this.vpcId = vpcId;
+    }
+
+    @Override
+    public Long getBgpPeerAsn() {
+        return bgpPeerAsn;
+    }
+
+    public void setBgpPeerAsn(Long bgpPeerAsn) {
+        this.bgpPeerAsn = bgpPeerAsn;
+    }
+
+    public String getBgpPassword() {
+        return bgpPassword;
+    }
+
+    public void setBgpPassword(String bgpPassword) {
+        this.bgpPassword = bgpPassword;
+    }
+
+    @Override
+    public boolean isBgpBfd() {
+        return bgpBfd;
+    }
+
+    public void setBgpBfd(boolean bgpBfd) {
+        this.bgpBfd = bgpBfd;
+    }
+
+    @Override
+    public String getBgpAcceptCidrs() {
+        return bgpAcceptCidrs;
+    }
+
+    public void setBgpAcceptCidrs(String bgpAcceptCidrs) {
+        this.bgpAcceptCidrs = bgpAcceptCidrs;
     }
 }

@@ -17,9 +17,13 @@
 # under the License.
 
 # Prints the optional features of this router, one word each, for the management server to check before it uses
-# them. swanctl: route-based site-to-site VPN (strongSwan swanctl and the XFRM interface scripts).
+# them. swanctl: route-based site-to-site VPN (strongSwan swanctl and the XFRM interface scripts). privatebgp: BGP on
+# route-based VPN tunnels and private gateways (FRR and its scripts).
 caps=""
 if [ -x /usr/sbin/swanctl ] && [ -f /opt/cloud/bin/cs/CsXfrm.py ]; then
     caps="$caps swanctl"
+fi
+if [ -x /usr/lib/frr/bgpd ] && [ -f /opt/cloud/bin/cs/CsPrivateBgp.py ]; then
+    caps="$caps privatebgp"
 fi
 echo $caps

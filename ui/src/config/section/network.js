@@ -1017,7 +1017,7 @@ export default {
       hidden: true,
       permission: ['listPrivateGateways'],
       columns: ['ipaddress', 'state', 'gateway', 'netmask', 'account', 'domain'],
-      details: ['ipaddress', 'gateway', 'netmask', 'vlan', 'sourcenatsupported', 'aclname', 'account', 'domain', 'zone', 'associatednetwork', 'associatednetworkid'],
+      details: ['ipaddress', 'gateway', 'netmask', 'vlan', 'sourcenatsupported', 'aclname', 'peerasn', 'bfd', 'bgpacceptcidrlist', 'account', 'domain', 'zone', 'associatednetwork', 'associatednetworkid'],
       tabs: [{
         name: 'details',
         component: shallowRef(defineAsyncComponent(() => import('@/components/view/DetailsTab.vue')))
@@ -1037,6 +1037,9 @@ export default {
             var fields = ['vpcid', 'physicalnetworkid', 'vlan', 'ipaddress', 'gateway', 'netmask', 'sourcenatsupported', 'aclid']
             if (store.apis.createPrivateGateway.params.filter(x => x.name === 'bypassvlanoverlapcheck').length > 0) {
               fields.push('bypassvlanoverlapcheck')
+            }
+            if (store.apis.createPrivateGateway.params.filter(x => x.name === 'peerasn').length > 0) {
+              fields.push('peerasn', 'bgppassword', 'bfd', 'bgpacceptcidrlist')
             }
             return fields
           },
@@ -1063,6 +1066,14 @@ export default {
               value: (record) => { return record.id }
             }
           }
+        },
+        {
+          api: 'updatePrivateGateway',
+          icon: 'edit-outlined',
+          label: 'label.update.private.gateway.bgp',
+          message: 'message.update.private.gateway.bgp',
+          dataView: true,
+          args: ['peerasn', 'bgppassword', 'bfd', 'bgpacceptcidrlist']
         },
         {
           api: 'deletePrivateGateway',
@@ -1107,7 +1118,7 @@ export default {
       icon: 'sync-outlined',
       permission: ['listVpnConnections'],
       columns: ['publicip', 'state', 'gateway', 'routebased', 'ipsecpsk', 'ikepolicy', 'esppolicy'],
-      details: ['publicip', 'gateway', 'passive', 'routebased', 'aclname', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs', 'cidrlist', 'ipsecpsk', 'ikepolicy', 'esppolicy', 'ikelifetime', 'ikeversion', 'esplifetime', 'dpd', 'splitconnections', 'forceencap', 'created'],
+      details: ['publicip', 'gateway', 'passive', 'routebased', 'aclname', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs', 'bgpacceptcidrlist', 'cidrlist', 'ipsecpsk', 'ikepolicy', 'esppolicy', 'ikelifetime', 'ikeversion', 'esplifetime', 'dpd', 'splitconnections', 'forceencap', 'created'],
       tabs: [
         {
           name: 'details',
@@ -1131,7 +1142,7 @@ export default {
           label: 'label.create.vpn.connection',
           docHelp: 'adminguide/networking_and_traffic.html#creating-a-vpn-connection',
           listView: true,
-          args: ['s2scustomergatewayid', 's2svpngatewayid', 'passive', 'routebased', 'aclid', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs'],
+          args: ['s2scustomergatewayid', 's2svpngatewayid', 'passive', 'routebased', 'aclid', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs', 'bgpacceptcidrlist'],
           mapping: {
             s2scustomergatewayid: {
               api: 'listVpnCustomerGateways'
@@ -1150,7 +1161,7 @@ export default {
           label: 'label.update.vpn.connection',
           message: 'message.update.vpn.connection.route.based',
           dataView: true,
-          args: ['routebased', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs']
+          args: ['routebased', 'mtu', 'narrowtrafficselectors', 'routegatewaycidrs', 'bgpacceptcidrlist']
         },
         {
           api: 'replaceNetworkACLList',
@@ -1176,7 +1187,7 @@ export default {
           label: 'label.add.vpn.connection.tunnel',
           dataView: true,
           show: (record) => { return record.routebased },
-          args: ['vpnconnectionid', 's2scustomergatewayid', 'priority', 'insidecidr'],
+          args: ['vpnconnectionid', 's2scustomergatewayid', 'priority', 'insidecidr', 'peerasn', 'bgppassword', 'bfd'],
           mapping: {
             vpnconnectionid: {
               value: (record) => { return record.id }

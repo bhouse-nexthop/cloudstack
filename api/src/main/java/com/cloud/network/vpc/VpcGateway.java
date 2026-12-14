@@ -83,4 +83,12 @@ public interface VpcGateway extends Identity, ControlledEntity, InternalIdentity
      * @return
      */
     long getNetworkACLId();
+
+    /** AS number of the BGP peer at the gateway address, or null when the gateway runs no BGP. */
+    Long getBgpPeerAsn();
+
+    boolean isBgpBfd();
+
+    /** Comma-separated prefixes accepted from the BGP peer; null accepts any that pass the router's fixed filter. */
+    String getBgpAcceptCidrs();
 }

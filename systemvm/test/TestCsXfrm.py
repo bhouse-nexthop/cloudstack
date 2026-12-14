@@ -16,6 +16,10 @@
 # under the License.
 
 import unittest
+try:
+    import mock
+except ImportError:
+    from unittest import mock
 from cs import CsXfrm
 
 XFRM_STATE = """src 172.16.1.1 dst 192.0.2.1
@@ -110,6 +114,13 @@ class TestCsXfrm(unittest.TestCase):
         code, line = CsXfrm.status(False, "", {}, "")
         self.assertEqual(code, 11)
         self.assertIn('state=Error', line)
+
+    def test_bgp_status_reads_the_session_from_frr(self):
+        out = '{"169.254.10.2": {"bgpState": "Established", "addressFamilyInfo": {"ipv4Unicast": {"acceptedPrefixCounter": 3}}}}'
+        with mock.patch.object(CsXfrm, "run", return_value=mock.Mock(stdout=out)):
+            self.assertEqual(("Established", 3), CsXfrm.bgp_status("169.254.10.2"))
+        with mock.patch.object(CsXfrm, "run", return_value=mock.Mock(stdout="% No such neighbor")):
+            self.assertEqual((None, None), CsXfrm.bgp_status("169.254.10.2"))
 
 
 if __name__ == '__main__':

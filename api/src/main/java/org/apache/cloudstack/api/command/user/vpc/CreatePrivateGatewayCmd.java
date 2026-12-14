@@ -16,6 +16,7 @@
 // under the License.
 package org.apache.cloudstack.api.command.user.vpc;
 
+import java.util.List;
 
 import org.apache.cloudstack.acl.RoleType;
 import org.apache.cloudstack.api.APICommand;
@@ -48,7 +49,7 @@ import com.cloud.network.vpc.VpcGateway;
         responseObject = PrivateGatewayResponse.class,
         responseView = ResponseView.Restricted,
         entityType = {VpcGateway.class},
-        requestHasSensitiveInfo = false, responseHasSensitiveInfo = false,
+        requestHasSensitiveInfo = true, responseHasSensitiveInfo = false,
         authorized = {RoleType.Admin, RoleType.ResourceAdmin, RoleType.DomainAdmin, RoleType.User})
 public class CreatePrivateGatewayCmd extends BaseAsyncCreateCmd implements UserCmd {
 
@@ -94,6 +95,22 @@ public class CreatePrivateGatewayCmd extends BaseAsyncCreateCmd implements UserC
             description = "The Isolated Network this private gateway is associated to.")
     private Long associatedNetworkId;
 
+    @Parameter(name = ApiConstants.PEER_ASN, type = CommandType.LONG, since = "24.0.0",
+            description = "AS number of a BGP peer at the gateway address: the VPC then runs BGP over the private gateway. Needs a VPC with an AS number")
+    private Long peerAsn;
+
+    @Parameter(name = ApiConstants.BGP_PASSWORD, type = CommandType.STRING, since = "24.0.0",
+            description = "Password of the BGP session (TCP MD5), at most 80 printable characters without spaces")
+    private String bgpPassword;
+
+    @Parameter(name = ApiConstants.BFD, type = CommandType.BOOLEAN, since = "24.0.0", description = "Run BFD with the BGP peer")
+    private Boolean bfd;
+
+    @Parameter(name = ApiConstants.BGP_ACCEPT_CIDR_LIST, type = CommandType.LIST, collectionType = CommandType.STRING, since = "24.0.0",
+            description = "The prefixes, and anything inside them, accepted from the BGP peer. " +
+                    "Default: any prefix but a default route and the VPC's own networks")
+    private List<String> bgpAcceptCidrList;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -131,6 +148,22 @@ public class CreatePrivateGatewayCmd extends BaseAsyncCreateCmd implements UserC
 
     public Long getAssociatedNetworkId() {
         return associatedNetworkId;
+    }
+
+    public Long getPeerAsn() {
+        return peerAsn;
+    }
+
+    public String getBgpPassword() {
+        return bgpPassword;
+    }
+
+    public boolean isBfd() {
+        return Boolean.TRUE.equals(bfd);
+    }
+
+    public List<String> getBgpAcceptCidrList() {
+        return bgpAcceptCidrList;
     }
 
     /////////////////////////////////////////////////////

@@ -68,6 +68,12 @@ public class Site2SiteVpnTunnelVO implements Site2SiteVpnTunnel {
     @Column(name = "bfd")
     private boolean bfd;
 
+    @Column(name = "bgp_state")
+    private String bgpState;
+
+    @Column(name = "bgp_prefixes")
+    private Integer bgpPrefixes;
+
     @Column(name = "state")
     private String state = Site2SiteVpnConnection.State.Pending.toString();
 
@@ -150,16 +156,48 @@ public class Site2SiteVpnTunnelVO implements Site2SiteVpnTunnel {
         this.insideCidr = insideCidr;
     }
 
+    @Override
     public Long getPeerAsn() {
         return peerAsn;
+    }
+
+    public void setPeerAsn(Long peerAsn) {
+        this.peerAsn = peerAsn;
     }
 
     public String getBgpPassword() {
         return bgpPassword;
     }
 
+    public void setBgpPassword(String bgpPassword) {
+        this.bgpPassword = bgpPassword;
+    }
+
+    @Override
     public boolean isBfd() {
         return bfd;
+    }
+
+    public void setBfd(boolean bfd) {
+        this.bfd = bfd;
+    }
+
+    @Override
+    public String getBgpState() {
+        return bgpState;
+    }
+
+    public void setBgpState(String bgpState) {
+        this.bgpState = bgpState;
+    }
+
+    @Override
+    public Integer getBgpPrefixes() {
+        return bgpPrefixes;
+    }
+
+    public void setBgpPrefixes(Integer bgpPrefixes) {
+        this.bgpPrefixes = bgpPrefixes;
     }
 
     @Override

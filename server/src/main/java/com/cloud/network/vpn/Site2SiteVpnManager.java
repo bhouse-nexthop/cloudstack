@@ -21,6 +21,7 @@ import java.util.Set;
 
 import com.cloud.network.Site2SiteCustomerGateway;
 import com.cloud.network.dao.Site2SiteVpnConnectionVO;
+import com.cloud.network.vpc.Vpc;
 import com.cloud.vm.DomainRouterVO;
 
 public interface Site2SiteVpnManager extends Site2SiteVpnService {
@@ -42,4 +43,10 @@ public interface Site2SiteVpnManager extends Site2SiteVpnService {
 
     /** Sends the ACL list to the routers again for every started route-based connection that uses it. */
     void reapplyVpnConnectionsWithAcl(long aclId);
+
+    /**
+     * Asks each running router of the VPC for its optional features; refuses with need + how to get them when one
+     * lacks the capability.
+     */
+    void validateRoutersSupport(Vpc vpc, String capability, String need);
 }

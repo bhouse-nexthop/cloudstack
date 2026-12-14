@@ -125,7 +125,7 @@
             </a-select-option>
           </a-select>
         </a-form-item>
-        <a-form-item name="routingmode" ref="routingmode" v-if="networkmode === 'ROUTED' || internetProtocolValue === 'ipv6' || internetProtocolValue === 'dualstack'">
+        <a-form-item name="routingmode" ref="routingmode" v-if="networkmode === 'ROUTED' || networkmode === 'NATTED' || internetProtocolValue === 'ipv6' || internetProtocolValue === 'dualstack'">
           <template #label>
             <tooltip-label :title="$t('label.routingmode')" :tooltip="apiParams.routingmode.description"/>
           </template>

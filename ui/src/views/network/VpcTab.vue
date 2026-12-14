@@ -275,6 +275,34 @@
                   </a-select-option>
                 </a-select>
               </a-form-item>
+              <template v-if="gatewayParams.peerasn">
+                <a-form-item ref="peerasn" name="peerasn">
+                  <template #label>
+                    <tooltip-label :title="$t('label.peerasn')" :tooltip="gatewayParams.peerasn?.description"/>
+                  </template>
+                  <a-input-number v-model:value="form.peerasn" :min="1" :max="4294967295" style="width: 100%" />
+                </a-form-item>
+                <template v-if="form.peerasn">
+                  <a-form-item ref="bgppassword" name="bgppassword">
+                    <template #label>
+                      <tooltip-label :title="$t('label.bgppassword')" :tooltip="gatewayParams.bgppassword?.description"/>
+                    </template>
+                    <a-input-password v-model:value="form.bgppassword" />
+                  </a-form-item>
+                  <a-form-item ref="bfd" name="bfd">
+                    <template #label>
+                      <tooltip-label :title="$t('label.bfd')" :tooltip="gatewayParams.bfd?.description"/>
+                    </template>
+                    <a-checkbox v-model:checked="form.bfd"></a-checkbox>
+                  </a-form-item>
+                  <a-form-item ref="bgpacceptcidrlist" name="bgpacceptcidrlist">
+                    <template #label>
+                      <tooltip-label :title="$t('label.bgpacceptcidrlist')" :tooltip="gatewayParams.bgpacceptcidrlist?.description"/>
+                    </template>
+                    <a-input v-model:value="form.bgpacceptcidrlist" placeholder="10.8.0.0/16,10.9.0.0/16" />
+                  </a-form-item>
+                </template>
+              </template>
 
               <div :span="24" class="action-button">
                 <a-button @click="modals.gateway = false">{{ $t('label.cancel') }}</a-button>
@@ -469,6 +497,12 @@
                     <tooltip-label :title="$t('label.routegatewaycidrs')" :tooltip="vpnConnectionParams.routegatewaycidrs?.description"/>
                   </template>
                   <a-checkbox v-model:checked="form.routegatewaycidrs"></a-checkbox>
+                </a-form-item>
+                <a-form-item v-if="vpnConnectionParams.bgpacceptcidrlist" ref="bgpacceptcidrlist" name="bgpacceptcidrlist">
+                  <template #label>
+                    <tooltip-label :title="$t('label.bgpacceptcidrlist')" :tooltip="vpnConnectionParams.bgpacceptcidrlist?.description"/>
+                  </template>
+                  <a-input v-model:value="form.bgpacceptcidrlist" placeholder="10.8.0.0/16,10.9.0.0/16" />
                 </a-form-item>
               </template>
 
@@ -932,6 +966,18 @@ export default {
         if (data.associatednetworkid) {
           params.associatednetworkid = data.associatednetworkid
         }
+        if (data.peerasn) {
+          params.peerasn = data.peerasn
+          if (data.bgppassword) {
+            params.bgppassword = data.bgppassword
+          }
+          if (data.bfd) {
+            params.bfd = true
+          }
+          if (data.bgpacceptcidrlist) {
+            params.bgpacceptcidrlist = data.bgpacceptcidrlist
+          }
+        }
 
         postAPI('createPrivateGateway', params).then(response => {
           this.$pollJob({
@@ -988,6 +1034,9 @@ export default {
           }
           if (values.routegatewaycidrs) {
             params.routegatewaycidrs = true
+          }
+          if (values.bgpacceptcidrlist) {
+            params.bgpacceptcidrlist = values.bgpacceptcidrlist
           }
         }
         postAPI('createVpnConnection', params).then(response => {

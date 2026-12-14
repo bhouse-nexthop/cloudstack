@@ -639,6 +639,7 @@ public class EventTypes {
     // Private gateway
     public static final String EVENT_PRIVATE_GATEWAY_CREATE = "PRIVATE.GATEWAY.CREATE";
     public static final String EVENT_PRIVATE_GATEWAY_DELETE = "PRIVATE.GATEWAY.DELETE";
+    public static final String EVENT_PRIVATE_GATEWAY_UPDATE = "PRIVATE.GATEWAY.UPDATE";
 
     // Static routes
     public static final String EVENT_STATIC_ROUTE_CREATE = "STATIC.ROUTE.CREATE";
@@ -1329,6 +1330,7 @@ public class EventTypes {
         // Private gateway
         entityEventDetails.put(EVENT_PRIVATE_GATEWAY_CREATE, PrivateGateway.class);
         entityEventDetails.put(EVENT_PRIVATE_GATEWAY_DELETE, PrivateGateway.class);
+        entityEventDetails.put(EVENT_PRIVATE_GATEWAY_UPDATE, PrivateGateway.class);
 
         // Static routes
         entityEventDetails.put(EVENT_STATIC_ROUTE_CREATE, StaticRoute.class);

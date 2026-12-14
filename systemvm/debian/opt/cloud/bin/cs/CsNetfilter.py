@@ -360,7 +360,11 @@ class CsNetfilters(object):
                 logging.error("Skipping rule for a chain that does not exist: table=%s chain=%s rule=%s", name, chain_name, rule)
                 continue
             logging.info("Add: rule=%s in address_family=%s table=%s, chain=%s", rule, family, name, chain_name)
-            table.chain(chain_name).rules.append(rule)
+            if fw['type'] == "front":
+                # Ahead of the chain's own first rules, such as the established accept
+                table.chain(chain_name).rules.insert(0, rule)
+            else:
+                table.chain(chain_name).rules.append(rule)
         return table
 
     def build(self):

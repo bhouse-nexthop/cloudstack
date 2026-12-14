@@ -35,6 +35,15 @@ public interface Site2SiteVpnTunnel extends Identity, InternalIdentity {
 
     String getInsideCidr();
 
+    /** AS number of the BGP peer at the far end of the inside CIDR, or null when the tunnel runs no BGP. */
+    Long getPeerAsn();
+
+    boolean isBfd();
+
+    String getBgpState();
+
+    Integer getBgpPrefixes();
+
     String getState();
 
     Date getEstablished();

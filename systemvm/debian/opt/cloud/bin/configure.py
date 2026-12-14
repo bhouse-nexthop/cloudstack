@@ -45,6 +45,7 @@ from cs.CsVpcGuestNetwork import CsVpcGuestNetwork
 from cs.CsBgpPeers import CsBgpPeers
 from cs import CsSwanctl
 from cs import CsXfrm
+from cs import CsPrivateBgp
 
 ICMP_TYPE_ANY = "{ echo-reply, destination-unreachable, source-quench, redirect, echo-request, time-exceeded, \
     parameter-problem, timestamp-request, timestamp-reply, info-request, info-reply, address-mask-request, \
@@ -394,9 +395,12 @@ class CsAcl(CsDataBag):
         FIXED_RULES_INGRESS = 3
         FIXED_RULES_EGRESS = 3
 
-        def __init__(self, obj, config):
+        def __init__(self, obj, config, uplink=False):
+            """ uplink: on a routed router, the ACL of a tunnel or of a private gateway with BGP, matched by
+            interface: an allowed packet goes on to the tier's ACL, as the two ACL chains do on a NAT'd router """
             self.ingess = []
             self.egress = []
+            self.uplink = uplink
             self.device = obj['device']
             self.ip = obj['nic_ip']
             self.ip6_cidr = None
@@ -418,17 +422,24 @@ class CsAcl(CsDataBag):
             self.process("egress", self.egress, self.FIXED_RULES_EGRESS, self.config.is_routed())
 
         def __process_routing_ip4(self, direction, rule_list):
-            if not self.cidr:
+            if self.uplink:
+                chain = "%s_uplink_%s" % (self.device, direction)
+                # Ahead of the tier chains, whose accept would end the evaluation
+                self.nft_ipv4_acl.insert(0, {'type': "", 'chain': "FORWARD", 'rule': '%s "%s" jump %s' %
+                                             ("oifname" if direction == "ingress" else "iifname", self.device, chain)})
+                self.nft_ipv4_acl.insert(0, {'type': "chain", 'chain': chain})
+            elif not self.cidr:
                 return
-            tier_cidr = self.cidr
-            chain = "%s_%s_policy" % (self.device, direction)
-            parent_chain = "FORWARD"
-            cidr_key = "saddr"
-            if direction == "ingress":
-                cidr_key = "daddr"
-            parent_chain_rule = "ip %s %s jump %s" % (cidr_key, tier_cidr, chain)
-            self.nft_ipv4_acl.append({'type': "", 'chain': parent_chain, 'rule': parent_chain_rule})
-            self.nft_ipv4_acl.insert(0, {'type': "chain", 'chain': chain})
+            else:
+                tier_cidr = self.cidr
+                chain = "%s_%s_policy" % (self.device, direction)
+                parent_chain = "FORWARD"
+                cidr_key = "saddr"
+                if direction == "ingress":
+                    cidr_key = "daddr"
+                parent_chain_rule = "ip %s %s jump %s" % (cidr_key, tier_cidr, chain)
+                self.nft_ipv4_acl.append({'type': "", 'chain': parent_chain, 'rule': parent_chain_rule})
+                self.nft_ipv4_acl.insert(0, {'type': "chain", 'chain': chain})
             for rule in rule_list:
                 cidr = rule['cidr']
                 if cidr is not None and cidr != "":
@@ -476,13 +487,15 @@ class CsAcl(CsDataBag):
 
                 action = "drop"
                 if 'allowed' in list(rule.keys()) and rule['allowed']:
-                    action = "accept"
+                    action = "return" if self.uplink else "accept"
 
                 rstr = addr
                 type = ""
                 rstr = appendStringIfNotEmpty(rstr, proto)
                 if rstr and action:
                     rstr = rstr + " " + action
+                elif self.uplink:
+                    rstr = action
                 else:
                     type = "chain"
                     rstr = action
@@ -575,7 +588,8 @@ class CsAcl(CsDataBag):
         def process(self, direction, rule_list, base, is_routed):
             if is_routed:
                 self.__process_routing_ip4(direction, rule_list)
-                self.__process_ip6(direction, rule_list)
+                if not self.uplink:
+                    self.__process_ip6(direction, rule_list)
                 return
 
             count = base
@@ -1095,9 +1109,27 @@ class CsSite2SiteVpn(CsDataBag):
         if self.runs_tunnels():
             CsHelper.start_if_stopped(CsSwanctl.service_name())
         peer = obj['peer_gateway_ip']
-        self.fw.append(["", "front", "INPUT", 'iifname "%s" ip saddr %s ip daddr %s udp dport 500 accept' % (dev, peer, local_ip)])
-        self.fw.append(["", "front", "INPUT", 'iifname "%s" ip saddr %s ip daddr %s udp dport 4500 accept' % (dev, peer, local_ip)])
-        self.fw.append(["", "front", "INPUT", 'iifname "%s" ip saddr %s ip daddr %s ip protocol esp accept' % (dev, peer, local_ip)])
+        acl = {'device': name, 'nic_ip': '', 'nic_netmask': '',
+               'ingress_rules': obj.get('ingress_rules', []), 'egress_rules': obj.get('egress_rules', [])}
+        ike = ['iifname "%s" ip saddr %s ip daddr %s udp dport 500 accept' % (dev, peer, local_ip),
+               'iifname "%s" ip saddr %s ip daddr %s udp dport 4500 accept' % (dev, peer, local_ip),
+               'iifname "%s" ip saddr %s ip daddr %s ip protocol esp accept' % (dev, peer, local_ip)]
+        mss = ['oifname "%s" tcp flags syn tcp option maxseg size set rt mtu' % name,
+               'iifname "%s" tcp flags syn tcp option maxseg size set rt mtu' % name]
+        if self.config.is_routed():
+            # A routed router loads only its nft tables: no marks, no NAT, the ACL in ip4_acl
+            acl_rules = self.config.get_nft_ipv4_acl()
+            for rule in ike:
+                acl_rules.append({'type': "", 'chain': 'INPUT', 'rule': rule})
+            for rule in mss:
+                acl_rules.append({'type': "front", 'chain': 'FORWARD', 'rule': rule})
+            CsAcl.AclDevice(acl, self.config, uplink=True).create()
+            # Past the tier chains: from the tunnel the VPC's tiers only, no transit to the zone or another uplink
+            acl_rules.append({'type': "", 'chain': 'FORWARD', 'rule': 'iifname "%s" drop' % name})
+            self.configure_route_based_tunnel(name, local_ip, obj)
+            return
+        for rule in ike:
+            self.fw.append(["", "front", "INPUT", rule])
         # The connection's ACL list, applied like a private gateway's: ACL_INBOUND towards the peer, ACL_OUTBOUND from it
         self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" jump ACL_INBOUND_%s' % (name, name)])
         self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ct state related,established accept' % name])
@@ -1107,14 +1139,15 @@ class CsSite2SiteVpn(CsDataBag):
         # The connection's ACL rules go ahead of each chain's last rule, so that rule comes first
         self.fw.append(["filter", "", "ACL_INBOUND_%s" % name, "drop"])
         self.fw.append(["mangle", "", "ACL_OUTBOUND_%s" % name, "return"])
-        acl = {'device': name, 'nic_ip': '', 'nic_netmask': '',
-               'ingress_rules': obj.get('ingress_rules', []), 'egress_rules': obj.get('egress_rules', [])}
         CsAcl.AclDevice(acl, self.config).create()
-        # Past ACL_OUTBOUND, traffic from the tunnel meets the tier's ACL_INBOUND, like traffic from a private gateway
-        self.fw.append(["filter", "", "FORWARD", 'iifname "%s" accept' % name])
-        self.fw.append(["mangle", "", "FORWARD", 'oifname "%s" tcp flags syn tcp option maxseg size set rt mtu' % name])
-        self.fw.append(["mangle", "", "FORWARD", 'iifname "%s" tcp flags syn tcp option maxseg size set rt mtu' % name])
+        # Past ACL_OUTBOUND, traffic from the tunnel meets the tier's ACL_INBOUND, like traffic from a private gateway.
+        # Anywhere else, such as out the public interface or another uplink, the FORWARD policy drops it.
+        for rule in mss:
+            self.fw.append(["mangle", "", "FORWARD", rule])
+        self.configure_route_based_tunnel(name, local_ip, obj)
 
+    def configure_route_based_tunnel(self, name, local_ip, obj):
+        peer = obj['peer_gateway_ip']
         if peer in self.confips:
             self.confips.remove(peer)
         routed = CsXfrm.tunnel_cidrs(obj) + CsXfrm.vpn_routes().get(int(obj['connection_id']), [])
@@ -1639,6 +1672,9 @@ class CsForwardingRules(CsDataBag):
         # Unmarked, traffic to a route-based VPN's networks takes the main table and its tunnel routes
         for cidr in CsXfrm.desired_routes(CsXfrm.tunnels(), {}):
             self.fw.append(["mangle", "front", chain_name, "ip daddr %s return" % cidr])
+        # Prefixes learned over a private uplink are known only to the main table
+        for uplink in CsPrivateBgp.devices():
+            self.fw.append(["mangle", "front", chain_name, 'fib daddr oifname "%s" return' % uplink])
 
         self.fw.append(["raw", "", "PREROUTING", 'ip daddr %s tcp dport 21 ct helper set "ftp"' % rule["public_ip"]])
         self.fw.append(["nat", "front", "PREROUTING", "ip daddr %s dnat to %s" % (rule["public_ip"], rule["internal_ip"])])
@@ -1650,6 +1686,31 @@ class CsForwardingRules(CsDataBag):
         self.fw.append(["nat", "front", "POSTROUTING", 'oifname "%s" ip saddr %s ip daddr %s snat to %s' %
                         (self.getDeviceByIp(rule["internal_ip"]), self.getNetworkByIp(rule['internal_ip']), rule["internal_ip"],
                          self.getGuestIpByIp(rule["internal_ip"]))])
+
+
+def private_bgp_firewall(config):
+    """ BGP (and BFD) from the peers on the VPC's private uplinks; on a routed router, the ACL of a private gateway
+    with BGP also by interface, so the prefixes learned through it pass that ACL """
+    if not config.is_vpc():
+        return
+    routed = config.is_routed()
+    for peer in CsPrivateBgp.peers():
+        dev, ip = peer['device'], peer['peer_ip']
+        rules = ['iifname "%s" ip saddr %s tcp dport 179 accept' % (dev, ip),
+                 'iifname "%s" ct state related,established accept' % dev]
+        if peer.get('bfd'):
+            rules.append('iifname "%s" ip saddr %s udp dport %d accept' % (dev, ip, CsPrivateBgp.BFD_PORT))
+        for rule in rules:
+            if routed:
+                config.get_nft_ipv4_acl().append({'type': "", 'chain': 'INPUT', 'rule': rule})
+            else:
+                config.get_fw().append(["filter", "front", "INPUT", rule])
+        if routed and not peer.get('interface_name'):
+            acl = CsDataBag('networkacl').get_bag().get(dev)
+            if acl:
+                CsAcl.AclDevice(acl, config, uplink=True).create()
+            # Past the tier chains: from the gateway the VPC's tiers only, as on a router with NAT
+            config.get_nft_ipv4_acl().append({'type': "", 'chain': 'FORWARD', 'rule': 'iifname "%s" drop' % dev})
 
 
 class FirewallExecutor:
@@ -1675,6 +1736,8 @@ class FirewallExecutor:
         vpns = CsSite2SiteVpn("site2sitevpn", self.config)
         vpns.process()
 
+        private_bgp_firewall(self.config)
+
         rvpn = CsRemoteAccessVpn("remoteaccessvpn", self.config)
         rvpn.process()
 
@@ -1687,6 +1750,10 @@ class FirewallExecutor:
 
         logging.info("Loading the nftables ruleset")
         CsNetfilters(self.config).apply()
+
+        if self.config.is_vpc() and CsPrivateBgp.bag_exists():
+            # The tiers announced to the private peers follow the router's guest networks
+            CsBgpPeers("bgppeers", self.config).process()
 
         if lb_error:
             raise lb_error
@@ -1714,6 +1781,7 @@ def main(argv):
 
     databag_map = OrderedDict([("guest_network",       {"process_firewall": True,  "executor": [CsVpcGuestNetwork("guestnetwork", config)]}),
                                ("bgp_peers",           {"process_firewall": False,  "executor": [CsBgpPeers("bgppeers", config)]}),
+                               ("private_bgp_peers",   {"process_firewall": True,  "executor": []}),
                                ("ip_aliases",          {"process_firewall": True,  "executor": []}),
                                ("vm_password",         {"process_firewall": False, "executor": [CsPassword("vmpassword", config)]}),
                                ("vm_metadata",         {"process_firewall": False, "executor": [CsVmMetadata('vmdata', config)]}),

@@ -32,6 +32,7 @@ import com.cloud.network.dao.NetworkDao;
 import com.cloud.network.vpc.VpcOfferingVO;
 import com.cloud.network.vpc.dao.VpcDao;
 import com.cloud.offering.NetworkOffering;
+import org.apache.cloudstack.network.PrivateBgpPeerTO;
 import org.apache.cloudstack.agent.routing.ManageServiceCommand;
 import com.cloud.agent.api.routing.NetworkElementCommand;
 import org.apache.cloudstack.engine.orchestration.service.NetworkOrchestrationService;
@@ -99,6 +100,7 @@ import com.cloud.service.ServiceOfferingVO;
 import com.cloud.template.VirtualMachineTemplate;
 import com.cloud.user.Account;
 import com.cloud.user.UserStatisticsVO;
+import com.cloud.utils.db.GlobalLock;
 import com.cloud.utils.Pair;
 import com.cloud.utils.db.EntityManager;
 import com.cloud.utils.exception.CloudRuntimeException;
@@ -118,6 +120,7 @@ import com.cloud.vm.dao.VMInstanceDao;
 
 @Component
 public class VpcVirtualNetworkApplianceManagerImpl extends VirtualNetworkApplianceManagerImpl implements VpcVirtualNetworkApplianceManager {
+    private static final int PRIVATE_BGP_LOCK_WAIT = 300;
 
     @Inject
     private NetworkACLManager _networkACLMgr;
@@ -552,6 +555,12 @@ public class VpcVirtualNetworkApplianceManagerImpl extends VirtualNetworkApplian
                 _commandSetupHelper.createStaticRouteCommands(staticRouteProfiles, domainRouterVO, cmds);
             }
 
+            // 4b) BGP ON THE PRIVATE UPLINKS
+            final List<PrivateBgpPeerTO> privateBgpPeers = _commandSetupHelper.listPrivateBgpPeers(domainRouterVO.getVpcId());
+            if (!privateBgpPeers.isEmpty()) {
+                _commandSetupHelper.createPrivateBgpPeersCommand(domainRouterVO, privateBgpPeers, cmds);
+            }
+
             // 5) RE-APPLY ALL REMOTE ACCESS VPNs
             final RemoteAccessVpnVO vpn = _vpnDao.findByAccountAndVpc(domainRouterVO.getAccountId(), domainRouterVO.getVpcId());
             if (vpn != null) {
@@ -831,6 +840,33 @@ public class VpcVirtualNetworkApplianceManagerImpl extends VirtualNetworkApplian
         }
 
         return applySite2SiteVpn(false, router, conn);
+    }
+
+    @Override
+    public boolean applyPrivateBgpPeers(final long vpcId) throws ResourceUnavailableException {
+        // The router replaces all its private peers with each set: one set at a time, built from the database
+        // while the lock is held, so a later change never lands before an earlier one
+        final GlobalLock lock = GlobalLock.getInternLock("vpc.private.bgp." + vpcId);
+        if (!lock.lock(PRIVATE_BGP_LOCK_WAIT)) {
+            throw new ResourceUnavailableException("Timed out waiting to apply the private BGP peers", Vpc.class, vpcId);
+        }
+        try {
+            final List<PrivateBgpPeerTO> peers = _commandSetupHelper.listPrivateBgpPeers(vpcId);
+            boolean result = true;
+            for (final DomainRouterVO router : getVpcRouters(vpcId)) {
+                if (router.getState() != State.Running) {
+                    logger.debug("Router {} is {}: it gets the private BGP peers when it starts", router, router.getState());
+                    continue;
+                }
+                final Commands cmds = new Commands(Command.OnError.Continue);
+                _commandSetupHelper.createPrivateBgpPeersCommand(router, peers, cmds);
+                result = _nwHelper.sendCommandsToRouter(router, cmds) && result;
+            }
+            return result;
+        } finally {
+            lock.unlock();
+            lock.releaseRef();
+        }
     }
 
     protected boolean applySite2SiteVpn(final boolean isCreate, final VirtualRouter router, final Site2SiteVpnConnection conn) throws ResourceUnavailableException {
