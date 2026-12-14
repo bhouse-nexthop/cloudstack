@@ -639,6 +639,12 @@ class CsIP:
         self.fw.append(["filter", "policy", "FORWARD", "drop"])
 
 
+    @staticmethod
+    def redundancy_rules():
+        """ VRRP adverts and conntrackd sync between redundant routers """
+        return [{'type': "", 'chain': 'INPUT', 'rule': "ip daddr 224.0.0.18 counter accept"},
+                {'type': "", 'chain': 'INPUT', 'rule': "ip daddr 225.0.0.50 counter accept"}]
+
     def fw_router_routing(self):
         if self.config.is_vpc() or not self.config.is_routed():
             return
@@ -646,6 +652,7 @@ class CsIP:
         # Add default rules for INPUT chain
         self.nft_ipv4_fw.append({'type': "", 'chain': 'INPUT',
                                  'rule': "iifname lo counter accept"})
+        self.nft_ipv4_fw.extend(self.redundancy_rules())
         self.nft_ipv4_fw.append({'type': "", 'chain': 'INPUT',
                                  'rule': "iifname eth2 ct state related,established counter accept"})
         # Add default rules for FORWARD chain
@@ -680,6 +687,7 @@ class CsIP:
         # Add default rules for INPUT chain for VPC
         self.nft_ipv4_acl.append({'type': "", 'chain': 'INPUT',
                                   'rule': "iifname lo counter accept"})
+        self.nft_ipv4_acl.extend(self.redundancy_rules())
         self.nft_ipv4_acl.append({'type': "", 'chain': 'INPUT',
                                   'rule': "iifname eth1 ct state related,established counter accept"})
 

@@ -15,7 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import os
+import tempfile
 import unittest
+from unittest import mock
 from cs.CsRedundant import CsRedundant
 from cs.CsConfig import CsConfig
 from cs.CsDatabag import CsCmdLine
@@ -35,6 +38,23 @@ class TestCsRedundant(unittest.TestCase):
 
         csredundant = CsRedundant(csconfig)
         self.assertTrue(csredundant is not None)
+
+    def reset_bgp_commands(self, frr_conf):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "frr.conf")
+            if frr_conf is not None:
+                with open(path, "w") as f:
+                    f.write(frr_conf)
+            with mock.patch("cs.CsRedundant.FRR_CONFIG", path), mock.patch("cs.CsRedundant.CsHelper.execute") as execute:
+                CsRedundant._reset_bgp_sessions(None)
+        return [c.args[0] for c in execute.call_args_list]
+
+    def test_reset_bgp_sessions_clears_when_bgp_is_configured(self):
+        self.assertEqual(self.reset_bgp_commands("router bgp 64600\n"), ['timeout 5 vtysh -c "clear bgp *"'])
+
+    def test_reset_bgp_sessions_does_nothing_without_bgp(self):
+        self.assertEqual(self.reset_bgp_commands("hostname r-1-VM\n"), [])
+        self.assertEqual(self.reset_bgp_commands(None), [])
 
 
 if __name__ == '__main__':
