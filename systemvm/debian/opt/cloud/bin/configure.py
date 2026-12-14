@@ -44,6 +44,7 @@ from cs.CsStaticRoutes import CsStaticRoutes
 from cs.CsVpcGuestNetwork import CsVpcGuestNetwork
 from cs.CsBgpPeers import CsBgpPeers
 from cs import CsSwanctl
+from cs import CsXfrm
 
 ICMP_TYPE_ANY = "{ echo-reply, destination-unreachable, source-quench, redirect, echo-request, time-exceeded, \
     parameter-problem, timestamp-request, timestamp-reply, info-request, info-reply, address-mask-request, \
@@ -1065,6 +1066,13 @@ class CsSite2SiteVpn(CsDataBag):
                 logging.error("Request for ipsec to %s not possible because ip is not configured", local_ip)
                 continue
 
+            if self.dbag[vpn].get('route_based'):
+                if not self.swanctl:
+                    logging.error("Route-based VPN to %s needs swanctl, which this router's template lacks", vpn)
+                    continue
+                self.configure_route_based(dev, local_ip, self.dbag[vpn])
+                continue
+
             CsHelper.start_if_stopped(CsSwanctl.service_name())
             self.configure_firewall(dev, local_ip, self.dbag[vpn])
             self.configure_ipsec(local_ip, self.dbag[vpn])
@@ -1073,10 +1081,77 @@ class CsSite2SiteVpn(CsDataBag):
         for ip in self.confips:
             self.deletevpn(ip)
 
+        if self.swanctl:
+            CsXfrm.remove_stale_interfaces([CsXfrm.ifname(t['if_id']) for t in CsXfrm.tunnels(self.dbag)])
+            CsXfrm.sync()
+
+    def runs_tunnels(self):
+        """ A redundant backup keeps its tunnel interfaces down; keepalived brings them up on the primary """
+        return not self.cl.is_redundant() or self.cl.is_primary()
+
+    def configure_route_based(self, dev, local_ip, obj):
+        name = CsXfrm.ifname(obj['if_id'])
+        CsXfrm.configure_interface(obj, dev, self.runs_tunnels())
+        if self.runs_tunnels():
+            CsHelper.start_if_stopped(CsSwanctl.service_name())
+        peer = obj['peer_gateway_ip']
+        self.fw.append(["", "front", "INPUT", 'iifname "%s" ip saddr %s ip daddr %s udp dport 500 accept' % (dev, peer, local_ip)])
+        self.fw.append(["", "front", "INPUT", 'iifname "%s" ip saddr %s ip daddr %s udp dport 4500 accept' % (dev, peer, local_ip)])
+        self.fw.append(["", "front", "INPUT", 'iifname "%s" ip saddr %s ip daddr %s ip protocol esp accept' % (dev, peer, local_ip)])
+        # The connection's ACL list, applied like a private gateway's: ACL_INBOUND towards the peer, ACL_OUTBOUND from it
+        self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" jump ACL_INBOUND_%s' % (name, name)])
+        self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ct state related,established accept' % name])
+        # Like a tier's rule, traffic to the router's own inside address skips the ACL
+        own = ' ip daddr != %s' % CsXfrm.local_address(obj['inside_cidr']).split('/')[0] if obj.get('inside_cidr') else ''
+        self.fw.append(["mangle", "", "PREROUTING", 'iifname "%s"%s ct state new jump ACL_OUTBOUND_%s' % (name, own, name)])
+        # The connection's ACL rules go ahead of each chain's last rule, so that rule comes first
+        self.fw.append(["filter", "", "ACL_INBOUND_%s" % name, "drop"])
+        self.fw.append(["mangle", "", "ACL_OUTBOUND_%s" % name, "return"])
+        acl = {'device': name, 'nic_ip': '', 'nic_netmask': '',
+               'ingress_rules': obj.get('ingress_rules', []), 'egress_rules': obj.get('egress_rules', [])}
+        CsAcl.AclDevice(acl, self.config).create()
+        # Past ACL_OUTBOUND, traffic from the tunnel meets the tier's ACL_INBOUND, like traffic from a private gateway
+        self.fw.append(["filter", "", "FORWARD", 'iifname "%s" accept' % name])
+        self.fw.append(["mangle", "", "FORWARD", 'oifname "%s" tcp flags syn tcp option maxseg size set rt mtu' % name])
+        self.fw.append(["mangle", "", "FORWARD", 'iifname "%s" tcp flags syn tcp option maxseg size set rt mtu' % name])
+
+        if peer in self.confips:
+            self.confips.remove(peer)
+        routed = CsXfrm.tunnel_cidrs(obj) + CsXfrm.vpn_routes().get(int(obj['connection_id']), [])
+        path = "%s/ipsec.vpn-%s.conf" % (self.confdir, peer)
+        was_policy_based = self.file_has(path, "start_action = trap")
+        old_selectors = self.selectors(path)
+        lines = CsSwanctl.site2site(local_ip, obj, [",".join(routed)])
+        if CsSwanctl.write(path, lines):
+            logging.info("Configured route-based vpn %s %s on %s", obj['local_public_ip'], peer, name)
+        CsSwanctl.load()
+        if was_policy_based or (old_selectors and old_selectors != self.selectors(path)):
+            # Loading a changed connection keeps its established SAs, with their old policies and selectors
+            CsSwanctl.terminate(CsSwanctl.s2s_name(peer))
+            if self.runs_tunnels() and not obj.get('passive'):
+                CsXfrm.initiate(CsSwanctl.s2s_name(peer))
+
+    @staticmethod
+    def selectors(path):
+        try:
+            with open(path) as f:
+                return [line.strip() for line in f if line.strip().startswith(("local_ts", "remote_ts"))]
+        except IOError:
+            return []
+
+    @staticmethod
+    def file_has(path, text):
+        try:
+            with open(path) as f:
+                return text in f.read()
+        except IOError:
+            return False
+
     def deletevpn(self, ip):
         logging.info("Removing VPN configuration for %s", ip)
         if self.swanctl:
             # Unload first: while the trap is installed, guest traffic would bring the SA back up.
+            # A route-based tunnel's interface goes with the stale-interface sweep after this.
             os.remove("%s/ipsec.vpn-%s.conf" % (self.confdir, ip))
             CsSwanctl.load()
             CsSwanctl.terminate(CsSwanctl.s2s_name(ip))
@@ -1195,10 +1270,13 @@ class CsSite2SiteVpn(CsDataBag):
         if rightpeer in self.confips:
             self.confips.remove(rightpeer)
         vpnconffile = "%s/ipsec.vpn-%s.conf" % (self.confdir, rightpeer)
+        was_route_based = self.file_has(vpnconffile, "if_id_in")
         if CsSwanctl.write(vpnconffile, CsSwanctl.site2site(local_ip, obj, peers)):
             logging.info("Configured vpn %s %s", obj['local_public_ip'], rightpeer)
         # Loading installs the trap policies before it returns.
         CsSwanctl.load()
+        if was_route_based:
+            CsSwanctl.terminate(CsSwanctl.s2s_name(rightpeer))
         self.trigger(peerlistarr)
 
     def trigger(self, peerlistarr):
@@ -1558,6 +1636,9 @@ class CsForwardingRules(CsDataBag):
         static_routes = self.getStaticRoutes()
         for static_route in static_routes:
             self.fw.append(["mangle", "front", chain_name, "ip daddr %s return" % static_route['network']])
+        # Unmarked, traffic to a route-based VPN's networks takes the main table and its tunnel routes
+        for cidr in CsXfrm.desired_routes(CsXfrm.tunnels(), {}):
+            self.fw.append(["mangle", "front", chain_name, "ip daddr %s return" % cidr])
 
         self.fw.append(["raw", "", "PREROUTING", 'ip daddr %s tcp dport 21 ct helper set "ftp"' % rule["public_ip"]])
         self.fw.append(["nat", "front", "PREROUTING", "ip daddr %s dnat to %s" % (rule["public_ip"], rule["internal_ip"])])

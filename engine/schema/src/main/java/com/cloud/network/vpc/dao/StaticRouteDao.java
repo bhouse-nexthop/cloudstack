@@ -32,6 +32,8 @@ public interface StaticRouteDao extends GenericDao<StaticRouteVO, Long> {
 
     List<StaticRouteVO> listByGatewayId(long gatewayId);
 
+    List<StaticRouteVO> listByVpnConnectionId(long vpnConnectionId);
+
     long countRoutesByGateway(long gatewayId);
 
 }

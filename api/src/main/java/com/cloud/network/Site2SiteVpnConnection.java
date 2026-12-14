@@ -23,6 +23,8 @@ import org.apache.cloudstack.api.Displayable;
 import org.apache.cloudstack.api.InternalIdentity;
 
 public interface Site2SiteVpnConnection extends ControlledEntity, InternalIdentity, Displayable {
+    int DEFAULT_TUNNEL_MTU = 1400;
+
     enum State {
         Pending, Connecting, Connected, Disconnected, Error, Removed
     }
@@ -37,6 +39,20 @@ public interface Site2SiteVpnConnection extends ControlledEntity, InternalIdenti
     public long getCustomerGatewayId();
 
     public State getState();
+
+    boolean isRouteBased();
+
+    Long getNetworkAclId();
+
+    boolean isNarrowSelectors();
+
+    /**
+     * True if the router routes the customer gateways' CIDR lists through the connection's tunnels. Off, only the
+     * VPC static routes through the connection are routed.
+     */
+    boolean isRouteGatewayCidrs();
+
+    Integer getMtu();
 
     public Date getCreated();
 

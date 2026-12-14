@@ -428,6 +428,49 @@
                 </template>
                 <a-checkbox v-model:checked="form.passive"></a-checkbox>
               </a-form-item>
+              <a-form-item ref="routebased" name="routebased">
+                <template #label>
+                  <tooltip-label :title="$t('label.routebased')" :tooltip="vpnConnectionParams.routebased?.description"/>
+                </template>
+                <a-checkbox v-model:checked="form.routebased"></a-checkbox>
+              </a-form-item>
+              <template v-if="form.routebased">
+                <a-form-item ref="vpnacl" name="vpnacl">
+                  <template #label>
+                    <tooltip-label :title="$t('label.aclid')" :tooltip="vpnConnectionParams.aclid?.description"/>
+                  </template>
+                  <a-select
+                    v-model:value="form.vpnacl"
+                    allowClear
+                    showSearch
+                    optionFilterProp="label"
+                    :filterOption="(input, option) => {
+                      return option.label.toLowerCase().indexOf(input.toLowerCase()) >= 0
+                    }" >
+                    <a-select-option v-for="item in networkAcls" :key="item.id" :value="item.id" :label="`${item.name} ${item.description}`">
+                      <span><strong>{{ item.name }}</strong> ({{ item.description }})</span>
+                    </a-select-option>
+                  </a-select>
+                </a-form-item>
+                <a-form-item ref="mtu" name="mtu">
+                  <template #label>
+                    <tooltip-label :title="$t('label.mtu')" :tooltip="vpnConnectionParams.mtu?.description"/>
+                  </template>
+                  <a-input-number v-model:value="form.mtu" :min="576" :max="1500" placeholder="1400" />
+                </a-form-item>
+                <a-form-item ref="narrowtrafficselectors" name="narrowtrafficselectors">
+                  <template #label>
+                    <tooltip-label :title="$t('label.narrowtrafficselectors')" :tooltip="vpnConnectionParams.narrowtrafficselectors?.description"/>
+                  </template>
+                  <a-checkbox v-model:checked="form.narrowtrafficselectors"></a-checkbox>
+                </a-form-item>
+                <a-form-item ref="routegatewaycidrs" name="routegatewaycidrs">
+                  <template #label>
+                    <tooltip-label :title="$t('label.routegatewaycidrs')" :tooltip="vpnConnectionParams.routegatewaycidrs?.description"/>
+                  </template>
+                  <a-checkbox v-model:checked="form.routegatewaycidrs"></a-checkbox>
+                </a-form-item>
+              </template>
 
               <div :span="24" class="action-button">
                 <a-button @click="modals.vpnConnection = false">{{ $t('label.cancel') }}</a-button>
@@ -854,6 +897,7 @@ export default {
           this.modals.vpnConnection = true
           this.fetchVpnCustomerGateways()
           this.fetchVpnGateways()
+          this.fetchAclList()
           break
         case 'networkAcl':
           this.rules = {
@@ -930,6 +974,21 @@ export default {
           s2svpngatewayid: this.vpnGateways[0] ? this.vpnGateways[0].id : null,
           s2scustomergatewayid: values.vpncustomergateway,
           passive: values.passive ? values.passive : false
+        }
+        if (values.routebased) {
+          params.routebased = true
+          if (values.vpnacl) {
+            params.aclid = values.vpnacl
+          }
+          if (values.mtu) {
+            params.mtu = values.mtu
+          }
+          if (values.narrowtrafficselectors) {
+            params.narrowtrafficselectors = true
+          }
+          if (values.routegatewaycidrs) {
+            params.routegatewaycidrs = true
+          }
         }
         postAPI('createVpnConnection', params).then(response => {
           this.$pollJob({

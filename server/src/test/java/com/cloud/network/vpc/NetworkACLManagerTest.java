@@ -21,6 +21,8 @@ import com.cloud.network.NetworkModel;
 import com.cloud.network.dao.NetworkDao;
 import com.cloud.network.dao.NetworkServiceMapDao;
 import com.cloud.network.dao.NetworkVO;
+import com.cloud.network.dao.Site2SiteVpnConnectionDao;
+import com.cloud.network.vpn.Site2SiteVpnManager;
 import com.cloud.network.element.NetworkACLServiceProvider;
 import com.cloud.network.vpc.NetworkACLItem.State;
 import com.cloud.network.vpc.dao.NetworkACLDao;
@@ -340,6 +342,16 @@ public class NetworkACLManagerTest extends TestCase {
         @Bean
         public MessageBus messageBus() {
             return Mockito.mock(MessageBus.class);
+        }
+
+        @Bean
+        public Site2SiteVpnManager site2SiteVpnManager() {
+            return Mockito.mock(Site2SiteVpnManager.class);
+        }
+
+        @Bean
+        public Site2SiteVpnConnectionDao site2SiteVpnConnectionDao() {
+            return Mockito.mock(Site2SiteVpnConnectionDao.class);
         }
 
         public static class Library implements TypeFilter {

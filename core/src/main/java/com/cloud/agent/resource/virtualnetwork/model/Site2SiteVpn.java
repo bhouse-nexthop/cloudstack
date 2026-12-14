@@ -24,6 +24,13 @@ public class Site2SiteVpn extends ConfigBase {
     private String localPublicIp, localGuestCidr, localPublicGateway, peerGatewayIp, peerGuestCidrList, espPolicy, ikePolicy, ipsecPsk, ikeVersion;
     private Long ikeLifetime, espLifetime;
     private boolean create, dpd, passive, encap, splitConnections;
+    // Boxed, so that a policy-based entry carries none of the route-based keys
+    private Boolean routeBased, narrowSelectors, routeGatewayCidrs;
+    private Long ifId, connectionId;
+    private Integer priority;
+    private AclRule[] ingressRules, egressRules;
+    private Integer mtu;
+    private String insideCidr;
 
     public Site2SiteVpn() {
         super(ConfigBase.SITE2SITEVPN);
@@ -179,4 +186,80 @@ public class Site2SiteVpn extends ConfigBase {
         this.ikeVersion = ikeVersion;
     }
 
+    public boolean isRouteBased() {
+        return Boolean.TRUE.equals(routeBased);
+    }
+
+    public void setRouteBased(boolean routeBased) {
+        this.routeBased = routeBased;
+    }
+
+    public long getIfId() {
+        return ifId == null ? 0 : ifId;
+    }
+
+    public void setIfId(long ifId) {
+        this.ifId = ifId;
+    }
+
+    public long getConnectionId() {
+        return connectionId == null ? 0 : connectionId;
+    }
+
+    public void setConnectionId(long connectionId) {
+        this.connectionId = connectionId;
+    }
+
+    public int getPriority() {
+        return priority == null ? 0 : priority;
+    }
+
+    public void setPriority(int priority) {
+        this.priority = priority;
+    }
+
+    public Integer getMtu() {
+        return mtu;
+    }
+
+    public void setMtu(Integer mtu) {
+        this.mtu = mtu;
+    }
+
+    public boolean isNarrowSelectors() {
+        return Boolean.TRUE.equals(narrowSelectors);
+    }
+
+    public void setNarrowSelectors(boolean narrowSelectors) {
+        this.narrowSelectors = narrowSelectors;
+    }
+
+    public boolean isRouteGatewayCidrs() {
+        return Boolean.TRUE.equals(routeGatewayCidrs);
+    }
+
+    public void setRouteGatewayCidrs(boolean routeGatewayCidrs) {
+        this.routeGatewayCidrs = routeGatewayCidrs;
+    }
+
+    public String getInsideCidr() {
+        return insideCidr;
+    }
+
+    public void setInsideCidr(String insideCidr) {
+        this.insideCidr = insideCidr;
+    }
+
+    public AclRule[] getIngressRules() {
+        return ingressRules;
+    }
+
+    public AclRule[] getEgressRules() {
+        return egressRules;
+    }
+
+    public void setAclRules(AclRule[] ingressRules, AclRule[] egressRules) {
+        this.ingressRules = ingressRules;
+        this.egressRules = egressRules;
+    }
 }

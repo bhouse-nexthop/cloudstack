@@ -35,12 +35,15 @@ import com.cloud.network.NetworkModel;
 import com.cloud.network.dao.NetworkDao;
 import com.cloud.network.dao.NetworkServiceMapDao;
 import com.cloud.network.dao.NetworkVO;
+import com.cloud.network.dao.Site2SiteVpnConnectionDao;
+import com.cloud.network.dao.Site2SiteVpnConnectionVO;
 import com.cloud.network.element.NetworkACLServiceProvider;
 import com.cloud.network.element.NetworkElement;
 import com.cloud.network.element.VpcProvider;
 import com.cloud.network.vpc.NetworkACLItem.State;
 import com.cloud.network.vpc.dao.NetworkACLDao;
 import com.cloud.network.vpc.dao.VpcGatewayDao;
+import com.cloud.network.vpn.Site2SiteVpnManager;
 import com.cloud.offering.NetworkOffering;
 import com.cloud.server.ResourceTag;
 import com.cloud.tags.dao.ResourceTagDao;
@@ -55,6 +58,10 @@ import com.cloud.utils.net.NetUtils;
 
 public class NetworkACLManagerImpl extends ManagerBase implements NetworkACLManager {
 
+    @Inject
+    private Site2SiteVpnManager _s2sVpnMgr;
+    @Inject
+    private Site2SiteVpnConnectionDao _s2sVpnConnectionDao;
     @Inject
     private NetworkModel _networkMgr;
     @Inject
@@ -127,6 +134,10 @@ public class NetworkACLManagerImpl extends ManagerBase implements NetworkACLMana
         }
 
         if (handled && aclApplyStatus) {
+            _s2sVpnMgr.reapplyVpnConnectionsWithAcl(aclId);
+        }
+
+        if (handled && aclApplyStatus) {
             for (final NetworkACLItem rule : rules) {
                 if (rule.getState() == NetworkACLItem.State.Revoke) {
                     removeRule(rule);
@@ -157,6 +168,11 @@ public class NetworkACLManagerImpl extends ManagerBase implements NetworkACLMana
 
         if (pvtGateways != null && pvtGateways.size() > 0) {
             throw new CloudRuntimeException("ACL is still associated with " + pvtGateways.size() + " private gateway(s). Cannot delete network ACL: " + acl.getUuid());
+        }
+
+        final List<Site2SiteVpnConnectionVO> vpnConnections = _s2sVpnConnectionDao.listRouteBasedByNetworkAclId(aclId);
+        if (!vpnConnections.isEmpty()) {
+            throw new CloudRuntimeException("ACL is still associated with " + vpnConnections.size() + " VPN connection(s). Cannot delete network ACL: " + acl.getUuid());
         }
 
         final List<NetworkACLItemVO> aclItems = _networkACLItemDao.listByACL(aclId);

@@ -149,6 +149,8 @@ import com.cloud.network.dao.Site2SiteCustomerGatewayDao;
 import com.cloud.network.dao.Site2SiteCustomerGatewayVO;
 import com.cloud.network.dao.Site2SiteVpnConnectionDao;
 import com.cloud.network.dao.Site2SiteVpnConnectionVO;
+import com.cloud.network.dao.Site2SiteVpnGatewayDao;
+import com.cloud.network.dao.Site2SiteVpnGatewayVO;
 import com.cloud.network.element.NetrisProviderVO;
 import com.cloud.network.element.NetworkACLServiceProvider;
 import com.cloud.network.element.NetworkElement;
@@ -338,6 +340,8 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
     RemoteAccessVpnService remoteAccessVpnMgr;
     @Inject
     Site2SiteVpnConnectionDao site2SiteVpnConnectionDao;
+    @Inject
+    Site2SiteVpnGatewayDao site2SiteVpnGatewayDao;
     @Inject
     Site2SiteCustomerGatewayDao site2SiteCustomerGatewayDao;
     @Inject
@@ -3521,19 +3525,22 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
     @Override
     @DB
     @ActionEvent(eventType = EventTypes.EVENT_STATIC_ROUTE_CREATE, eventDescription = "creating static route", create = true)
-    public StaticRoute createStaticRoute(final Long gatewayId, Long vpcId, final String nextHop, final String cidr) throws NetworkRuleConflictException {
+    public StaticRoute createStaticRoute(final Long gatewayId, Long vpcId, final String nextHop, final Long vpnConnectionId, final String cidr) throws NetworkRuleConflictException {
         final Account caller = CallContext.current().getCallingAccount();
 
         // parameters validation
-        if (gatewayId == null && nextHop == null) {
-            throw new InvalidParameterValueException("one of gatewayId and nextHop must be specified");
+        int targets = (gatewayId != null ? 1 : 0) + (nextHop != null ? 1 : 0) + (vpnConnectionId != null ? 1 : 0);
+        if (targets == 0) {
+            throw new InvalidParameterValueException("one of gatewayId, nextHop and vpnConnectionId must be specified");
         }
 
-        if (gatewayId != null && nextHop != null) {
-            throw new InvalidParameterValueException("Only one of gatewayId and nextHop can be specified");
+        if (targets > 1) {
+            throw new InvalidParameterValueException("Only one of gatewayId, nextHop and vpnConnectionId can be specified");
         }
 
-        if (gatewayId != null) {
+        if (vpnConnectionId != null) {
+            vpcId = getVpcIdOfRouteBasedVpnConnection(vpnConnectionId, vpcId);
+        } else if (gatewayId != null) {
             final VpcGateway gateway = _vpcGatewayDao.findById(gatewayId);
             if (gateway == null) {
                 throw new InvalidParameterValueException("Invalid gateway id is given");
@@ -3592,6 +3599,7 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
             @Override
             public StaticRouteVO doInTransaction(final TransactionStatus status) throws NetworkRuleConflictException {
                 StaticRouteVO newRoute = new StaticRouteVO(gatewayId, cidr, vpc.getId(), vpc.getAccountId(), vpc.getDomainId(), nextHop);
+                newRoute.setVpnConnectionId(vpnConnectionId);
                 logger.debug("Adding static route " + newRoute);
                 newRoute = _staticRouteDao.persist(newRoute);
 
@@ -3605,6 +3613,18 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
                 return newRoute;
             }
         });
+    }
+
+    private long getVpcIdOfRouteBasedVpnConnection(long vpnConnectionId, Long vpcId) {
+        final Site2SiteVpnConnectionVO conn = site2SiteVpnConnectionDao.findById(vpnConnectionId);
+        if (conn == null || !conn.isRouteBased()) {
+            throw new InvalidParameterValueException("A static route can only go through a route-based VPN connection");
+        }
+        final Site2SiteVpnGatewayVO vpnGateway = site2SiteVpnGatewayDao.findById(conn.getVpnGatewayId());
+        if (vpcId != null && !vpcId.equals(vpnGateway.getVpcId())) {
+            throw new InvalidParameterValueException("The VPN connection is not in the given VPC");
+        }
+        return vpnGateway.getVpcId();
     }
 
     private boolean isNextHopValid(String nextHop, Vpc vpc) {
@@ -3691,6 +3711,7 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
         sb.and("id", sb.entity().getId(), SearchCriteria.Op.EQ);
         sb.and("vpcId", sb.entity().getVpcId(), SearchCriteria.Op.EQ);
         sb.and("vpcGatewayId", sb.entity().getVpcGatewayId(), SearchCriteria.Op.EQ);
+        sb.and("vpnConnectionId", sb.entity().getVpnConnectionId(), SearchCriteria.Op.EQ);
         sb.and("state", sb.entity().getState(), SearchCriteria.Op.EQ);
 
         if (tags != null && !tags.isEmpty()) {
@@ -3717,6 +3738,10 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
 
         if (gatewayId != null) {
             sc.addAnd("vpcGatewayId", Op.EQ, gatewayId);
+        }
+
+        if (cmd.getVpnConnectionId() != null) {
+            sc.addAnd("vpnConnectionId", Op.EQ, cmd.getVpnConnectionId());
         }
 
         if (state != null) {

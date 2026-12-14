@@ -19,12 +19,14 @@
 
 package com.cloud.agent.resource.virtualnetwork.facade;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import com.cloud.agent.api.routing.NetworkElementCommand;
 import com.cloud.agent.api.routing.Site2SiteVpnCfgCommand;
 import com.cloud.agent.resource.virtualnetwork.ConfigItem;
 import com.cloud.agent.resource.virtualnetwork.VRScripts;
+import com.cloud.agent.resource.virtualnetwork.model.AclRule;
 import com.cloud.agent.resource.virtualnetwork.model.ConfigBase;
 import com.cloud.agent.resource.virtualnetwork.model.Site2SiteVpn;
 
@@ -37,6 +39,20 @@ public class Site2SiteVpnConfigItem extends AbstractConfigItemFacade {
         final Site2SiteVpn site2siteVpn = new Site2SiteVpn(command.getLocalPublicIp(), command.getLocalGuestCidr(), command.getLocalPublicGateway(), command.getPeerGatewayIp(),
                 command.getPeerGuestCidrList(), command.getEspPolicy(), command.getIkePolicy(), command.getIpsecPsk(), command.getIkeLifetime(), command.getEspLifetime(), command.isCreate(), command.getDpd(),
                 command.isPassive(), command.getEncap(), command.getSplitConnections(), command.getIkeVersion());
+        if (command.isRouteBased()) {
+            site2siteVpn.setRouteBased(true);
+            site2siteVpn.setIfId(command.getIfId());
+            site2siteVpn.setConnectionId(command.getConnectionId());
+            site2siteVpn.setPriority(command.getPriority());
+            site2siteVpn.setMtu(command.getMtu());
+            site2siteVpn.setNarrowSelectors(command.isNarrowSelectors());
+            site2siteVpn.setRouteGatewayCidrs(command.isRouteGatewayCidrs());
+            site2siteVpn.setInsideCidr(command.getInsideCidr());
+            final List<AclRule> ingressRules = new ArrayList<>();
+            final List<AclRule> egressRules = new ArrayList<>();
+            SetNetworkAclConfigItem.splitRules(command.getAclRules() != null ? command.getAclRules() : new String[0], ingressRules, egressRules, logger);
+            site2siteVpn.setAclRules(ingressRules.toArray(new AclRule[0]), egressRules.toArray(new AclRule[0]));
+        }
         return generateConfigItems(site2siteVpn);
     }
 

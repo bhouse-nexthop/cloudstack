@@ -38,6 +38,8 @@ import com.cloud.agent.resource.virtualnetwork.model.TcpAclRule;
 import com.cloud.agent.resource.virtualnetwork.model.UdpAclRule;
 import com.cloud.utils.net.NetUtils;
 
+import org.apache.logging.log4j.Logger;
+
 public class SetNetworkAclConfigItem extends AbstractConfigItemFacade {
 
 
@@ -55,6 +57,18 @@ public class SetNetworkAclConfigItem extends AbstractConfigItemFacade {
 
         final List<AclRule> ingressRules = new ArrayList<AclRule>();
         final List<AclRule> egressRules = new ArrayList<AclRule>();
+        splitRules(aclRules, ingressRules, egressRules, logger);
+
+        final NetworkACL networkACL = new NetworkACL(dev, nic.getMac(), privateGw != null, nic.getIp(), netmask, ingressRules.toArray(new AclRule[ingressRules.size()]),
+                egressRules.toArray(new AclRule[egressRules.size()]));
+        networkACL.setNicIp6Cidr(nic.getIp6Cidr());
+        return generateConfigItems(networkACL);
+    }
+
+    /**
+     * Turns SetNetworkACLCommand's rule strings into ingress and egress rules of the router's databag.
+     */
+    static void splitRules(final String[] aclRules, final List<AclRule> ingressRules, final List<AclRule> egressRules, final Logger logger) {
 
         for (int i = 0; i < aclRules.length; i++) {
             AclRule aclRule;
@@ -89,11 +103,6 @@ public class SetNetworkAclConfigItem extends AbstractConfigItemFacade {
                 egressRules.add(aclRule);
             }
         }
-
-        final NetworkACL networkACL = new NetworkACL(dev, nic.getMac(), privateGw != null, nic.getIp(), netmask, ingressRules.toArray(new AclRule[ingressRules.size()]),
-                egressRules.toArray(new AclRule[egressRules.size()]));
-        networkACL.setNicIp6Cidr(nic.getIp6Cidr());
-        return generateConfigItems(networkACL);
     }
 
     @Override

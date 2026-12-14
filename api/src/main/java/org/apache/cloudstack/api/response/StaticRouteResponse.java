@@ -50,6 +50,10 @@ public class StaticRouteResponse extends BaseResponse implements ControlledEntit
     @Param(description = "IP of VPC gateway the route is created for", since = "4.21.0")
     private String vpcGatewayIp;
 
+    @SerializedName(ApiConstants.S2S_VPN_CONNECTION_ID)
+    @Param(description = "Route-based VPN connection the route goes through", since = "24.0.0")
+    private String vpnConnectionId;
+
     @SerializedName(ApiConstants.NEXT_HOP)
     @Param(description = "Next hop of the static route", since = "4.21.0")
     private String nextHop;
@@ -109,6 +113,10 @@ public class StaticRouteResponse extends BaseResponse implements ControlledEntit
 
     public void setVpcGatewayIp(String vpcGatewayIp) {
         this.vpcGatewayIp = vpcGatewayIp;
+    }
+
+    public void setVpnConnectionId(String vpnConnectionId) {
+        this.vpnConnectionId = vpnConnectionId;
     }
 
     public void setNextHop(String nextHop) {

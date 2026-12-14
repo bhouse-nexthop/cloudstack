@@ -183,6 +183,8 @@ export default {
       }
       if (this.$route.fullPath.startsWith('/vpc')) {
         params.vpcid = this.resource.id
+      } else if (this.$route.fullPath.startsWith('/s2svpnconn')) {
+        params.vpnconnectionid = this.resource.id
       } else {
         params.gatewayid = this.resource.id
       }
@@ -207,6 +209,8 @@ export default {
         if (this.nexthop) {
           params.nexthop = this.nexthop
         }
+      } else if (this.$route.fullPath.startsWith('/s2svpnconn')) {
+        params.vpnconnectionid = this.resource.id
       } else {
         params.gatewayid = this.resource.id
       }

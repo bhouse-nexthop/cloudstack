@@ -18,8 +18,19 @@
  */
 package com.cloud.network.vpn;
 
+import com.cloud.agent.AgentManager;
+import com.cloud.agent.api.Answer;
+import com.cloud.agent.api.GetRouterCapabilitiesCommand;
+import com.cloud.network.dao.NetworkDao;
+import com.cloud.network.dao.NetworkVO;
+import com.cloud.network.router.RouterControlHelper;
 import com.cloud.exception.InvalidParameterValueException;
 import com.cloud.exception.ResourceUnavailableException;
+import com.cloud.network.dao.Site2SiteVpnTunnelDao;
+import com.cloud.network.dao.Site2SiteVpnTunnelVO;
+import com.cloud.network.vpc.dao.NetworkACLDao;
+import com.cloud.network.vpc.dao.StaticRouteDao;
+import org.apache.cloudstack.network.RoutedIpv4Manager;
 import com.cloud.network.Site2SiteVpnConnection;
 import com.cloud.network.Site2SiteVpnConnection.State;
 import com.cloud.network.Site2SiteVpnGateway;
@@ -44,6 +55,8 @@ import com.cloud.user.UserVO;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.utils.net.NetUtils;
 import com.cloud.vm.DomainRouterVO;
+import com.cloud.vm.VirtualMachine;
+import com.cloud.vm.dao.DomainRouterDao;
 import org.apache.cloudstack.acl.SecurityChecker;
 import org.apache.cloudstack.annotation.dao.AnnotationDao;
 import org.apache.cloudstack.api.command.user.vpn.CreateVpnConnectionCmd;
@@ -53,9 +66,11 @@ import org.apache.cloudstack.api.command.user.vpn.DeleteVpnConnectionCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnCustomerGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.DeleteVpnGatewayCmd;
 import org.apache.cloudstack.api.command.user.vpn.ResetVpnConnectionCmd;
+import org.apache.cloudstack.api.command.user.vpn.UpdateVpnConnectionCmd;
 import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.framework.config.ConfigKey;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -107,6 +122,22 @@ public class Site2SiteVpnManagerImplTest {
     private List<Site2SiteVpnServiceProvider> _s2sProviders;
     @Mock
     VpcOfferingServiceMapDao vpcOfferingServiceMapDao;
+    @Mock
+    Site2SiteVpnTunnelDao vpnTunnelDao;
+    @Mock
+    NetworkACLDao networkAclDao;
+    @Mock
+    StaticRouteDao staticRouteDao;
+    @Mock
+    RoutedIpv4Manager routedIpv4Manager;
+    @Mock
+    DomainRouterDao domainRouterDao;
+    @Mock
+    NetworkDao networkDao;
+    @Mock
+    AgentManager agentMgr;
+    @Mock
+    RouterControlHelper routerControlHelper;
 
     @InjectMocks
     private Site2SiteVpnManagerImpl site2SiteVpnManager;
@@ -708,12 +739,19 @@ public class Site2SiteVpnManagerImplTest {
     }
 
     @Test
-    public void testUpdateVpnConnection() {
+    public void testUpdateVpnConnection() throws ResourceUnavailableException {
         when(_vpnConnectionDao.findById(VPN_CONNECTION_ID)).thenReturn(vpnConnection);
         when(_vpnConnectionDao.update(anyLong(), any(Site2SiteVpnConnectionVO.class))).thenReturn(true);
         when(_vpnConnectionDao.findById(VPN_CONNECTION_ID)).thenReturn(vpnConnection);
+        UpdateVpnConnectionCmd cmd = mock(UpdateVpnConnectionCmd.class);
+        when(cmd.getId()).thenReturn(VPN_CONNECTION_ID);
+        when(cmd.getCustomId()).thenReturn("custom-id");
+        when(cmd.getDisplay()).thenReturn(true);
+        when(cmd.getRouteBased()).thenReturn(null);
+        when(cmd.getMtu()).thenReturn(null);
+        when(cmd.getNarrowTrafficSelectors()).thenReturn(null);
 
-        Site2SiteVpnConnection result = site2SiteVpnManager.updateVpnConnection(VPN_CONNECTION_ID, "custom-id", true);
+        Site2SiteVpnConnection result = site2SiteVpnManager.updateVpnConnection(cmd);
 
         assertNotNull(result);
     }
@@ -941,5 +979,154 @@ public class Site2SiteVpnManagerImplTest {
         java.util.Set<String> result = site2SiteVpnManager.getObsoleteVpnGatewayParameters(gw);
         assertFalse("Should detect obsolete encryption in ESP policy", result.isEmpty());
         assertEquals("Should detect obsolete encryption in ESP policy", "[3des]", result.toString());
+    }
+
+    @Test
+    public void validateInsideCidrAcceptsAFreeSlash30AndSlash31() {
+        when(_vpnConnectionDao.listByVpnGatewayId(VPN_GATEWAY_ID)).thenReturn(List.of());
+        Assert.assertEquals("192.168.255.0/30", site2SiteVpnManager.validateInsideCidr("192.168.255.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+        Assert.assertEquals("192.168.255.4/31", site2SiteVpnManager.validateInsideCidr("192.168.255.4/31", vpc, customerGateway, VPN_GATEWAY_ID, null));
+        Assert.assertNull(site2SiteVpnManager.validateInsideCidr(null, vpc, customerGateway, VPN_GATEWAY_ID, null));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void validateInsideCidrRefusesOtherSizes() {
+        site2SiteVpnManager.validateInsideCidr("192.168.255.0/29", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void validateInsideCidrRefusesAHostAddress() {
+        site2SiteVpnManager.validateInsideCidr("192.168.255.1/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void validateInsideCidrRefusesTheVpcCidr() {
+        site2SiteVpnManager.validateInsideCidr("10.0.1.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void validateInsideCidrRefusesTheCustomerGatewayCidr() {
+        site2SiteVpnManager.validateInsideCidr("192.168.1.4/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    @Test
+    public void validateInsideCidrRefusesAnotherTunnelsCidrButNotItsOwn() {
+        Site2SiteVpnTunnelVO other = mock(Site2SiteVpnTunnelVO.class);
+        when(other.getId()).thenReturn(9L);
+        when(other.getInsideCidr()).thenReturn("192.168.255.0/30");
+        when(_vpnConnectionDao.listByVpnGatewayId(VPN_GATEWAY_ID)).thenReturn(List.of(vpnConnection));
+        when(vpnTunnelDao.listByVpnConnectionId(anyLong())).thenReturn(List.of(other));
+        Assert.assertEquals("192.168.255.0/30", site2SiteVpnManager.validateInsideCidr("192.168.255.0/30", vpc, customerGateway, VPN_GATEWAY_ID, 9L));
+        Assert.assertThrows(InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateInsideCidr("192.168.255.0/31", vpc, customerGateway, VPN_GATEWAY_ID, null));
+    }
+
+    @Test
+    public void validateTunnelMtuBounds() {
+        site2SiteVpnManager.validateTunnelMtu(null);
+        site2SiteVpnManager.validateTunnelMtu(576);
+        site2SiteVpnManager.validateTunnelMtu(1500);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateTunnelMtu(575));
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateTunnelMtu(1501));
+    }
+
+    private UpdateVpnConnectionCmd updateCmd(Boolean routeBased, Integer mtu, Boolean narrow) {
+        UpdateVpnConnectionCmd cmd = mock(UpdateVpnConnectionCmd.class);
+        when(cmd.getId()).thenReturn(VPN_CONNECTION_ID);
+        when(cmd.getCustomId()).thenReturn(null);
+        when(cmd.getDisplay()).thenReturn(null);
+        when(cmd.getRouteBased()).thenReturn(routeBased);
+        when(cmd.getMtu()).thenReturn(mtu);
+        when(cmd.getNarrowTrafficSelectors()).thenReturn(narrow);
+        return cmd;
+    }
+
+    @Test
+    public void updatePolicyBasedIgnoresTheFormsMtuAndSelectors() throws ResourceUnavailableException {
+        when(_vpnConnectionDao.findById(VPN_CONNECTION_ID)).thenReturn(vpnConnection);
+        site2SiteVpnManager.updateVpnConnection(updateCmd(null, 1400, false));
+        Assert.assertNull(vpnConnection.getMtu());
+        Assert.assertFalse(vpnConnection.isNarrowSelectors());
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void updatePolicyBasedRefusesNarrowSelectors() throws ResourceUnavailableException {
+        when(_vpnConnectionDao.findById(VPN_CONNECTION_ID)).thenReturn(vpnConnection);
+        site2SiteVpnManager.updateVpnConnection(updateCmd(null, null, true));
+    }
+
+    private NetworkVO tier(String name, String cidr) {
+        NetworkVO tier = mock(NetworkVO.class);
+        when(tier.getName()).thenReturn(name);
+        when(tier.getCidr()).thenReturn(cidr);
+        return tier;
+    }
+
+    @Test
+    public void validateGatewayCidrRoutesAcceptsCidrsOutsideTheVpc() {
+        NetworkVO t1 = tier("t1", "10.0.1.0/24");
+        when(networkDao.listByVpc(VPC_ID)).thenReturn(List.of(t1));
+        site2SiteVpnManager.validateGatewayCidrRoutes(vpc, "gw", "192.168.1.0/24, 172.16.0.0/12");
+    }
+
+    @Test
+    public void validateGatewayCidrRoutesRefusesADefaultRoute() {
+        when(networkDao.listByVpc(VPC_ID)).thenReturn(List.of());
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateGatewayCidrRoutes(vpc, "gw", "192.168.1.0/24,0.0.0.0/0"));
+    }
+
+    @Test
+    public void validateGatewayCidrRoutesRefusesTheVpcAndItsTiers() {
+        NetworkVO t1 = tier("t1", "172.20.1.0/24");
+        when(networkDao.listByVpc(VPC_ID)).thenReturn(List.of(t1));
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateGatewayCidrRoutes(vpc, "gw", "10.0.5.0/24"));
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateGatewayCidrRoutes(vpc, "gw", "172.20.0.0/16"));
+    }
+
+    private DomainRouterVO router(VirtualMachine.State state, String capabilities, boolean result) {
+        DomainRouterVO router = mock(DomainRouterVO.class);
+        when(router.getId()).thenReturn(11L);
+        when(router.getHostId()).thenReturn(12L);
+        when(router.getInstanceName()).thenReturn("r-11-VM");
+        when(router.getState()).thenReturn(state);
+        when(domainRouterDao.listByVpcId(VPC_ID)).thenReturn(List.of(router));
+        when(agentMgr.easySend(anyLong(), any(GetRouterCapabilitiesCommand.class))).thenReturn(new Answer(null, result, capabilities));
+        return router;
+    }
+
+    @Test
+    public void validateRoutersSupportRouteBasedAcceptsARouterWithSwanctl() {
+        router(VirtualMachine.State.Running, "swanctl\n", true);
+        site2SiteVpnManager.validateRoutersSupportRouteBased(vpc);
+    }
+
+    @Test
+    public void validateRoutersSupportRouteBasedRefusesAnOldRouter() {
+        router(VirtualMachine.State.Running, "", true);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateRoutersSupportRouteBased(vpc));
+        router(VirtualMachine.State.Running, "get_router_capabilities.sh: not found", false);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateRoutersSupportRouteBased(vpc));
+    }
+
+    @Test
+    public void validateRoutersSupportRouteBasedRefusesWithoutAnAnswer() {
+        router(VirtualMachine.State.Running, "", true);
+        when(agentMgr.easySend(anyLong(), any(GetRouterCapabilitiesCommand.class))).thenReturn(null);
+        Assert.assertThrows(InvalidParameterValueException.class, () -> site2SiteVpnManager.validateRoutersSupportRouteBased(vpc));
+    }
+
+    @Test
+    public void validateRoutersSupportRouteBasedSkipsAStoppedRouter() {
+        router(VirtualMachine.State.Stopped, "", false);
+        site2SiteVpnManager.validateRoutersSupportRouteBased(vpc);
+        verify(agentMgr, never()).easySend(anyLong(), any(GetRouterCapabilitiesCommand.class));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void updatePolicyBasedRefusesGatewayCidrRoutes() throws ResourceUnavailableException {
+        when(_vpnConnectionDao.findById(VPN_CONNECTION_ID)).thenReturn(vpnConnection);
+        UpdateVpnConnectionCmd cmd = updateCmd(null, null, null);
+        when(cmd.getRouteGatewayCidrs()).thenReturn(true);
+        site2SiteVpnManager.updateVpnConnection(cmd);
     }
 }

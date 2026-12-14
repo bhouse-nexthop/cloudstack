@@ -25,6 +25,7 @@ import org.apache.cloudstack.api.BaseListTaggedResourcesCmd;
 import org.apache.cloudstack.api.Parameter;
 import org.apache.cloudstack.api.response.ListResponse;
 import org.apache.cloudstack.api.response.PrivateGatewayResponse;
+import org.apache.cloudstack.api.response.Site2SiteVpnConnectionResponse;
 import org.apache.cloudstack.api.response.StaticRouteResponse;
 import org.apache.cloudstack.api.response.VpcResponse;
 
@@ -47,6 +48,10 @@ public class ListStaticRoutesCmd extends BaseListTaggedResourcesCmd {
     @Parameter(name = ApiConstants.GATEWAY_ID, type = CommandType.UUID, entityType = PrivateGatewayResponse.class, description = "List static routes by gateway ID")
     private Long gatewayId;
 
+    @Parameter(name = ApiConstants.S2S_VPN_CONNECTION_ID, type = CommandType.UUID, entityType = Site2SiteVpnConnectionResponse.class,
+            description = "List static routes through a route-based VPN connection", since = "24.0.0")
+    private Long vpnConnectionId;
+
     @Parameter(name = ApiConstants.STATE, type = CommandType.STRING, description = "List static routes by state")
     private String state;
 
@@ -60,6 +65,10 @@ public class ListStaticRoutesCmd extends BaseListTaggedResourcesCmd {
 
     public Long getGatewayId() {
         return gatewayId;
+    }
+
+    public Long getVpnConnectionId() {
+        return vpnConnectionId;
     }
 
     public String getState() {

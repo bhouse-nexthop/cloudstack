@@ -48,6 +48,8 @@ public class Site2SiteVpnConnectionDaoImpl extends GenericDaoBase<Site2SiteVpnCo
         AllFieldsSearch = createSearchBuilder();
         AllFieldsSearch.and("customerGatewayId", AllFieldsSearch.entity().getCustomerGatewayId(), SearchCriteria.Op.EQ);
         AllFieldsSearch.and("vpnGatewayId", AllFieldsSearch.entity().getVpnGatewayId(), SearchCriteria.Op.EQ);
+        AllFieldsSearch.and("networkAclId", AllFieldsSearch.entity().getNetworkAclId(), SearchCriteria.Op.EQ);
+        AllFieldsSearch.and("routeBased", AllFieldsSearch.entity().isRouteBased(), SearchCriteria.Op.EQ);
         AllFieldsSearch.done();
 
         VpcSearch = createSearchBuilder();
@@ -68,6 +70,14 @@ public class Site2SiteVpnConnectionDaoImpl extends GenericDaoBase<Site2SiteVpnCo
     public List<Site2SiteVpnConnectionVO> listByVpnGatewayId(long id) {
         SearchCriteria<Site2SiteVpnConnectionVO> sc = AllFieldsSearch.create();
         sc.setParameters("vpnGatewayId", id);
+        return listBy(sc);
+    }
+
+    @Override
+    public List<Site2SiteVpnConnectionVO> listRouteBasedByNetworkAclId(long networkAclId) {
+        SearchCriteria<Site2SiteVpnConnectionVO> sc = AllFieldsSearch.create();
+        sc.setParameters("networkAclId", networkAclId);
+        sc.setParameters("routeBased", true);
         return listBy(sc);
     }
 

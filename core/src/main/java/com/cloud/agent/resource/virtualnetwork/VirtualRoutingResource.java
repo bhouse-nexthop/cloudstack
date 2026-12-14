@@ -68,6 +68,7 @@ import com.cloud.agent.api.CheckS2SVpnConnectionsCommand;
 import com.cloud.agent.api.GetDomRVersionAnswer;
 import com.cloud.agent.api.GetDomRVersionCmd;
 import com.cloud.agent.api.GetRouterAlertsAnswer;
+import com.cloud.agent.api.GetRouterCapabilitiesCommand;
 import com.cloud.agent.api.routing.AggregationControlCommand;
 import com.cloud.agent.api.routing.AggregationControlCommand.Action;
 import com.cloud.agent.api.routing.GetRouterAlertsCommand;
@@ -228,6 +229,8 @@ public class VirtualRoutingResource {
             return execute((CheckRouterCommand)cmd);
         } else if (cmd instanceof GetDomRVersionCmd) {
             return execute((GetDomRVersionCmd)cmd);
+        } else if (cmd instanceof GetRouterCapabilitiesCommand) {
+            return execute((GetRouterCapabilitiesCommand)cmd);
         } else if (cmd instanceof CheckS2SVpnConnectionsCommand) {
             return execute((CheckS2SVpnConnectionsCommand)cmd);
         } else if (cmd instanceof GetRouterAlertsCommand) {
@@ -528,6 +531,12 @@ public class VirtualRoutingResource {
             return new GetDomRVersionAnswer(cmd, result.getDetails());
         }
         return new GetDomRVersionAnswer(cmd, result.getDetails(), lines[0], lines[1]);
+    }
+
+    private Answer execute(GetRouterCapabilitiesCommand cmd) {
+        // A router started before the upgrade has no such script: that fails the answer, meaning no capabilities
+        final ExecutionResult result = _vrDeployer.executeInVR(cmd.getRouterAccessIp(), VRScripts.ROUTER_CAPABILITIES, null);
+        return new Answer(cmd, result.isSuccess(), result.getDetails());
     }
 
     public boolean configureHostParams(final Map<String, String> params) {

@@ -38,6 +38,16 @@ public class Site2SiteVpnCfgCommand extends NetworkElementCommand {
     private boolean splitConnections;
     private String ikeVersion;
 
+    private boolean routeBased;
+    private long ifId;
+    private long connectionId;
+    private int priority;
+    private Integer mtu;
+    private boolean narrowSelectors;
+    private boolean routeGatewayCidrs;
+    private String insideCidr;
+    private String[] aclRules;
+
     @Override
     public boolean executeInSequence() {
         return true;
@@ -194,5 +204,77 @@ public class Site2SiteVpnCfgCommand extends NetworkElementCommand {
 
     public void setIkeVersion(String ikeVersion) {
         this.ikeVersion = ikeVersion;
+    }
+    public boolean isRouteBased() {
+        return routeBased;
+    }
+
+    public void setRouteBased(boolean routeBased) {
+        this.routeBased = routeBased;
+    }
+
+    public long getIfId() {
+        return ifId;
+    }
+
+    public void setIfId(long ifId) {
+        this.ifId = ifId;
+    }
+
+    public long getConnectionId() {
+        return connectionId;
+    }
+
+    public void setConnectionId(long connectionId) {
+        this.connectionId = connectionId;
+    }
+
+    public int getPriority() {
+        return priority;
+    }
+
+    public void setPriority(int priority) {
+        this.priority = priority;
+    }
+
+    public Integer getMtu() {
+        return mtu;
+    }
+
+    public void setMtu(Integer mtu) {
+        this.mtu = mtu;
+    }
+
+    public boolean isNarrowSelectors() {
+        return narrowSelectors;
+    }
+
+    public void setNarrowSelectors(boolean narrowSelectors) {
+        this.narrowSelectors = narrowSelectors;
+    }
+
+    public boolean isRouteGatewayCidrs() {
+        return routeGatewayCidrs;
+    }
+
+    public void setRouteGatewayCidrs(boolean routeGatewayCidrs) {
+        this.routeGatewayCidrs = routeGatewayCidrs;
+    }
+
+    public String getInsideCidr() {
+        return insideCidr;
+    }
+
+    public void setInsideCidr(String insideCidr) {
+        this.insideCidr = insideCidr;
+    }
+
+    /** The connection's ACL rules in SetNetworkACLCommand's format, for a route-based tunnel. */
+    public String[] getAclRules() {
+        return aclRules;
+    }
+
+    public void setAclRules(String[] aclRules) {
+        this.aclRules = aclRules;
     }
 }

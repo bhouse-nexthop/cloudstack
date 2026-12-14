@@ -26,6 +26,7 @@ import org.apache.cloudstack.api.BaseAsyncCreateCmd;
 import org.apache.cloudstack.api.Parameter;
 import org.apache.cloudstack.api.ServerApiException;
 import org.apache.cloudstack.api.response.PrivateGatewayResponse;
+import org.apache.cloudstack.api.response.Site2SiteVpnConnectionResponse;
 import org.apache.cloudstack.api.response.StaticRouteResponse;
 import org.apache.cloudstack.api.response.VpcResponse;
 import org.apache.cloudstack.context.CallContext;
@@ -35,6 +36,8 @@ import com.cloud.exception.InvalidParameterValueException;
 import com.cloud.exception.NetworkRuleConflictException;
 import com.cloud.exception.ResourceAllocationException;
 import com.cloud.exception.ResourceUnavailableException;
+import com.cloud.network.Site2SiteVpnConnection;
+import com.cloud.network.Site2SiteVpnGateway;
 import com.cloud.network.vpc.StaticRoute;
 import com.cloud.network.vpc.Vpc;
 import com.cloud.network.vpc.VpcGateway;
@@ -62,6 +65,13 @@ public class CreateStaticRouteCmd extends BaseAsyncCreateCmd {
             since = "4.21.0")
     private String nextHop;
 
+    @Parameter(name = ApiConstants.S2S_VPN_CONNECTION_ID,
+            type = CommandType.UUID,
+            entityType = Site2SiteVpnConnectionResponse.class,
+            description = "Route-based site-to-site VPN connection the route goes through. Mutually exclusive with the gatewayid and nexthop parameters",
+            since = "24.0.0")
+    private Long vpnConnectionId;
+
     @Parameter(name = ApiConstants.CIDR, required = true, type = CommandType.STRING, description = "Static route CIDR")
     private String cidr;
 
@@ -80,6 +90,10 @@ public class CreateStaticRouteCmd extends BaseAsyncCreateCmd {
         return nextHop;
     }
 
+    public Long getVpnConnectionId() {
+        return vpnConnectionId;
+    }
+
     public String getCidr() {
         return cidr;
     }
@@ -90,7 +104,7 @@ public class CreateStaticRouteCmd extends BaseAsyncCreateCmd {
     @Override
     public void create() throws ResourceAllocationException {
         try {
-            StaticRoute result = _vpcService.createStaticRoute(getGatewayId(), getVpcId(), getNextHop(), getCidr());
+            StaticRoute result = _vpcService.createStaticRoute(getGatewayId(), getVpcId(), getNextHop(), getVpnConnectionId(), getCidr());
             setEntityId(result.getId());
             setEntityUuid(result.getUuid());
         } catch (NetworkRuleConflictException ex) {
@@ -158,6 +172,13 @@ public class CreateStaticRouteCmd extends BaseAsyncCreateCmd {
                 throw new InvalidParameterValueException("Invalid vpc id is specified");
             }
             return vpc.getId();
+        } else if (vpnConnectionId != null) {
+            Site2SiteVpnConnection conn = _entityMgr.findById(Site2SiteVpnConnection.class, vpnConnectionId);
+            Site2SiteVpnGateway vpnGateway = conn != null ? _entityMgr.findById(Site2SiteVpnGateway.class, conn.getVpnGatewayId()) : null;
+            if (vpnGateway == null) {
+                throw new InvalidParameterValueException("Invalid VPN connection id is specified");
+            }
+            return vpnGateway.getVpcId();
         }
         throw new InvalidParameterValueException("One of vpcId or gatewayId must be specified");
     }

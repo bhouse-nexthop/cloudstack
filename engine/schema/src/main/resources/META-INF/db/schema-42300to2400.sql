@@ -440,3 +440,38 @@ CREATE TABLE IF NOT EXISTS `cloud`.`kubernetes_cluster_migrations` (
     CONSTRAINT `fk_kubernetes_cluster_migrations__cluster_id` FOREIGN KEY (`cluster_id`) REFERENCES `kubernetes_cluster`(`id`) ON DELETE CASCADE,
     UNIQUE KEY `uc_kubernetes_cluster_migrations__cluster_id__migration_id` (`cluster_id`, `migration_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+-- Route-based site-to-site VPN: an XFRM interface per tunnel, an ACL list and routes on the connection
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_connection', 'route_based', 'tinyint(1) NOT NULL DEFAULT 0 COMMENT "1 if the connection uses XFRM interfaces and routes instead of IPsec policies"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_connection', 'network_acl_id', 'bigint unsigned DEFAULT NULL COMMENT "ACL list applied on the tunnel interfaces of a route-based connection"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_connection', 'narrow_selectors', 'tinyint(1) NOT NULL DEFAULT 0 COMMENT "1 to negotiate the VPC and peer CIDRs instead of 0.0.0.0/0"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_connection', 'route_gateway_cidrs', 'tinyint(1) NOT NULL DEFAULT 0 COMMENT "1 to route the customer gateway CIDR lists through the tunnels of a route-based connection"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.s2s_vpn_connection', 'mtu', 'int unsigned DEFAULT NULL COMMENT "MTU of the tunnel interfaces; NULL for the default"');
+CALL `cloud`.`IDEMPOTENT_ADD_COLUMN`('cloud.static_routes', 'vpn_connection_id', 'bigint unsigned DEFAULT NULL COMMENT "route-based VPN connection the route goes through"');
+
+CREATE TABLE IF NOT EXISTS `cloud`.`s2s_vpn_tunnel` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `uuid` varchar(40) NOT NULL,
+  `vpn_connection_id` bigint unsigned NOT NULL COMMENT 'route-based VPN connection',
+  `customer_gateway_id` bigint unsigned NOT NULL COMMENT 'peer of this tunnel',
+  `priority` int unsigned NOT NULL DEFAULT 0 COMMENT 'lower is preferred for routes',
+  `inside_cidr` varchar(18) DEFAULT NULL COMMENT '/30 or /31 on the tunnel interface',
+  `peer_asn` bigint unsigned DEFAULT NULL COMMENT 'BGP peer AS number',
+  `bgp_password` varchar(255) DEFAULT NULL COMMENT 'encrypted BGP password',
+  `bfd` tinyint(1) NOT NULL DEFAULT 0 COMMENT '1 to run BFD with the BGP peer',
+  `state` varchar(32) NOT NULL DEFAULT 'Pending' COMMENT 'last state reported by the router',
+  `established` datetime DEFAULT NULL COMMENT 'when the IKE SA came up',
+  `last_rekey` datetime DEFAULT NULL COMMENT 'when the CHILD SA was last installed',
+  `bytes_in` bigint unsigned NOT NULL DEFAULT 0,
+  `bytes_out` bigint unsigned NOT NULL DEFAULT 0,
+  `packets_in` bigint unsigned NOT NULL DEFAULT 0,
+  `packets_out` bigint unsigned NOT NULL DEFAULT 0,
+  `last_error` varchar(1024) DEFAULT NULL COMMENT 'last error the router logged for the tunnel',
+  `status_updated` datetime DEFAULT NULL COMMENT 'when the router last reported',
+  `created` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uc_s2s_vpn_tunnel__uuid` (`uuid`),
+  UNIQUE KEY `uc_s2s_vpn_tunnel__connection_customer_gateway` (`vpn_connection_id`, `customer_gateway_id`),
+  CONSTRAINT `fk_s2s_vpn_tunnel__vpn_connection_id` FOREIGN KEY (`vpn_connection_id`) REFERENCES `s2s_vpn_connection`(`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_s2s_vpn_tunnel__customer_gateway_id` FOREIGN KEY (`customer_gateway_id`) REFERENCES `s2s_customer_gateway`(`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COMMENT='tunnels of route-based site-to-site VPN connections';

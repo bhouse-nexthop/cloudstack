@@ -48,6 +48,9 @@ public class StaticRouteVO implements StaticRoute {
     @Column(name = "next_hop")
     private String nextHop;
 
+    @Column(name = "vpn_connection_id", updatable = false)
+    private Long vpnConnectionId;
+
     @Column(name = "cidr")
     private String cidr;
 
@@ -113,6 +116,15 @@ public class StaticRouteVO implements StaticRoute {
     @Override
     public String getNextHop() {
         return nextHop;
+    }
+
+    @Override
+    public Long getVpnConnectionId() {
+        return vpnConnectionId;
+    }
+
+    public void setVpnConnectionId(Long vpnConnectionId) {
+        this.vpnConnectionId = vpnConnectionId;
     }
 
     @Override

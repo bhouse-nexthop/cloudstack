@@ -191,6 +191,8 @@ import com.cloud.network.dao.RouterHealthCheckResultVO;
 import com.cloud.network.dao.Site2SiteCustomerGatewayDao;
 import com.cloud.network.dao.Site2SiteVpnConnectionDao;
 import com.cloud.network.dao.Site2SiteVpnConnectionVO;
+import com.cloud.network.dao.Site2SiteVpnTunnelDao;
+import com.cloud.network.dao.Site2SiteVpnTunnelVO;
 import com.cloud.network.dao.VirtualRouterProviderDao;
 import com.cloud.network.lb.LoadBalancingRule;
 import com.cloud.network.lb.LoadBalancingRule.LbDestination;
@@ -323,6 +325,7 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
     @Inject protected VirtualRouterProviderDao _vrProviderDao;
     @Inject ManagementServerHostDao _msHostDao;
     @Inject Site2SiteCustomerGatewayDao _s2sCustomerGatewayDao;
+    @Inject Site2SiteVpnTunnelDao _s2sVpnTunnelDao;
     @Inject Site2SiteVpnConnectionDao _s2sVpnConnectionDao;
     @Inject Site2SiteVpnManager _s2sVpnMgr;
     @Inject NetworkService _networkSvc;
@@ -816,6 +819,12 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
                     && conn.getState() != Site2SiteVpnConnection.State.Connecting) {
                     continue;
                 }
+                if (conn.isRouteBased()) {
+                    for (final Site2SiteVpnTunnelVO tunnel : _s2sVpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+                        ipList.add(_s2sCustomerGatewayDao.findById(tunnel.getCustomerGatewayId()).getGatewayIp());
+                    }
+                    continue;
+                }
                 final Site2SiteCustomerGateway gw = _s2sCustomerGatewayDao.findById(conn.getCustomerGatewayId());
                 ipList.add(gw.getGatewayIp());
             }
@@ -853,7 +862,20 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
                         final Site2SiteVpnConnection.State oldState = conn.getState();
                         final Site2SiteCustomerGateway gw = _s2sCustomerGatewayDao.findById(conn.getCustomerGatewayId());
 
-                        if (answer.isIPPresent(gw.getGatewayIp())) {
+                        if (conn.isRouteBased()) {
+                            Boolean connected = updateTunnelStates(conn, answer);
+                            if (connected != null) {
+                                conn.setState(connected ? Site2SiteVpnConnection.State.Connected : Site2SiteVpnConnection.State.Disconnected);
+                                _s2sVpnConnectionDao.persist(conn);
+                                if (oldState != conn.getState()) {
+                                    final String title = "Site-to-site Vpn Connection to " + gw.getName() + " just switched from " + oldState + " to " + conn.getState();
+                                    final String context = String.format("Site-to-site Vpn Connection %s (route-based) on router %s(%s) just switched from %s to %s",
+                                            conn, router.getHostName(), router, oldState, conn.getState());
+                                    logger.info(context);
+                                    _alertMgr.sendAlert(AlertManager.AlertType.ALERT_TYPE_DOMAIN_ROUTER, router.getDataCenterId(), router.getPodIdToDeployIn(), title, context);
+                                }
+                            }
+                        } else if (answer.isIPPresent(gw.getGatewayIp())) {
                             if (answer.isConnected(gw.getGatewayIp())) {
                                 conn.setState(Site2SiteVpnConnection.State.Connected);
                             } else {
@@ -873,6 +895,80 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
                         _s2sVpnConnectionDao.releaseFromLockTable(lock.getId());
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Stores what the router reported for each tunnel of a route-based connection.
+     * @return whether any tunnel is up, or null if the router reported none of them
+     */
+    private Boolean updateTunnelStates(final Site2SiteVpnConnectionVO conn, final CheckS2SVpnConnectionsAnswer answer) {
+        Boolean anyConnected = null;
+        for (final Site2SiteVpnTunnelVO tunnel : _s2sVpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+            final String ip = _s2sCustomerGatewayDao.findById(tunnel.getCustomerGatewayId()).getGatewayIp();
+            if (!answer.isIPPresent(ip)) {
+                continue;
+            }
+            final boolean connected = answer.isConnected(ip);
+            anyConnected = Boolean.TRUE.equals(anyConnected) || connected;
+            applyTunnelStatus(tunnel, connected, answer.getDetail(ip), new Date());
+            _s2sVpnTunnelDao.update(tunnel.getId(), tunnel);
+        }
+        return anyConnected;
+    }
+
+    /**
+     * Parses the router's detail for a route-based tunnel: free text, then key=value fields, all separated by ";".
+     * Fields an older router does not send keep their last value.
+     */
+    protected static void applyTunnelStatus(final Site2SiteVpnTunnelVO tunnel, final boolean connected, final String detail, final Date now) {
+        tunnel.setState((connected ? Site2SiteVpnConnection.State.Connected : Site2SiteVpnConnection.State.Disconnected).toString());
+        tunnel.setStatusUpdated(now);
+        if (!connected) {
+            tunnel.setEstablished(null);
+        }
+        if (detail == null) {
+            return;
+        }
+        for (final String field : detail.split(";")) {
+            final String[] kv = field.split("=", 2);
+            if (kv.length != 2 || kv[1].isEmpty()) {
+                continue;
+            }
+            try {
+                switch (kv[0]) {
+                case "state":
+                    if (!connected) {
+                        tunnel.setState(kv[1]);
+                    }
+                    break;
+                case "established":
+                    tunnel.setEstablished(new Date(Long.parseLong(kv[1]) * 1000));
+                    break;
+                case "rekey":
+                    tunnel.setLastRekey(new Date(Long.parseLong(kv[1]) * 1000));
+                    break;
+                case "bytesin":
+                    tunnel.setBytesIn(Long.parseLong(kv[1]));
+                    break;
+                case "bytesout":
+                    tunnel.setBytesOut(Long.parseLong(kv[1]));
+                    break;
+                case "packetsin":
+                    tunnel.setPacketsIn(Long.parseLong(kv[1]));
+                    break;
+                case "packetsout":
+                    tunnel.setPacketsOut(Long.parseLong(kv[1]));
+                    break;
+                case "error":
+                    tunnel.setLastError("none".equals(kv[1]) ? null : StringUtils.left(kv[1], 1024));
+                    break;
+                default:
+                    break;
+                }
+            } catch (final NumberFormatException e) {
+                // a malformed counter keeps its last value
             }
         }
     }

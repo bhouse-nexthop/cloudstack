@@ -94,6 +94,28 @@ class TestCsSwanctl(unittest.TestCase):
         self.assertEqual(self._values(lines, 'dpd_timeout'), ['120s'])
         self.assertEqual(self._values(lines, 'dpd_action'), ['restart', 'restart'])
 
+    def test_site2site_route_based(self):
+        vpn = self._vpn(route_based=True, if_id=5)
+        lines = CsSwanctl.site2site('172.16.1.1', vpn, ['10.2.1.0/24,10.9.0.0/16'])
+        self.assertEqual(self._values(lines, 'local_ts'), ['0.0.0.0/0'])
+        self.assertEqual(self._values(lines, 'remote_ts'), ['0.0.0.0/0'])
+        self.assertEqual(self._values(lines, 'if_id_in'), ['5'])
+        self.assertEqual(self._values(lines, 'if_id_out'), ['5'])
+        self.assertEqual(self._values(lines, 'start_action'), ['start'])
+        self.assertEqual(self._values(lines, 'close_action'), ['start'])
+        self.assertEqual(self._values(lines, 'dpd_action'), ['restart'])
+        self.assertEqual(self._values(lines, 'dpd_delay'), ['30s'])
+        self.assertEqual(self._values(lines, 'keyingtries'), ['0'])
+        self.assertEqual(self._values(lines, 'updown'), [CsSwanctl.XFRM_UPDOWN])
+
+    def test_site2site_route_based_narrow_passive(self):
+        vpn = self._vpn(route_based=True, if_id=7, narrow_selectors=True, passive=True)
+        lines = CsSwanctl.site2site('172.16.1.1', vpn, ['10.2.1.0/24,10.9.0.0/16'])
+        self.assertEqual(self._values(lines, 'local_ts'), ['10.1.1.0/24'])
+        self.assertEqual(self._values(lines, 'remote_ts'), ['10.2.1.0/24,10.9.0.0/16'])
+        self.assertEqual(self._values(lines, 'start_action'), ['none'])
+        self.assertEqual(self._values(lines, 'close_action'), ['none'])
+
     def test_site2site_short_lifetime(self):
         # ipsec.conf counted lifetimes in minutes and never rekeyed inside the margin
         vpn = self._vpn(ike_lifetime=499, esp_lifetime=601)

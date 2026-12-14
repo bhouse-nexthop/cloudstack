@@ -26,6 +26,7 @@ import org.apache.cloudstack.api.ServerApiException;
 import org.apache.cloudstack.api.response.NetworkACLResponse;
 import org.apache.cloudstack.api.response.NetworkResponse;
 import org.apache.cloudstack.api.response.PrivateGatewayResponse;
+import org.apache.cloudstack.api.response.Site2SiteVpnConnectionResponse;
 import org.apache.cloudstack.api.response.SuccessResponse;
 import org.apache.cloudstack.context.CallContext;
 
@@ -50,6 +51,10 @@ public class ReplaceNetworkACLListCmd extends BaseAsyncCmd {
     @Parameter(name = ApiConstants.GATEWAY_ID, type = CommandType.UUID, entityType = PrivateGatewayResponse.class, description = "The ID of the private gateway")
     private Long privateGatewayId;
 
+    @Parameter(name = ApiConstants.S2S_VPN_CONNECTION_ID, type = CommandType.UUID, entityType = Site2SiteVpnConnectionResponse.class, since = "24.0.0",
+            description = "The ID of a route-based site-to-site VPN connection")
+    private Long vpnConnectionId;
+
     /////////////////////////////////////////////////////
     /////////////////// Accessors ///////////////////////
     /////////////////////////////////////////////////////
@@ -64,6 +69,10 @@ public class ReplaceNetworkACLListCmd extends BaseAsyncCmd {
 
     public Long getPrivateGatewayId() {
         return privateGatewayId;
+    }
+
+    public Long getVpnConnectionId() {
+        return vpnConnectionId;
     }
 
     /////////////////////////////////////////////////////
@@ -93,17 +102,16 @@ public class ReplaceNetworkACLListCmd extends BaseAsyncCmd {
 
     @Override
     public void execute() throws ResourceUnavailableException {
-        if (getNetworkId() == null && getPrivateGatewayId() == null) {
-            throw new ServerApiException(ApiErrorCode.INTERNAL_ERROR, "Network ID and private gateway can't be null at the same time");
-        }
-
-        if (getNetworkId() != null && getPrivateGatewayId() != null) {
-            throw new ServerApiException(ApiErrorCode.INTERNAL_ERROR, "Network ID and private gateway can't be passed at the same time");
+        int targets = (getNetworkId() != null ? 1 : 0) + (getPrivateGatewayId() != null ? 1 : 0) + (getVpnConnectionId() != null ? 1 : 0);
+        if (targets != 1) {
+            throw new ServerApiException(ApiErrorCode.PARAM_ERROR, "Exactly one of network ID, private gateway ID and VPN connection ID is required");
         }
 
         CallContext.current().setEventDetails("Network ACL ID: " + getResourceUuid(ApiConstants.ACL_ID));
         boolean result = false;
-        if (getPrivateGatewayId() != null) {
+        if (getVpnConnectionId() != null) {
+            result = _s2sVpnService.replaceNetworkACLOnVpnConnection(aclId, vpnConnectionId);
+        } else if (getPrivateGatewayId() != null) {
             result = _networkACLService.replaceNetworkACLonPrivateGw(aclId, privateGatewayId);
         } else {
             result = _networkACLService.replaceNetworkACL(aclId, networkId);

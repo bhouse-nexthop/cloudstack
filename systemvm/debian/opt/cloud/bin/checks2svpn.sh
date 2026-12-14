@@ -22,6 +22,15 @@ then
     exit 1
 fi
 
+# A route-based tunnel reports its CHILD_SA and interface counters; exit 3 means the peer is not one
+status=$(cd /opt/cloud/bin && python3 -m cs.CsXfrm status $1 2>/dev/null)
+ret=$?
+if [ $ret -ne 3 ]
+then
+    echo "$status"
+    exit $ret
+fi
+
 if [ -x /usr/sbin/swanctl ] && [ -x /usr/sbin/charon-systemd ]
 then
     # swanctl warns on stderr about plugins built into charon only; the agent would parse that as the result.
