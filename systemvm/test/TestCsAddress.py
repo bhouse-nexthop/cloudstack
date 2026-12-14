@@ -113,6 +113,25 @@ class TestCsAddress(unittest.TestCase):
                                          "gateway": "172.16.0.1", "public_ip": "172.16.0.10", "source_nat": False})
         self.assertEqual(rules, [["mangle", "", "ACL_OUTBOUND_eth3", "return"]])
 
+    def routed_input_rules(self, vpc):
+        config = FakeConfig()
+        config.is_vpc = lambda: vpc
+        config.is_routed = lambda: True
+        with mock.patch.object(CsIP, "list"):
+            ip = CsIP("eth2", config)
+        ip.setAddress({"nw_type": "guest", "network": "10.0.1.0/24", "gateway": "10.0.1.1"})
+        ip.fw_router_routing()
+        ip.fw_vpcrouter_routing()
+        rules = config.nft_ipv4_acl if vpc else config.nft_ipv4_fw
+        return [r['rule'] for r in rules if r['chain'] == 'INPUT']
+
+    def test_routed_router_accepts_vrrp_and_conntrackd_sync(self):
+        # without these the redundant routers never hear each other and both become primary
+        for vpc in (True, False):
+            rules = self.routed_input_rules(vpc)
+            self.assertIn("ip daddr 224.0.0.18 counter accept", rules)
+            self.assertIn("ip daddr 225.0.0.50 counter accept", rules)
+
 
 if __name__ == '__main__':
     unittest.main()
