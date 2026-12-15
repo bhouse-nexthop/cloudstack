@@ -413,6 +413,10 @@ public class VpcVirtualNetworkApplianceManagerImpl extends VirtualNetworkApplian
                 return false;
             }
 
+            if (domainRouterVO.getState() == State.Starting) {
+                // The control address is new on each start; a tunnel's inside route over it would cut the router off
+                _s2sVpnMgr.validateTunnelsClearOfControlIp(vpc.getId(), controlNic.getIPv4Address());
+            }
             finalizeSshAndVersionAndNetworkUsageOnStart(cmds, profile, domainRouterVO, controlNic);
 
             // 2) FORM PLUG NIC COMMANDS
