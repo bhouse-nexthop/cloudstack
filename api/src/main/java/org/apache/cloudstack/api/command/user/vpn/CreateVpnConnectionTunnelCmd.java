@@ -52,7 +52,7 @@ public class CreateVpnConnectionTunnelCmd extends BaseAsyncCmd {
     private Integer priority;
 
     @Parameter(name = ApiConstants.INSIDE_CIDR, type = CommandType.STRING,
-            description = "IPv4 /30 or /31 for the tunnel interface; the VPC side takes its first usable address")
+            description = "IPv4 /30 or /31 for the tunnel interface. At its network address (169.254.10.0/30) the VPC side takes the first usable address; at a usable address (169.254.10.2/30, as AWS numbers the customer side) it takes that one")
     private String insideCidr;
 
     @Parameter(name = ApiConstants.PEER_ASN, type = CommandType.LONG,

@@ -35,6 +35,7 @@ import com.cloud.network.vpc.dao.VpcGatewayDao;
 import com.cloud.dc.ASNumberVO;
 import com.cloud.dc.dao.ASNumberDao;
 import org.apache.cloudstack.network.RoutedIpv4Manager;
+import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
 import com.cloud.network.vpc.VpcGateway;
 import com.cloud.network.vpc.VpcGatewayVO;
 import com.cloud.network.router.VpcVirtualNetworkApplianceManager;
@@ -144,6 +145,8 @@ public class Site2SiteVpnManagerImplTest {
     VpcGatewayDao vpcGatewayDao;
     @Mock
     RoutedIpv4Manager routedIpv4Manager;
+    @Mock
+    ConfigurationDao configurationDao;
     @Mock
     VpcVirtualNetworkApplianceManager vpcRouterManager;
     @Mock
@@ -1046,6 +1049,7 @@ public class Site2SiteVpnManagerImplTest {
         DomainRouterVO router = mock(DomainRouterVO.class);
         when(router.getId()).thenReturn(77L);
         when(router.getInstanceName()).thenReturn("r-77-VM");
+        when(router.getState()).thenReturn(VirtualMachine.State.Running);
         when(domainRouterDao.listByVpcId(VPC_ID)).thenReturn(List.of(router));
         when(routerControlHelper.getRouterControlIp(77L)).thenReturn(controlIp);
     }
@@ -1062,6 +1066,32 @@ public class Site2SiteVpnManagerImplTest {
         InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
                 () -> site2SiteVpnManager.validateInsideCidr("169.254.10.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
         assertTrue(e.getMessage().contains("169.254.10.2") && e.getMessage().contains("r-77-VM"));
+    }
+
+    @Test
+    public void validateInsideCidrRefusesAControlAddressOutsideLinkLocal() {
+        // Where control addresses come from the pod's management range
+        routerWithControlIp("10.1.2.6");
+        InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateInsideCidr("10.1.2.4/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+        assertTrue(e.getMessage().contains("control address of router r-77-VM"));
+    }
+
+    @Test
+    public void validateInsideCidrSkipsAStoppedRouter() {
+        routerWithControlIp("169.254.10.2");
+        DomainRouterVO router = domainRouterDao.listByVpcId(VPC_ID).get(0);
+        when(router.getState()).thenReturn(VirtualMachine.State.Stopped);
+        Assert.assertEquals("169.254.10.0/30", site2SiteVpnManager.validateInsideCidr("169.254.10.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+        verify(routerControlHelper, never()).getRouterControlIp(anyLong());
+    }
+
+    @Test
+    public void validateInsideCidrRefusesAConfiguredControlGateway() {
+        when(configurationDao.getValue("control.gateway")).thenReturn("169.254.20.1");
+        InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateInsideCidr("169.254.20.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+        assertTrue(e.getMessage().contains("169.254.20.1"));
     }
 
     @Test(expected = InvalidParameterValueException.class)
@@ -1095,9 +1125,14 @@ public class Site2SiteVpnManagerImplTest {
         site2SiteVpnManager.validateTunnelsClearOfControlIp(VPC_ID, "169.254.10.4");
     }
 
+    @Test
+    public void validateInsideCidrKeepsTheRouterAddressGiven() {
+        Assert.assertEquals("169.254.10.2/30", site2SiteVpnManager.validateInsideCidr("169.254.10.2/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+    }
+
     @Test(expected = InvalidParameterValueException.class)
-    public void validateInsideCidrRefusesAHostAddress() {
-        site2SiteVpnManager.validateInsideCidr("192.168.255.1/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    public void validateInsideCidrRefusesTheBroadcastAddress() {
+        site2SiteVpnManager.validateInsideCidr("192.168.255.3/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
     }
 
     @Test(expected = InvalidParameterValueException.class)

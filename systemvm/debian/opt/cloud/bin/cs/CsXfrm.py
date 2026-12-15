@@ -97,8 +97,11 @@ def desired_routes(entries, static_routes):
 
 
 def local_address(inside_cidr):
-    """The VPC side of an inside /30 or /31: its first usable address."""
-    net = ipaddress.ip_network(inside_cidr, strict=False)
+    """The VPC side of an inside /30 or /31: the address given, or the first usable one when given the network address."""
+    iface = ipaddress.ip_interface(inside_cidr)
+    net = iface.network
+    if iface.ip != net.network_address:
+        return "%s/%d" % (iface.ip, net.prefixlen)
     host = net.network_address if net.prefixlen == 31 else net.network_address + 1
     return "%s/%d" % (host, net.prefixlen)
 
