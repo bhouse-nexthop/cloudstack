@@ -627,7 +627,7 @@ export default {
 
           this.supportedServices = []
           if (this.networkmode === 'ROUTED') {
-            services = services.filter(service => !['SourceNat', 'StaticNat', 'Lb', 'PortForwarding', 'Vpn', 'Firewall'].includes(service.name))
+            services = services.filter(service => !['SourceNat', 'StaticNat', 'Lb', 'PortForwarding', 'Firewall'].includes(service.name))
           }
           this.supportedServices = services
         }).catch(error => {

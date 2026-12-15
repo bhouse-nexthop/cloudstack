@@ -21,6 +21,11 @@ import com.cloud.network.dao.RemoteAccessVpnDao;
 import com.cloud.network.dao.RemoteAccessVpnVO;
 import com.cloud.network.dao.VpnUserDao;
 import com.cloud.network.element.RemoteAccessVPNServiceProvider;
+import com.cloud.network.vpc.Vpc;
+import com.cloud.network.vpc.VpcOfferingVO;
+import com.cloud.network.vpc.dao.VpcOfferingDao;
+import com.cloud.network.vpc.dao.VpcOfferingServiceMapDao;
+import com.cloud.offering.NetworkOffering;
 import com.cloud.user.Account;
 import com.cloud.user.AccountManager;
 import com.cloud.user.AccountVO;
@@ -271,5 +276,34 @@ public class RemoteAccessVpnManagerImplTest extends TestCase {
 
             Assert.assertTrue(mgr.applyVpnUsers(1L, "someuser", false));
         }
+    }
+
+    private RemoteAccessVpnManagerImpl managerForVpcMode(NetworkOffering.NetworkMode mode) {
+        RemoteAccessVpnManagerImpl manager = new RemoteAccessVpnManagerImpl();
+        manager._vpcOfferingServiceMapDao = Mockito.mock(VpcOfferingServiceMapDao.class);
+        manager.vpcOfferingDao = Mockito.mock(VpcOfferingDao.class);
+        VpcOfferingVO offering = Mockito.mock(VpcOfferingVO.class);
+        Mockito.when(offering.getNetworkMode()).thenReturn(mode);
+        Mockito.when(manager.vpcOfferingDao.findById(7L)).thenReturn(offering);
+        Mockito.when(manager._vpcOfferingServiceMapDao.areServicesSupportedByVpcOffering(Mockito.eq(7L), Mockito.any())).thenReturn(true);
+        return manager;
+    }
+
+    private Vpc vpcWithOffering() {
+        Vpc vpc = Mockito.mock(Vpc.class);
+        Mockito.when(vpc.getVpcOfferingId()).thenReturn(7L);
+        return vpc;
+    }
+
+    @Test
+    public void validateVpcSupportsRemoteAccessVpnRefusesARoutedVpc() {
+        InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
+                () -> managerForVpcMode(NetworkOffering.NetworkMode.ROUTED).validateVpcSupportsRemoteAccessVpn(vpcWithOffering()));
+        Assert.assertTrue(e.getMessage().contains("ROUTED mode"));
+    }
+
+    @Test
+    public void validateVpcSupportsRemoteAccessVpnAcceptsANattedVpc() {
+        managerForVpcMode(NetworkOffering.NetworkMode.NATTED).validateVpcSupportsRemoteAccessVpn(vpcWithOffering());
     }
 }
