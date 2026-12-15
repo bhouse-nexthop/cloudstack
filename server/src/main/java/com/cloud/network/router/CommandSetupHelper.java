@@ -1683,13 +1683,17 @@ public class CommandSetupHelper {
     }
 
     /**
-     * The VPC side and the peer side of a tunnel's inside /30 or /31.
+     * The VPC side and the peer side of a tunnel's inside /30 or /31. At its network address the VPC side takes the first
+     * usable address; at a usable address, that one, and the peer the other.
      */
     public static String[] tunnelInsideAddresses(final String insideCidr) {
         final String[] parts = insideCidr.split("/");
         final long network = NetUtils.ip2Long(NetUtils.getCidrSubNet(insideCidr));
-        final long local = "31".equals(parts[1]) ? network : network + 1;
-        return new String[] {NetUtils.long2Ip(local), NetUtils.long2Ip(local + 1)};
+        final long first = "31".equals(parts[1]) ? network : network + 1;
+        final long given = NetUtils.ip2Long(parts[0]);
+        final long local = given == network ? first : given;
+        final long peer = local == first ? first + 1 : first;
+        return new String[] {NetUtils.long2Ip(local), NetUtils.long2Ip(peer)};
     }
 
     private static List<String> splitCidrs(final String cidrs) {

@@ -474,6 +474,14 @@ public class CommandSetupHelperTest {
     }
 
     @Test
+    public void tunnelInsideAddressesGivesTheVpcTheAddressNamed() {
+        // AWS keeps the first usable address of each inside /30 for its own side
+        Assert.assertArrayEquals(new String[] {"169.254.10.2", "169.254.10.1"}, CommandSetupHelper.tunnelInsideAddresses("169.254.10.2/30"));
+        Assert.assertArrayEquals(new String[] {"169.254.10.1", "169.254.10.2"}, CommandSetupHelper.tunnelInsideAddresses("169.254.10.1/30"));
+        Assert.assertArrayEquals(new String[] {"10.255.0.5", "10.255.0.4"}, CommandSetupHelper.tunnelInsideAddresses("10.255.0.5/31"));
+    }
+
+    @Test
     public void listPrivateBgpPeersTakesBgpTunnelsAndReadyPrivateGateways() {
         ReflectionTestUtils.setField(commandSetupHelper, "_s2sVpnGatewayDao", s2sVpnGatewayDao);
         ReflectionTestUtils.setField(commandSetupHelper, "_s2sVpnConnectionDao", s2sVpnConnectionDao);

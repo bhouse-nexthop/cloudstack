@@ -79,6 +79,9 @@ class TestCsXfrm(unittest.TestCase):
     def test_local_address(self):
         self.assertEqual(CsXfrm.local_address('192.168.255.0/30'), '192.168.255.1/30')
         self.assertEqual(CsXfrm.local_address('192.168.255.4/31'), '192.168.255.4/31')
+        # Given at a usable address, the router takes that one (AWS keeps .1 for its side)
+        self.assertEqual(CsXfrm.local_address('169.254.10.2/30'), '169.254.10.2/30')
+        self.assertEqual(CsXfrm.local_address('192.168.255.5/31'), '192.168.255.5/31')
 
     def test_installed_if_ids(self):
         self.assertEqual(CsXfrm.installed_if_ids(XFRM_STATE), {5, 7})
