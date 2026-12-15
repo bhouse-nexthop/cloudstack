@@ -203,6 +203,26 @@ class TestCsBgpPeers(unittest.TestCase):
             expected = [line.rstrip('\n') for line in f if not line.strip().startswith("#")]
         self.assertEqual(self._frr_conf(), expected)
 
+    @mock.patch('cs.CsBgpPeers.CsHelper.execute')
+    @mock.patch('cs.CsBgpPeers.CsBgpPeers._reload', return_value=False)
+    def test_apply_restart_clears_start_limit(self, mock_reload, mock_execute):
+        self.csbgppeers._apply(False, True)
+        calls = [c[0][0] for c in mock_execute.call_args_list]
+        self.assertEqual(calls, ["systemctl enable frr", "systemctl reset-failed frr", "systemctl restart frr"])
+
+    @mock.patch('cs.CsBgpPeers.CsHelper.execute')
+    @mock.patch('cs.CsBgpPeers.CsBgpPeers._reload', return_value=True)
+    def test_apply_reload_does_not_restart(self, mock_reload, mock_execute):
+        self.csbgppeers._apply(False, True)
+        mock_execute.assert_not_called()
+
+    @mock.patch('cs.CsBgpPeers.CsHelper.execute')
+    @mock.patch('cs.CsBgpPeers.CsBgpPeers._reload')
+    def test_apply_unchanged_does_nothing(self, mock_reload, mock_execute):
+        self.csbgppeers._apply(False, False)
+        mock_reload.assert_not_called()
+        mock_execute.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

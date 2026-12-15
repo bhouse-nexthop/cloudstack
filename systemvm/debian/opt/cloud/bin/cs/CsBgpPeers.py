@@ -90,8 +90,13 @@ class CsBgpPeers(CsDataBag):
             os.chmod(FRR_CONFIG, 0o640)
             CsHelper.execute("chown frr:frr %s" % FRR_CONFIG)
 
+        self._apply(restart_frr, changed)
+
+    def _apply(self, restart_frr, changed):
         if restart_frr or (changed and not self._reload()):
             CsHelper.execute("systemctl enable frr")
+            # Back-to-back applies can hit the unit's start limit, which would leave FRR down
+            CsHelper.execute("systemctl reset-failed frr")
             CsHelper.execute("systemctl restart frr")
 
     @staticmethod
