@@ -18,6 +18,8 @@
 
 package com.cloud.bgp;
 
+import com.cloud.dc.DataCenterVO;
+import com.cloud.dc.dao.DataCenterDao;
 import com.cloud.exception.ResourceUnavailableException;
 import com.cloud.network.Network;
 import com.cloud.network.NetworkModel;
@@ -41,6 +43,7 @@ import org.mockito.Mockito;
 import org.mockito.Spy;
 import org.mockito.junit.MockitoJUnitRunner;
 
+import java.security.InvalidParameterException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -75,6 +78,19 @@ public class BGPServiceImplTest {
 
     @Mock
     VpcServiceMapDao vpcServiceMapDao;
+
+    @Mock
+    DataCenterDao dataCenterDao;
+
+    @Test
+    public void testCreateASNumberRangeDoesNotNeedRoutedModeInTheZone() {
+        // NAT'd VPCs use AS numbers for BGP on private uplinks, so the range is not tied to the routed setting
+        when(dataCenterDao.findById(1L)).thenReturn(Mockito.mock(DataCenterVO.class));
+        InvalidParameterException e = Assert.assertThrows(InvalidParameterException.class,
+                () -> bGPServiceImplSpy.createASNumberRange(1L, 200L, 100L));
+        Assert.assertEquals("Please specify a valid AS Number range", e.getMessage());
+        Mockito.verifyNoInteractions(routedIpv4Manager);
+    }
 
     @Test
     public void testASNumbersOverlap() {

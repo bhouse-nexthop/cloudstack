@@ -79,7 +79,7 @@ export default {
   }, {
     name: 'asnumber',
     component: shallowRef(defineAsyncComponent(() => import('@/views/infra/zone/AsNumbersTab.vue'))),
-    show: (record) => { return record.routedmodeenabled && 'listASNumbers' in store.getters.apis }
+    show: () => { return 'listASNumbers' in store.getters.apis }
   }, {
     name: 'bgp.peers',
     component: shallowRef(defineAsyncComponent(() => import('@/views/infra/zone/BgpPeersTab.vue'))),
