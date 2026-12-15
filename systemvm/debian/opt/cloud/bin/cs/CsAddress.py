@@ -637,6 +637,11 @@ class CsIP:
         self.fw.append(["filter", "", "-P INPUT DROP"])
         self.fw.append(["filter", "", "-P FORWARD DROP"])
 
+    def redundancy_rules(self):
+        """ VRRP adverts and conntrackd sync between redundant routers; both run on a guest interface """
+        return [{'type': "", 'chain': 'INPUT', 'rule': "iifname %s ip daddr 224.0.0.18 counter accept" % self.dev},
+                {'type': "", 'chain': 'INPUT', 'rule': "iifname %s ip daddr 225.0.0.50 counter accept" % self.dev}]
+
     def fw_router_routing(self):
         if self.config.is_vpc() or not self.config.is_routed():
             return
@@ -660,6 +665,7 @@ class CsIP:
                                      'rule': "iifname %s ct state related,established counter accept" % self.dev})
             self.nft_ipv4_fw.append({'type': "", 'chain': 'INPUT',
                                      'rule': "iifname %s udp dport 67 counter accept" % self.dev})
+            self.nft_ipv4_fw.extend(self.redundancy_rules())
             self.nft_ipv4_fw.append({'type': "", 'chain': 'INPUT',
                                      'rule': "iifname %s ip saddr %s tcp dport 53 counter accept" % (self.dev, guestNetworkCidr)})
             self.nft_ipv4_fw.append({'type': "", 'chain': 'INPUT',
@@ -687,6 +693,7 @@ class CsIP:
                                       'rule': "iifname %s ct state related,established counter accept" % self.dev})
             self.nft_ipv4_acl.append({'type': "", 'chain': 'INPUT',
                                       'rule': "iifname %s udp dport 67 counter accept" % self.dev})
+            self.nft_ipv4_acl.extend(self.redundancy_rules())
             self.nft_ipv4_acl.append({'type': "", 'chain': 'INPUT',
                                       'rule': "iifname %s ip saddr %s tcp dport 53 counter accept" % (self.dev, guestNetworkCidr)})
             self.nft_ipv4_acl.append({'type': "", 'chain': 'INPUT',
