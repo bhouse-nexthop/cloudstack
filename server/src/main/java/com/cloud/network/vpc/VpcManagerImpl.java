@@ -740,9 +740,9 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
                             throw new InvalidParameterValueException("Invalid service provider: " + prvNameStr);
                         }
                         if (NetworkOffering.NetworkMode.ROUTED.equals(networkMode)
-                                && Arrays.asList(Service.SourceNat, Service.StaticNat, Service.Lb, Service.PortForwarding, Service.Vpn).contains(service)
+                                && Arrays.asList(Service.SourceNat, Service.StaticNat, Service.Lb, Service.PortForwarding).contains(service)
                                 && Provider.VPCVirtualRouter.equals(provider)) {
-                            throw new InvalidParameterValueException("SourceNat/StaticNat/Lb/PortForwarding/Vpn service are not supported by VPC in ROUTED mode");
+                            throw new InvalidParameterValueException("SourceNat/StaticNat/Lb/PortForwarding service are not supported by VPC in ROUTED mode");
                         }
 
                         providers.add(provider);
@@ -3505,9 +3505,8 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
     @Override
     public boolean applyStaticRouteForVpcVpnIfNeeded(final Long vpcId, boolean updateAllVpn) throws ResourceUnavailableException {
         if (isProviderSupportServiceInVpc(vpcId, Service.Vpn, Network.Provider.VPCVirtualRouter)) {
-            boolean isVpcVRSourceNat = isProviderSupportServiceInVpc(vpcId, Service.SourceNat, Network.Provider.VPCVirtualRouter);
-            if (isVpcVRSourceNat) {
-                logger.debug("Skipping static route configuration as VPC VR is Source NAT");
+            if (isVpnOnVpcVrPublicIp(vpcId)) {
+                logger.debug("Skipping static route configuration as the VPN runs on the VPC VR's own public IP");
                 return true;
             }
             logger.debug("Configuring static route for VPC VR of VPC " + vpcId);
@@ -4295,7 +4294,7 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
         final List<StaticRouteVO> routes = _staticRouteDao.listByVpcId(vpcId);
 
         if (isProviderSupportServiceInVpc(vpcId, Service.Vpn, Network.Provider.VPCVirtualRouter)
-                && !isProviderSupportServiceInVpc(vpcId, Service.SourceNat, Network.Provider.VPCVirtualRouter)) {
+                && !isVpnOnVpcVrPublicIp(vpcId)) {
 
             Vpc vpc = vpcDao.findById(vpcId);
             IPAddressVO ipAddressForVpcVR = getIpAddressForVpcVr(vpc, null, false);
@@ -4353,6 +4352,15 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
 
         logger.debug("Found {} static routes for VPC {}", routes.size(), vpcId);
         return routes;
+    }
+
+    /**
+     * The VPC VR holds the VPC's public IP itself: it is the source NAT, or the gateway of a routed VPC.
+     * Otherwise a VPN on the VR needs an extra IP with static NAT to it.
+     */
+    protected boolean isVpnOnVpcVrPublicIp(long vpcId) {
+        return isProviderSupportServiceInVpc(vpcId, Service.SourceNat, Network.Provider.VPCVirtualRouter)
+                || isProviderSupportServiceInVpc(vpcId, Service.Gateway, Network.Provider.VPCVirtualRouter);
     }
 
     @Override

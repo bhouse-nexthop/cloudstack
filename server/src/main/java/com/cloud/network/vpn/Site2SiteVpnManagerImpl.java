@@ -57,6 +57,7 @@ import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
 import org.apache.cloudstack.framework.config.ConfigKey;
 import org.apache.cloudstack.framework.config.ConfigKeyScheduledExecutionWrapper;
 import org.apache.cloudstack.managed.context.ManagedContextRunnable;
+import org.apache.cloudstack.network.RoutedIpv4Manager;
 
 import com.cloud.utils.concurrency.NamedThreadFactory;
 
@@ -200,6 +201,8 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     @Inject
     StaticRouteDao staticRouteDao;
     @Inject
+    RoutedIpv4Manager routedIpv4Manager;
+    @Inject
     VpcDao _vpcDao;
     @Inject
     IPAddressDao _ipAddressDao;
@@ -283,7 +286,9 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     private IPAddressVO getIpAddressIdForVpn(Long vpcId, Long vpcOferingId, IPAddressVO requestedIp) {
         VpcOfferingServiceMapVO mapForSourceNat = vpcOfferingServiceMapDao.findByServiceProviderAndOfferingId(Network.Service.SourceNat.getName(), Network.Provider.VPCVirtualRouter.getName(), vpcOferingId);
         VpcOfferingServiceMapVO mapForVpn = vpcOfferingServiceMapDao.findByServiceProviderAndOfferingId(Network.Service.Vpn.getName(), Network.Provider.VPCVirtualRouter.getName(), vpcOferingId);
-        if (mapForSourceNat == null && mapForVpn != null) {
+        // The router of a routed VPC is its gateway and holds the VPC's public IP
+        VpcOfferingServiceMapVO mapForGateway = vpcOfferingServiceMapDao.findByServiceProviderAndOfferingId(Network.Service.Gateway.getName(), Network.Provider.VPCVirtualRouter.getName(), vpcOferingId);
+        if (mapForSourceNat == null && mapForGateway == null && mapForVpn != null) {
             // Use Static NAT IP of VPC VR
             logger.debug(String.format("The VPC VR provides %s Service, however it does not provide %s service, trying to configure using IP of VPC VR", Network.Service.Vpn.getName(), Network.Service.SourceNat.getName()));
 
@@ -536,6 +541,9 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         if (!cmd.isRouteBased() && (cmd.getAclId() != null || cmd.getMtu() != null || cmd.isNarrowTrafficSelectors() || cmd.isRouteGatewayCidrs() || bgpAcceptCidrs != null)) {
             throw new InvalidParameterValueException("ACL, MTU, narrow traffic selectors, gateway CIDR routes and BGP accept lists apply to route-based connections only");
         }
+        if (!cmd.isRouteBased()) {
+            validatePolicyBasedVpc(_vpcDao.findById(vpnGateway.getVpcId()));
+        }
         validateTunnelGatewayAddress(customerGateway, vpnGateway, null, !cmd.isRouteBased());
         if (cmd.isRouteBased()) {
             Vpc routeBasedVpc = _vpcDao.findById(vpnGateway.getVpcId());
@@ -641,6 +649,15 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
                 throw new InvalidParameterValueException(String.format("Customer gateway %s has the address %s, already used by customer gateway %s on VPN gateway %s",
                         customerGateway, customerGateway.getGatewayIp(), gw, vpnGateway));
             }
+        }
+    }
+
+    /**
+     * The router of a routed VPC filters with its own nft tables only, which carry route-based tunnels.
+     */
+    protected void validatePolicyBasedVpc(Vpc vpc) {
+        if (vpc != null && routedIpv4Manager.isRoutedVpc(vpc)) {
+            throw new InvalidParameterValueException(String.format("VPC %s is in ROUTED mode: its VPN connections must be route-based", vpc.getName()));
         }
     }
 
@@ -1518,6 +1535,7 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         }
         validateTunnelMtu(mtu);
         if (switching && !routeBased) {
+            validatePolicyBasedVpc(_vpcDao.findById(_vpnGatewayDao.findById(conn.getVpnGatewayId()).getVpcId()));
             if (vpnTunnelDao.listByVpnConnectionId(id).size() > 1) {
                 throw new InvalidParameterValueException("Delete the connection's other tunnels before switching it to policy-based");
             }

@@ -125,6 +125,10 @@ export default {
 
       this.loading = true
       await this.filterTabs()
+      if (await this.isRoutedVpcIp()) {
+        // A routed VPC's Vpn service is site-to-site only: no remote access VPN on its IPs
+        this.tabs = this.tabs.filter(tab => tab.name !== 'vpn')
+      }
       await this.fetchAction()
       this.loading = false
     },
@@ -226,6 +230,21 @@ export default {
     hasVpcFirewallCapability (vpc) {
       const services = vpc?.service || []
       return Array.isArray(services) && services.some(service => (service?.name || '').toLowerCase() === 'firewall')
+    },
+    async isRoutedVpcIp () {
+      if (!this.resource?.vpcid) {
+        return false
+      }
+      try {
+        const vpc = await this.fetchVpc()
+        if (!vpc?.vpcofferingid) {
+          return false
+        }
+        const json = await getAPI('listVpcOfferings', { id: vpc.vpcofferingid })
+        return json?.listvpcofferingsresponse?.vpcoffering?.[0]?.networkmode === 'ROUTED'
+      } catch (e) {
+        return false
+      }
     },
     fetchVpc () {
       if (!this.resource.vpcid) {

@@ -68,8 +68,11 @@ import com.cloud.network.rules.FirewallRuleVO;
 import com.cloud.network.rules.RulesManager;
 import com.cloud.network.vpc.Vpc;
 import com.cloud.network.vpc.VpcManager;
+import com.cloud.network.vpc.VpcOffering;
 import com.cloud.network.vpc.dao.VpcDao;
+import com.cloud.network.vpc.dao.VpcOfferingDao;
 import com.cloud.network.vpc.dao.VpcOfferingServiceMapDao;
+import com.cloud.offering.NetworkOffering;
 import com.cloud.projects.Project.ListProjectResourcesCriteria;
 import com.cloud.server.ConfigurationServer;
 import com.cloud.user.Account;
@@ -137,6 +140,8 @@ public class RemoteAccessVpnManagerImpl extends ManagerBase implements RemoteAcc
     VpcDao _vpcDao;
     @Inject
     VpcOfferingServiceMapDao _vpcOfferingServiceMapDao;
+    @Inject
+    VpcOfferingDao vpcOfferingDao;
 
     int _userLimit;
     int _pskLength;
@@ -246,9 +251,7 @@ public class RemoteAccessVpnManagerImpl extends ManagerBase implements RemoteAcc
                 validateIpAddressForVpnServiceOnNetwork(network, ipAddress);
             } else {
                 Vpc vpc = _vpcDao.findById(vpcId);
-                if (!_vpcOfferingServiceMapDao.areServicesSupportedByVpcOffering(vpc.getVpcOfferingId(), new Network.Service[]{Network.Service.Vpn})) {
-                    throw new InvalidParameterValueException(String.format("Vpn service is not supported for VPC: %s (%s) ", vpc.getName(), vpc.getUuid()));
-                }
+                validateVpcSupportsRemoteAccessVpn(vpc);
                 cidr = NetUtils.getCidr(vpc.getCidr());
                 validateIpAddressForVpnServiceOnVpc(vpc, ipAddress);
             }
@@ -304,6 +307,17 @@ public class RemoteAccessVpnManagerImpl extends ManagerBase implements RemoteAcc
             if (!isVRSourceNat) {
                 throw new InvalidParameterValueException("Currently it is not supported to create Vpn service on a non-Source NAT IP of network id=" + ipAddress.getAssociatedWithNetworkId());
             }
+        }
+    }
+
+    protected void validateVpcSupportsRemoteAccessVpn(Vpc vpc) {
+        if (!_vpcOfferingServiceMapDao.areServicesSupportedByVpcOffering(vpc.getVpcOfferingId(), new Network.Service[]{Network.Service.Vpn})) {
+            throw new InvalidParameterValueException(String.format("Vpn service is not supported for VPC: %s (%s) ", vpc.getName(), vpc.getUuid()));
+        }
+        // The Vpn service of a routed VPC covers site-to-site VPN only
+        VpcOffering vpcOffering = vpcOfferingDao.findById(vpc.getVpcOfferingId());
+        if (vpcOffering != null && NetworkOffering.NetworkMode.ROUTED.equals(vpcOffering.getNetworkMode())) {
+            throw new InvalidParameterValueException(String.format("Remote access VPN is not supported on VPC %s in ROUTED mode: use a site-to-site VPN", vpc.getName()));
         }
     }
 

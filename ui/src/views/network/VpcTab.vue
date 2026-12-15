@@ -460,7 +460,7 @@
                 <template #label>
                   <tooltip-label :title="$t('label.routebased')" :tooltip="vpnConnectionParams.routebased?.description"/>
                 </template>
-                <a-checkbox v-model:checked="form.routebased"></a-checkbox>
+                <a-checkbox v-model:checked="form.routebased" :disabled="vpcRouted"></a-checkbox>
               </a-form-item>
               <template v-if="form.routebased">
                 <a-form-item ref="vpnacl" name="vpnacl">
@@ -588,6 +588,7 @@ export default {
   data () {
     return {
       fetchLoading: false,
+      vpcRouted: false,
       privateGateways: [],
       associatedNetworks: [],
       vpnGateways: [],
@@ -697,6 +698,7 @@ export default {
     this.initForm()
     this.setCurrentTab()
     this.handleFetchData()
+    this.fetchVpcNetworkMode()
     const self = this
     window.addEventListener('popstate', function () {
       self.setCurrentTab()
@@ -707,6 +709,14 @@ export default {
       this.formRef = ref()
       this.form = reactive({})
       this.rules = reactive({})
+    },
+    fetchVpcNetworkMode () {
+      if (!this.resource?.vpcofferingid) return
+      getAPI('listVpcOfferings', { id: this.resource.vpcofferingid }).then(json => {
+        this.vpcRouted = json?.listvpcofferingsresponse?.vpcoffering?.[0]?.networkmode === 'ROUTED'
+      }).catch(() => {
+        this.vpcRouted = false
+      })
     },
     isAdmin () {
       return ['Admin'].includes(this.$store.getters.userInfo.roletype)
@@ -928,6 +938,8 @@ export default {
           this.fetchPublicIpAddress()
           break
         case 'vpnConnection':
+          // A routed VPC's router carries route-based connections only
+          this.form.routebased = this.vpcRouted
           this.modals.vpnConnection = true
           this.fetchVpnCustomerGateways()
           this.fetchVpnGateways()

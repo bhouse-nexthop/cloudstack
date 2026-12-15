@@ -53,6 +53,7 @@ import com.cloud.network.vpc.dao.VpcDao;
 import com.cloud.network.vpc.dao.VpcOfferingDao;
 import com.cloud.network.vpc.dao.VpcOfferingDetailsDao;
 import com.cloud.network.vpc.dao.VpcOfferingServiceMapDao;
+import com.cloud.network.vpc.dao.VpcServiceMapDao;
 import com.cloud.offering.NetworkOffering;
 import com.cloud.offerings.NetworkOfferingServiceMapVO;
 import com.cloud.offerings.dao.NetworkOfferingServiceMapDao;
@@ -501,6 +502,21 @@ public class VpcManagerImplTest {
         Mockito.when(requestedIp.getVpcId()).thenReturn(1l);
         Assert.assertNull(manager.validateSourceNatip(vpcVO, null));
         Assert.assertEquals(requestedIp, manager.validateSourceNatip(vpcVO, sourceNatIp));
+    }
+
+    private boolean vpnOnVpcVrPublicIp(boolean sourceNat, boolean gateway) {
+        VpcServiceMapDao vpcServiceMapDao = Mockito.mock(VpcServiceMapDao.class);
+        manager._vpcSrvcDao = vpcServiceMapDao;
+        Mockito.when(vpcServiceMapDao.canProviderSupportServiceInVpc(1L, Network.Service.SourceNat, Network.Provider.VPCVirtualRouter)).thenReturn(sourceNat);
+        Mockito.lenient().when(vpcServiceMapDao.canProviderSupportServiceInVpc(1L, Network.Service.Gateway, Network.Provider.VPCVirtualRouter)).thenReturn(gateway);
+        return manager.isVpnOnVpcVrPublicIp(1L);
+    }
+
+    @Test
+    public void testVpnOnVpcVrPublicIpForSourceNatAndRoutedVpcs() {
+        Assert.assertTrue(vpnOnVpcVrPublicIp(true, false));
+        Assert.assertTrue("a routed VPC's router is its gateway", vpnOnVpcVrPublicIp(false, true));
+        Assert.assertFalse("an external gateway needs a static NAT IP for the VR", vpnOnVpcVrPublicIp(false, false));
     }
 
     @Test

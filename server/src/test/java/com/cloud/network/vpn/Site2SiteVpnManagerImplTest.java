@@ -21,6 +21,7 @@ package com.cloud.network.vpn;
 import com.cloud.agent.AgentManager;
 import com.cloud.agent.api.Answer;
 import com.cloud.agent.api.GetRouterCapabilitiesCommand;
+import com.cloud.network.Network;
 import com.cloud.network.dao.NetworkDao;
 import com.cloud.network.dao.NetworkVO;
 import com.cloud.network.router.RouterControlHelper;
@@ -33,6 +34,7 @@ import com.cloud.network.vpc.dao.StaticRouteDao;
 import com.cloud.network.vpc.dao.VpcGatewayDao;
 import com.cloud.dc.ASNumberVO;
 import com.cloud.dc.dao.ASNumberDao;
+import org.apache.cloudstack.network.RoutedIpv4Manager;
 import com.cloud.network.vpc.VpcGateway;
 import com.cloud.network.vpc.VpcGatewayVO;
 import com.cloud.network.router.VpcVirtualNetworkApplianceManager;
@@ -49,6 +51,7 @@ import com.cloud.network.dao.Site2SiteVpnGatewayDao;
 import com.cloud.network.dao.Site2SiteVpnGatewayVO;
 import com.cloud.network.element.Site2SiteVpnServiceProvider;
 import com.cloud.network.vpc.VpcManager;
+import com.cloud.network.vpc.VpcOfferingServiceMapVO;
 import com.cloud.network.vpc.VpcVO;
 import com.cloud.network.vpc.dao.VpcDao;
 import com.cloud.network.vpc.dao.VpcOfferingServiceMapDao;
@@ -97,6 +100,8 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
@@ -137,6 +142,8 @@ public class Site2SiteVpnManagerImplTest {
     ASNumberDao asNumberDao;
     @Mock
     VpcGatewayDao vpcGatewayDao;
+    @Mock
+    RoutedIpv4Manager routedIpv4Manager;
     @Mock
     VpcVirtualNetworkApplianceManager vpcRouterManager;
     @Mock
@@ -265,6 +272,26 @@ public class Site2SiteVpnManagerImplTest {
 
         assertNotNull(result);
         verify(_vpnGatewayDao).persist(any(Site2SiteVpnGatewayVO.class));
+    }
+
+    @Test
+    public void testCreateVpnGatewayOnARoutedVpcUsesTheRouterPublicIp() {
+        CreateVpnGatewayCmd cmd = mock(CreateVpnGatewayCmd.class);
+        when(cmd.getVpcId()).thenReturn(VPC_ID);
+        when(cmd.getEntityOwnerId()).thenReturn(ACCOUNT_ID);
+
+        when(_vpcDao.findById(VPC_ID)).thenReturn(vpc);
+        when(vpcOfferingServiceMapDao.areServicesSupportedByVpcOffering(anyLong(), any())).thenReturn(true);
+        when(vpcOfferingServiceMapDao.findByServiceProviderAndOfferingId(eq(Network.Service.Vpn.getName()), anyString(), anyLong()))
+                .thenReturn(mock(VpcOfferingServiceMapVO.class));
+        when(vpcOfferingServiceMapDao.findByServiceProviderAndOfferingId(eq(Network.Service.Gateway.getName()), anyString(), anyLong()))
+                .thenReturn(mock(VpcOfferingServiceMapVO.class));
+        when(_vpnGatewayDao.findByVpcId(VPC_ID)).thenReturn(null);
+        when(_ipAddressDao.listByAssociatedVpc(VPC_ID, true)).thenReturn(List.of(ipAddress));
+        when(_vpnGatewayDao.persist(any(Site2SiteVpnGatewayVO.class))).thenReturn(vpnGateway);
+
+        assertNotNull(site2SiteVpnManager.createVpnGateway(cmd));
+        verify(_vpcMgr, never()).configStaticNatForVpcVr(any(), any());
     }
 
     @Test(expected = InvalidParameterValueException.class)
@@ -1001,6 +1028,18 @@ public class Site2SiteVpnManagerImplTest {
     @Test(expected = InvalidParameterValueException.class)
     public void validateInsideCidrRefusesOtherSizes() {
         site2SiteVpnManager.validateInsideCidr("192.168.255.0/29", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void validatePolicyBasedVpcRefusesARoutedVpc() {
+        when(routedIpv4Manager.isRoutedVpc(vpc)).thenReturn(true);
+        site2SiteVpnManager.validatePolicyBasedVpc(vpc);
+    }
+
+    @Test
+    public void validatePolicyBasedVpcAcceptsANattedVpc() {
+        when(routedIpv4Manager.isRoutedVpc(vpc)).thenReturn(false);
+        site2SiteVpnManager.validatePolicyBasedVpc(vpc);
     }
 
     @Test(expected = InvalidParameterValueException.class)
