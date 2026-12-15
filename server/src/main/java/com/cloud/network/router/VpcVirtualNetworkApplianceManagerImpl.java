@@ -848,6 +848,7 @@ public class VpcVirtualNetworkApplianceManagerImpl extends VirtualNetworkApplian
         // while the lock is held, so a later change never lands before an earlier one
         final GlobalLock lock = GlobalLock.getInternLock("vpc.private.bgp." + vpcId);
         if (!lock.lock(PRIVATE_BGP_LOCK_WAIT)) {
+            lock.releaseRef();
             throw new ResourceUnavailableException("Timed out waiting to apply the private BGP peers", Vpc.class, vpcId);
         }
         try {

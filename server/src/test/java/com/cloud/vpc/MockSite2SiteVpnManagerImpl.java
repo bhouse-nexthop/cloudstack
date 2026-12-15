@@ -331,4 +331,8 @@ public class MockSite2SiteVpnManagerImpl extends ManagerBase implements Site2Sit
     @Override
     public void validateRoutersSupport(Vpc vpc, String capability, String need) {
     }
+
+    @Override
+    public void validateNoTunnelInsideOverlap(Vpc vpc, String cidr) {
+    }
 }

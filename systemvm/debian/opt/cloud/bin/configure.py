@@ -1124,14 +1124,18 @@ class CsSite2SiteVpn(CsDataBag):
             for rule in mss:
                 acl_rules.append({'type': "front", 'chain': 'FORWARD', 'rule': rule})
             CsAcl.AclDevice(acl, self.config, uplink=True).create()
-            # Past the tier chains: from the tunnel the VPC's tiers only, no transit to the zone or another uplink
+            # Past the tier chains, whose egress chains always end in a verdict: the tunnel reaches and is reached
+            # from the VPC's tiers only, no transit to or from the zone or another uplink
             acl_rules.append({'type': "", 'chain': 'FORWARD', 'rule': 'iifname "%s" drop' % name})
+            acl_rules.append({'type': "", 'chain': 'FORWARD', 'rule': 'oifname "%s" drop' % name})
             self.configure_route_based_tunnel(name, local_ip, obj)
             return
         for rule in ike:
             self.fw.append(["", "front", "INPUT", rule])
         # The connection's ACL list, applied like a private gateway's: ACL_INBOUND towards the peer, ACL_OUTBOUND from it
         self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" jump ACL_INBOUND_%s' % (name, name)])
+        # Front entries end up in reverse: established, then this, then the ACL. Only the VPC sends into the tunnel.
+        self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ip saddr != %s drop' % (name, self.cl.get_vpccidr())])
         self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ct state related,established accept' % name])
         # Like a tier's rule, traffic to the router's own inside address skips the ACL
         own = ' ip daddr != %s' % CsXfrm.local_address(obj['inside_cidr']).split('/')[0] if obj.get('inside_cidr') else ''
@@ -1709,8 +1713,9 @@ def private_bgp_firewall(config):
             acl = CsDataBag('networkacl').get_bag().get(dev)
             if acl:
                 CsAcl.AclDevice(acl, config, uplink=True).create()
-            # Past the tier chains: from the gateway the VPC's tiers only, as on a router with NAT
+            # Past the tier chains: to and from the gateway the VPC's tiers only, as on a router with NAT
             config.get_nft_ipv4_acl().append({'type': "", 'chain': 'FORWARD', 'rule': 'iifname "%s" drop' % dev})
+            config.get_nft_ipv4_acl().append({'type': "", 'chain': 'FORWARD', 'rule': 'oifname "%s" drop' % dev})
 
 
 class FirewallExecutor:
@@ -1751,7 +1756,7 @@ class FirewallExecutor:
         logging.info("Loading the nftables ruleset")
         CsNetfilters(self.config).apply()
 
-        if self.config.is_vpc() and CsPrivateBgp.bag_exists():
+        if self.config.is_vpc() and (CsPrivateBgp.bag_exists() or CsPrivateBgp.frr_has_private()):
             # The tiers announced to the private peers follow the router's guest networks
             CsBgpPeers("bgppeers", self.config).process()
 

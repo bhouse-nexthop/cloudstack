@@ -593,6 +593,8 @@ class CsIP:
             if self.dev in CsPrivateBgp.devices():
                 # With BGP any prefix can be behind the gateway: its ACL applies to everything through the interface
                 self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" jump ACL_INBOUND_%s' % (self.dev, self.dev)])
+                # Front entries end up in reverse: established, then this, then the ACL. Only the VPC sends out here.
+                self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ip saddr != %s drop' % (self.dev, self.cl.get_vpccidr())])
                 self.fw.append(["filter", "front", "FORWARD", 'oifname "%s" ct state related,established accept' % self.dev])
                 self.fw.append(["mangle", "", "PREROUTING", 'iifname "%s" ip daddr != %s ct state new jump ACL_OUTBOUND_%s' %
                                 (self.dev, self.address['public_ip'], self.dev)])
