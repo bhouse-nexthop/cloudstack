@@ -1004,6 +1004,11 @@ public class Site2SiteVpnManagerImplTest {
     }
 
     @Test(expected = InvalidParameterValueException.class)
+    public void validateInsideCidrRefusesLinkLocal() {
+        site2SiteVpnManager.validateInsideCidr("169.254.10.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
     public void validateInsideCidrRefusesAHostAddress() {
         site2SiteVpnManager.validateInsideCidr("192.168.255.1/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
     }
