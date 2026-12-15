@@ -47,6 +47,15 @@ def _load(path):
         return {}
 
 
+def frr_has_private(path="/etc/frr/frr.conf"):
+    """A router boots with its databags gone but frr.conf kept: private peers there are stale until rewritten."""
+    try:
+        with open(path) as f:
+            return "pbgp-" in f.read()
+    except IOError:
+        return False
+
+
 def bag_exists():
     try:
         open(BAG).close()
@@ -168,7 +177,8 @@ def prefix_list_lines(found, tiers):
         lines.append("ip prefix-list pbgp-local-v4 seq %d permit %s" % (seq, cidr))
     for peer in found:
         for seq, cidr in enumerate(c for c in (_normalize(x) for x in peer.get('accept_cidrs') or []) if c):
-            lines.append("ip prefix-list %s-accept-v4 seq %d permit %s le 32" % (name(peer), seq + 1, cidr))
+            le = " le 32" if not cidr.endswith("/32") else ""
+            lines.append("ip prefix-list %s-accept-v4 seq %d permit %s%s" % (name(peer), seq + 1, cidr, le))
     return lines
 
 

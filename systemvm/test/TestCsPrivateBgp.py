@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import tempfile
 import unittest
 
 from cs import CsPrivateBgp
@@ -107,6 +108,17 @@ class TestCsPrivateBgp(unittest.TestCase):
         lines = CsPrivateBgp.prefix_list_lines(found, ["10.0.1.0/24"])
         self.assertIn("ip prefix-list pbgp-local-v4 seq 1 permit 10.0.1.0/24", lines)
         self.assertIn("ip prefix-list pbgp-vpn-7-accept-v4 seq 1 permit 10.8.0.0/16 le 32", lines)
+
+    def test_a_host_entry_in_the_accept_list_has_no_le(self):
+        peer = {"uplink": "pg-1", "accept_cidrs": ["10.8.0.5/32"]}
+        self.assertEqual(["ip prefix-list pbgp-pg-1-accept-v4 seq 1 permit 10.8.0.5/32"], CsPrivateBgp.prefix_list_lines([peer], []))
+
+    def test_frr_has_private(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
+            f.write("route-map pbgp-vpn-7-in deny 10\n")
+            f.flush()
+            self.assertTrue(CsPrivateBgp.frr_has_private(f.name))
+        self.assertFalse(CsPrivateBgp.frr_has_private("/nonexistent/frr.conf"))
 
     def test_router_id_and_local_preference(self):
         found = CsPrivateBgp.peers(BAG, IPS)

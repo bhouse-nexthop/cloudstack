@@ -2971,6 +2971,10 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
         Long aclId = command.getAclId();
         Long associatedNetworkId = command.getAssociatedNetworkId();
 
+        Vpc requestedVpc = vpcDao.findById(vpcId);
+        if (requestedVpc != null && gateway != null && netmask != null) {
+            _s2sVpnMgr.validateNoTunnelInsideOverlap(requestedVpc, NetUtils.getCidrFromGatewayAndNetmask(gateway, netmask));
+        }
         boolean bgp = command.getPeerAsn() != null && command.getPeerAsn() != 0;
         String bgpPassword = PrivateBgpSettings.validatePassword(command.getBgpPassword());
         String bgpAcceptCidrs = PrivateBgpSettings.acceptCidrs(command.getBgpAcceptCidrList());
@@ -3024,7 +3028,14 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
         if (vo == null || vo.getType() != VpcGateway.Type.Private) {
             throw new InvalidParameterValueException("Unable to find the private gateway");
         }
-        _accountMgr.checkAccess(CallContext.current().getCallingAccount(), null, false, vo);
+        final Account caller = CallContext.current().getCallingAccount();
+        _accountMgr.checkAccess(caller, null, false, vo);
+        if (!_accountMgr.isRootAdmin(caller.getId())) {
+            final NetworkVO network = _ntwkDao.findById(vo.getNetworkId());
+            if (network != null && _networkOfferingDao.findById(network.getNetworkOfferingId()).isSpecifyVlan()) {
+                throw new InvalidParameterValueException("Only a root admin can change the BGP settings of a private gateway with a specified VLAN");
+            }
+        }
         if (vo.getState() != VpcGateway.State.Ready) {
             throw new InvalidParameterValueException(String.format("Private gateway %s is %s: only a ready gateway can change", vo.getUuid(), vo.getState()));
         }
@@ -3360,6 +3371,9 @@ public class VpcManagerImpl extends ManagerBase implements VpcManager, VpcProvis
                         gatewayVO.setState(VpcGateway.State.Ready);
                         _vpcGatewayDao.update(gatewayVO.getId(), gatewayVO);
                         logger.debug("Marked gateway " + gatewayVO + " with state " + VpcGateway.State.Ready);
+                        if (gatewayVO.getBgpPeerAsn() != null && !_routerService.applyPrivateBgpPeers(gatewayVO.getVpcId())) {
+                            logger.warn("Failed to restore the BGP peer of private gateway {} on the routers", gatewayVO);
+                        }
 
                         return false;
                     }

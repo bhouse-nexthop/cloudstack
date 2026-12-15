@@ -19,6 +19,7 @@
 
 import logging
 import os
+import re
 import subprocess
 from . import CsHelper
 from . import CsPrivateBgp
@@ -101,7 +102,8 @@ class CsBgpPeers(CsDataBag):
         result = subprocess.run(["timeout", "60", "python3", FRR_RELOAD, "--reload", FRR_CONFIG],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         if result.returncode != 0:
-            logging.error("frr-reload failed (%d), restarting FRR: %s", result.returncode, result.stdout[-2000:])
+            logging.error("frr-reload failed (%d), restarting FRR: %s", result.returncode,
+                          re.sub(r"password \S+", "password ****", result.stdout[-2000:]))
             return False
         return True
 

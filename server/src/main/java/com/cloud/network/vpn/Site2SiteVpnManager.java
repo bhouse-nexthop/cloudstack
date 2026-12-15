@@ -49,4 +49,7 @@ public interface Site2SiteVpnManager extends Site2SiteVpnService {
      * lacks the capability.
      */
     void validateRoutersSupport(Vpc vpc, String capability, String need);
+
+    /** Refuses a private gateway network that overlaps the inside CIDR of one of the VPC's tunnels. */
+    void validateNoTunnelInsideOverlap(Vpc vpc, String cidr);
 }

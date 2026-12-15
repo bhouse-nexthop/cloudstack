@@ -34,7 +34,7 @@ import com.cloud.network.vpc.VpcGateway;
         responseView = ResponseView.Full,
         entityType = {VpcGateway.class},
         since = "4.17.0",
-        requestHasSensitiveInfo = false, responseHasSensitiveInfo = false)
+        requestHasSensitiveInfo = true, responseHasSensitiveInfo = false)
 public class CreatePrivateGatewayByAdminCmd extends CreatePrivateGatewayCmd implements AdminCmd {
 
     /////////////////////////////////////////////////////

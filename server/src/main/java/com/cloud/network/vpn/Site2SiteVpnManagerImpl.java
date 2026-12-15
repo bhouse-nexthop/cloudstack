@@ -732,6 +732,13 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
      * which let the router's own BGP packets into the tunnel.
      */
     protected void validateTunnelBgp(Vpc vpc, Site2SiteVpnConnection conn, String insideCidr, long peerAsn) {
+        validateTunnelBgp(vpc, conn, insideCidr, peerAsn, true);
+    }
+
+    /**
+     * @param probe ask the routers for the capability: when BGP is turned on, not on every change of a BGP tunnel
+     */
+    protected void validateTunnelBgp(Vpc vpc, Site2SiteVpnConnection conn, String insideCidr, long peerAsn, boolean probe) {
         ASNumberVO vpcAsn = asNumberDao.findByZoneAndVpcId(vpc.getZoneId(), vpc.getId());
         PrivateBgpSettings.validatePeerAsn(peerAsn, vpcAsn != null ? vpcAsn.getAsNumber() : null, vpc);
         if (insideCidr == null) {
@@ -739,6 +746,9 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         }
         if (conn.isNarrowSelectors()) {
             throw new InvalidParameterValueException("BGP needs a connection with 0.0.0.0/0 traffic selectors: turn narrow traffic selectors off first");
+        }
+        if (!probe) {
+            return;
         }
         validateRoutersSupport(vpc, GetRouterCapabilitiesCommand.PRIVATE_BGP, "BGP on VPN tunnels and private gateways needs current virtual router scripts");
     }
@@ -805,6 +815,21 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
             }
         }
         return insideCidr;
+    }
+
+    @Override
+    public void validateNoTunnelInsideOverlap(Vpc vpc, String cidr) {
+        Site2SiteVpnGatewayVO vpnGateway = _vpnGatewayDao.findByVpcId(vpc.getId());
+        if (vpnGateway == null || cidr == null) {
+            return;
+        }
+        for (Site2SiteVpnConnectionVO vc : _vpnConnectionDao.listByVpnGatewayId(vpnGateway.getId())) {
+            for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByVpnConnectionId(vc.getId())) {
+                if (tunnel.getInsideCidr() != null && NetUtils.isNetworksOverlap(cidr, tunnel.getInsideCidr())) {
+                    throw new InvalidParameterValueException("The network overlaps the inside CIDR of VPN tunnel " + tunnel.getUuid());
+                }
+            }
+        }
     }
 
     private Site2SiteCustomerGateway getAndValidateSite2SiteCustomerGateway(Long customerGatewayId, Account caller) {
@@ -1550,6 +1575,17 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         }
         if (switching && !routeBased) {
             conn.setBgpAcceptCidrs(null);
+            // A policy-based connection has no inside addresses to peer on; switching back starts without BGP
+            for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByVpnConnectionId(id)) {
+                if (tunnel.getPeerAsn() != null) {
+                    tunnel.setPeerAsn(null);
+                    tunnel.setBgpPassword(null);
+                    tunnel.setBfd(false);
+                    tunnel.setBgpState(null);
+                    tunnel.setBgpPrefixes(null);
+                    vpnTunnelDao.update(tunnel.getId(), tunnel);
+                }
+            }
         } else if (acceptChanged) {
             conn.setBgpAcceptCidrs(bgpAcceptCidrs);
         }
@@ -1711,7 +1747,7 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         }
         boolean bgp = tunnel.getPeerAsn() != null;
         if (bgp) {
-            validateTunnelBgp(vpc, conn, tunnel.getInsideCidr(), tunnel.getPeerAsn());
+            validateTunnelBgp(vpc, conn, tunnel.getInsideCidr(), tunnel.getPeerAsn(), !hadBgp);
         } else {
             tunnel.setBgpPassword(null);
             tunnel.setBfd(false);
