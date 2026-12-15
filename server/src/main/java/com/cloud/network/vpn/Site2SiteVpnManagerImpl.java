@@ -793,6 +793,9 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         if (!parts[0].equals(NetUtils.getCidrSubNet(insideCidr))) {
             throw new InvalidParameterValueException("The inside CIDR must start at its network address: " + NetUtils.getCidrSubNet(insideCidr) + "/" + size);
         }
+        if (NetUtils.isNetworksOverlap(insideCidr, NetUtils.getLinkLocalCIDR())) {
+            throw new InvalidParameterValueException("The inside CIDR must not be link-local (" + NetUtils.getLinkLocalCIDR() + "): the router's control address is there");
+        }
         if (NetUtils.isNetworksOverlap(insideCidr, vpc.getCidr())) {
             throw new InvalidParameterValueException("The inside CIDR overlaps the VPC CIDR " + vpc.getCidr());
         }
