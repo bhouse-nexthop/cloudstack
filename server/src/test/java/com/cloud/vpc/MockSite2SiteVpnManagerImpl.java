@@ -335,4 +335,8 @@ public class MockSite2SiteVpnManagerImpl extends ManagerBase implements Site2Sit
     @Override
     public void validateNoTunnelInsideOverlap(Vpc vpc, String cidr) {
     }
+
+    @Override
+    public void validateTunnelsClearOfControlIp(long vpcId, String controlIp) {
+    }
 }

@@ -1042,9 +1042,57 @@ public class Site2SiteVpnManagerImplTest {
         site2SiteVpnManager.validatePolicyBasedVpc(vpc);
     }
 
+    private void routerWithControlIp(String controlIp) {
+        DomainRouterVO router = mock(DomainRouterVO.class);
+        when(router.getId()).thenReturn(77L);
+        when(router.getInstanceName()).thenReturn("r-77-VM");
+        when(domainRouterDao.listByVpcId(VPC_ID)).thenReturn(List.of(router));
+        when(routerControlHelper.getRouterControlIp(77L)).thenReturn(controlIp);
+    }
+
+    @Test
+    public void validateInsideCidrAcceptsALinkLocalSlash30AwayFromTheControlAddress() {
+        routerWithControlIp("169.254.3.7");
+        Assert.assertEquals("169.254.10.0/30", site2SiteVpnManager.validateInsideCidr("169.254.10.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+    }
+
+    @Test
+    public void validateInsideCidrRefusesTheRouterControlAddress() {
+        routerWithControlIp("169.254.10.2");
+        InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
+                () -> site2SiteVpnManager.validateInsideCidr("169.254.10.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null));
+        assertTrue(e.getMessage().contains("169.254.10.2") && e.getMessage().contains("r-77-VM"));
+    }
+
     @Test(expected = InvalidParameterValueException.class)
-    public void validateInsideCidrRefusesLinkLocal() {
-        site2SiteVpnManager.validateInsideCidr("169.254.10.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    public void validateInsideCidrRefusesTheHostLinkLocalGateway() {
+        routerWithControlIp("169.254.3.7");
+        site2SiteVpnManager.validateInsideCidr("169.254.0.0/30", vpc, customerGateway, VPN_GATEWAY_ID, null);
+    }
+
+    private void tunnelWithInsideCidr(String insideCidr) {
+        Site2SiteVpnConnectionVO conn = mock(Site2SiteVpnConnectionVO.class);
+        when(conn.getId()).thenReturn(5L);
+        when(conn.getUuid()).thenReturn("conn-uuid");
+        Site2SiteVpnTunnelVO tunnel = mock(Site2SiteVpnTunnelVO.class);
+        when(tunnel.getInsideCidr()).thenReturn(insideCidr);
+        when(tunnel.getUuid()).thenReturn("tunnel-uuid");
+        when(_vpnConnectionDao.listByVpcId(VPC_ID)).thenReturn(List.of(conn));
+        when(vpnTunnelDao.listByVpnConnectionId(5L)).thenReturn(List.of(tunnel));
+    }
+
+    @Test
+    public void validateTunnelsClearOfControlIpFailsTheStartNamingTheTunnel() {
+        tunnelWithInsideCidr("169.254.10.0/30");
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class,
+                () -> site2SiteVpnManager.validateTunnelsClearOfControlIp(VPC_ID, "169.254.10.1"));
+        assertTrue(e.getMessage().contains("tunnel-uuid") && e.getMessage().contains("169.254.10.0/30") && e.getMessage().contains("conn-uuid"));
+    }
+
+    @Test
+    public void validateTunnelsClearOfControlIpAcceptsAnotherAddress() {
+        tunnelWithInsideCidr("169.254.10.0/30");
+        site2SiteVpnManager.validateTunnelsClearOfControlIp(VPC_ID, "169.254.10.4");
     }
 
     @Test(expected = InvalidParameterValueException.class)

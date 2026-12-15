@@ -793,6 +793,43 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
     }
 
     /**
+     * The routers' control traffic runs between their link-local control addresses and the host's link-local gateway.
+     * Other link-local /30s are fine: some providers number their tunnels only from 169.254.0.0/16.
+     */
+    protected void validateInsideCidrClearOfControl(String insideCidr, Vpc vpc) {
+        if (!NetUtils.isNetworksOverlap(insideCidr, NetUtils.getLinkLocalCIDR())) {
+            return;
+        }
+        String hostSide = NetUtils.getLinkLocalGateway();
+        if (NetUtils.isIpWithInCidrRange(hostSide, insideCidr)) {
+            throw new InvalidParameterValueException(String.format("The inside CIDR %s covers %s, the hosts' link-local address the routers are managed from", insideCidr, hostSide));
+        }
+        for (DomainRouterVO router : domainRouterDao.listByVpcId(vpc.getId())) {
+            String controlIp = routerControlHelper.getRouterControlIp(router.getId());
+            if (controlIp != null && NetUtils.isIpWithInCidrRange(controlIp, insideCidr)) {
+                throw new InvalidParameterValueException(String.format("The inside CIDR %s covers %s, the control address of router %s: pick another /30",
+                        insideCidr, controlIp, router.getInstanceName()));
+            }
+        }
+    }
+
+    @Override
+    public void validateTunnelsClearOfControlIp(long vpcId, String controlIp) {
+        if (controlIp == null) {
+            return;
+        }
+        for (Site2SiteVpnConnectionVO conn : _vpnConnectionDao.listByVpcId(vpcId)) {
+            for (Site2SiteVpnTunnelVO tunnel : vpnTunnelDao.listByVpnConnectionId(conn.getId())) {
+                String insideCidr = tunnel.getInsideCidr();
+                if (insideCidr != null && NetUtils.isIpWithInCidrRange(controlIp, insideCidr)) {
+                    throw new CloudRuntimeException(String.format("The router's control address %s is inside %s, the inside CIDR of tunnel %s of VPN connection %s. " +
+                            "Start the router again for another control address, or change the tunnel's inside CIDR", controlIp, insideCidr, tunnel.getUuid(), conn.getUuid()));
+                }
+            }
+        }
+    }
+
+    /**
      * An inside CIDR is a /30 or /31 that overlaps nothing the VPC routes.
      */
     protected String validateInsideCidr(String insideCidr, Vpc vpc, Site2SiteCustomerGateway customerGateway, long vpnGatewayId, Long tunnelId) {
@@ -810,9 +847,7 @@ public class Site2SiteVpnManagerImpl extends ManagerBase implements Site2SiteVpn
         if (!parts[0].equals(NetUtils.getCidrSubNet(insideCidr))) {
             throw new InvalidParameterValueException("The inside CIDR must start at its network address: " + NetUtils.getCidrSubNet(insideCidr) + "/" + size);
         }
-        if (NetUtils.isNetworksOverlap(insideCidr, NetUtils.getLinkLocalCIDR())) {
-            throw new InvalidParameterValueException("The inside CIDR must not be link-local (" + NetUtils.getLinkLocalCIDR() + "): the router's control address is there");
-        }
+        validateInsideCidrClearOfControl(insideCidr, vpc);
         if (NetUtils.isNetworksOverlap(insideCidr, vpc.getCidr())) {
             throw new InvalidParameterValueException("The inside CIDR overlaps the VPC CIDR " + vpc.getCidr());
         }

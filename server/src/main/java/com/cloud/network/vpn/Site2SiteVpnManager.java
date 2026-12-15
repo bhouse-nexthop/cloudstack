@@ -52,4 +52,7 @@ public interface Site2SiteVpnManager extends Site2SiteVpnService {
 
     /** Refuses a private gateway network that overlaps the inside CIDR of one of the VPC's tunnels. */
     void validateNoTunnelInsideOverlap(Vpc vpc, String cidr);
+
+    /** Fails a router start when its new control address falls inside one of the VPC's tunnel inside CIDRs. */
+    void validateTunnelsClearOfControlIp(long vpcId, String controlIp);
 }
