@@ -202,6 +202,16 @@
             </a-form-item>
           </a-col>
         </a-row>
+        <a-row :gutter="12" v-if="!isSystem">
+          <a-col :md="12" :lg="12">
+            <a-form-item name="nicmultiqueuenumber" ref="nicmultiqueuenumber">
+              <template #label>
+                <tooltip-label :title="$t('label.nicmultiqueuenumber')" :tooltip="$t('label.nicmultiqueuenumber.tooltip')"/>
+              </template>
+              <a-input v-model:value="form.nicmultiqueuenumber"/>
+            </a-form-item>
+          </a-col>
+        </a-row>
         <a-row :gutter="12">
           <a-col :md="12" :lg="12">
             <a-form-item name="offerha" ref="offerha">
@@ -706,6 +716,7 @@ import ResourceIcon from '@/components/view/ResourceIcon'
 import TooltipLabel from '@/components/widgets/TooltipLabel'
 import DetailsInput from '@/components/widgets/DetailsInput'
 import store from '@/store'
+import { validateMultiqueueValue } from '@/utils/network'
 
 export default {
   name: 'AddServiceOffering',
@@ -861,6 +872,7 @@ export default {
         cpuovercommitratio: [this.overCommitRatioRule],
         memoryovercommitratio: [this.overCommitRatioRule],
         networkrate: [this.naturalNumberRule],
+        nicmultiqueuenumber: [{ validator: validateMultiqueueValue }],
         rootdisksize: [this.naturalNumberRule],
         diskbytesreadrate: [this.naturalNumberRule],
         diskbyteswriterate: [this.naturalNumberRule],
@@ -1225,6 +1237,10 @@ export default {
           params['serviceofferingdetails[' + detailIndex + '].key'] = 'memoryOvercommitRatio'
           params['serviceofferingdetails[' + detailIndex + '].value'] = values.memoryovercommitratio
           detailIndex++
+        }
+        if (values.nicmultiqueuenumber !== undefined && values.nicmultiqueuenumber !== null && values.nicmultiqueuenumber !== '') {
+          params['serviceofferingdetails[' + detailIndex + '].key'] = 'nic.multiqueue.number'
+          params['serviceofferingdetails[' + detailIndex + '].value'] = values.nicmultiqueuenumber
         }
         if ('isvolatile' in values && values.isvolatile !== undefined) {
           params.isvolatile = values.isvolatile === true

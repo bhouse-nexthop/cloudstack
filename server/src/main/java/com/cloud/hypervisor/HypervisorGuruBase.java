@@ -297,6 +297,40 @@ public abstract class HypervisorGuruBase extends AdapterBase implements Hypervis
         to.setDetails(updated);
     }
 
+    /**
+     * Whether a NIC queue count is -1 (one queue per vCPU) or 1 to the tap device limit.
+     */
+    public static boolean isValidNicMultiqueueNumber(String value) {
+        try {
+            int queues = Integer.parseInt(value);
+            return queues == -1 || (queues >= 1 && queues <= MAX_TAP_QUEUES);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Gives the VM the NIC queue count of its offering. The VM's own value wins. A router is skipped: its queue
+     * count comes from its network or VPC offering, and a VM detail would override that.
+     */
+    protected void addServiceOfferingNicMultiqueueNumber(ServiceOffering offering, VirtualMachineTO to) {
+        if (to.getType() == VirtualMachine.Type.DomainRouter) {
+            return;
+        }
+        ServiceOfferingDetailsVO detail = _serviceOfferingDetailsDao.findDetail(offering.getId(), VmDetailConstants.NIC_MULTIQUEUE_NUMBER);
+        if (detail == null) {
+            return;
+        }
+        if (!isValidNicMultiqueueNumber(detail.getValue())) {
+            // addResourceDetail stores offering details unchecked; one bad value must not stop every VM on the offering
+            logger.warn("Ignoring invalid {} [{}] of service offering {}.", VmDetailConstants.NIC_MULTIQUEUE_NUMBER, detail.getValue(), offering);
+            return;
+        }
+        Map<String, String> details = to.getDetails() == null ? new HashMap<>() : to.getDetails();
+        details.putIfAbsent(VmDetailConstants.NIC_MULTIQUEUE_NUMBER, detail.getValue());
+        to.setDetails(details);
+    }
+
     protected VirtualMachineTO toVirtualMachineTO(VirtualMachineProfile vmProfile) {
         ServiceOffering offering = serviceOfferingDao.findById(vmProfile.getId(), vmProfile.getServiceOfferingId());
         VirtualMachine vm = vmProfile.getVirtualMachine();
@@ -364,6 +398,7 @@ public abstract class HypervisorGuruBase extends AdapterBase implements Hypervis
             addExtraConfig(detailsInVm, to, vm.getAccountId(), vm.getHypervisorType());
         }
 
+        addServiceOfferingNicMultiqueueNumber(offering, to);
         addDefaultNicQueuesForSystemVm(to);
 
         addServiceOfferingExtraConfiguration(offering, to);
