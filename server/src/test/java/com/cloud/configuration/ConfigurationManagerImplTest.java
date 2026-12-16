@@ -1658,4 +1658,18 @@ public class ConfigurationManagerImplTest {
     public void checkCallerMaySetOverCommitRatiosTestDomainAdminMayNotChangeThemOnClone() {
         checkOverCommitRatiosAs(Account.Type.DOMAIN_ADMIN, Map.of("cpuOvercommitRatio", "4"), Map.of("cpuOvercommitRatio", "1"));
     }
+
+    @Test
+    public void testValidateNicMultiqueueNumberDetailAcceptsValidValues() {
+        for (String value : List.of("-1", "1", "256")) {
+            configurationManagerImplSpy.validateNicMultiqueueNumberDetail(value);
+        }
+    }
+
+    @Test
+    public void testValidateNicMultiqueueNumberDetailRefusesInvalidValues() {
+        for (String value : Arrays.asList("0", "-2", "257", "abc", "", null)) {
+            Assert.assertThrows(value, InvalidParameterValueException.class, () -> configurationManagerImplSpy.validateNicMultiqueueNumberDetail(value));
+        }
+    }
 }

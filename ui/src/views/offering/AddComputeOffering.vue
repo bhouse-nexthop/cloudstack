@@ -49,6 +49,7 @@ import ResourceIcon from '@/components/view/ResourceIcon'
 import TooltipLabel from '@/components/widgets/TooltipLabel'
 import DetailsInput from '@/components/widgets/DetailsInput'
 import store from '@/store'
+import { validateMultiqueueValue } from '@/utils/network'
 
 export default {
   name: 'AddServiceOffering',
@@ -207,6 +208,7 @@ export default {
         cpuovercommitratio: [this.overCommitRatioRule],
         memoryovercommitratio: [this.overCommitRatioRule],
         networkrate: [this.naturalNumberRule],
+        nicmultiqueuenumber: [{ validator: validateMultiqueueValue }],
         rootdisksize: [this.naturalNumberRule],
         diskbytesreadrate: [this.naturalNumberRule],
         diskbyteswriterate: [this.naturalNumberRule],
@@ -467,6 +469,10 @@ export default {
           params['serviceofferingdetails[' + detailIndex + '].key'] = 'memoryOvercommitRatio'
           params['serviceofferingdetails[' + detailIndex + '].value'] = values.memoryovercommitratio
           detailIndex++
+        }
+        if (values.nicmultiqueuenumber !== undefined && values.nicmultiqueuenumber !== null && values.nicmultiqueuenumber !== '') {
+          params['serviceofferingdetails[' + detailIndex + '].key'] = 'nic.multiqueue.number'
+          params['serviceofferingdetails[' + detailIndex + '].value'] = values.nicmultiqueuenumber
         }
         if ('isvolatile' in values && values.isvolatile !== undefined) {
           params.isvolatile = values.isvolatile === true

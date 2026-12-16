@@ -432,7 +432,7 @@ export default {
       return null
     },
     offeringDetails () {
-      return ['maxcpunumber', 'mincpunumber', 'minmemory', 'maxmemory', 'cpuOvercommitRatio', 'memoryOvercommitRatio']
+      return ['maxcpunumber', 'mincpunumber', 'minmemory', 'maxmemory', 'cpuOvercommitRatio', 'memoryOvercommitRatio', 'nic.multiqueue.number']
     },
     ipV6Address () {
       if (this.dataResource.nic && this.dataResource.nic.length > 0) {

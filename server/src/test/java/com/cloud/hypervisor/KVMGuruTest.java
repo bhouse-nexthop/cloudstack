@@ -717,4 +717,55 @@ public class KVMGuruTest {
 
         Mockito.verify(to, Mockito.never()).setDetails(Mockito.anyMap());
     }
+
+    private Map<String, String> addOfferingNicMultiqueueNumber(VirtualMachine.Type type, String offeringValue, Map<String, String> vmDetails) {
+        Mockito.when(vmTO.getType()).thenReturn(type);
+        Mockito.lenient().when(vmTO.getDetails()).thenReturn(vmDetails);
+        ServiceOfferingDetailsVO detail = offeringValue == null ? null : new ServiceOfferingDetailsVO(offeringId, VmDetailConstants.NIC_MULTIQUEUE_NUMBER, offeringValue, true);
+        Mockito.lenient().when(serviceOfferingDetailsDao.findDetail(offeringId, VmDetailConstants.NIC_MULTIQUEUE_NUMBER)).thenReturn(detail);
+        ArgumentCaptor<Map<String, String>> captor = ArgumentCaptor.forClass(Map.class);
+
+        guru.addServiceOfferingNicMultiqueueNumber(serviceOffering, vmTO);
+
+        Mockito.verify(vmTO, Mockito.atMostOnce()).setDetails(captor.capture());
+        return captor.getAllValues().isEmpty() ? null : captor.getValue();
+    }
+
+    @Test
+    public void testOfferingNicMultiqueueNumberAppliesToVmWithoutOwnValue() {
+        Map<String, String> details = addOfferingNicMultiqueueNumber(VirtualMachine.Type.User, "-1", new HashMap<>(Map.of("other", "x")));
+        Assert.assertEquals("-1", details.get(VmDetailConstants.NIC_MULTIQUEUE_NUMBER));
+        Assert.assertEquals("x", details.get("other"));
+    }
+
+    @Test
+    public void testOfferingNicMultiqueueNumberAppliesWhenVmHasNoDetails() {
+        Map<String, String> details = addOfferingNicMultiqueueNumber(VirtualMachine.Type.User, "4", null);
+        Assert.assertEquals("4", details.get(VmDetailConstants.NIC_MULTIQUEUE_NUMBER));
+    }
+
+    @Test
+    public void testVmNicMultiqueueNumberWinsOverOffering() {
+        Map<String, String> details = addOfferingNicMultiqueueNumber(VirtualMachine.Type.User, "4",
+                new HashMap<>(Map.of(VmDetailConstants.NIC_MULTIQUEUE_NUMBER, "2")));
+        Assert.assertEquals("2", details.get(VmDetailConstants.NIC_MULTIQUEUE_NUMBER));
+    }
+
+    @Test
+    public void testNoOfferingNicMultiqueueNumberLeavesDetailsUnchanged() {
+        Assert.assertNull(addOfferingNicMultiqueueNumber(VirtualMachine.Type.User, null, new HashMap<>()));
+    }
+
+    @Test
+    public void testInvalidOfferingNicMultiqueueNumberIsIgnored() {
+        for (String value : List.of("0", "300", "abc")) {
+            Assert.assertNull(value, addOfferingNicMultiqueueNumber(VirtualMachine.Type.User, value, new HashMap<>()));
+        }
+    }
+
+    @Test
+    public void testOfferingNicMultiqueueNumberSkipsRouter() {
+        Assert.assertNull(addOfferingNicMultiqueueNumber(VirtualMachine.Type.DomainRouter, "4", new HashMap<>()));
+        Mockito.verify(serviceOfferingDetailsDao, Mockito.never()).findDetail(Mockito.anyLong(), Mockito.anyString());
+    }
 }
