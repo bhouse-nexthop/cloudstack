@@ -215,6 +215,7 @@ import com.cloud.host.dao.HostTagsDao;
 import com.cloud.hypervisor.ExternalProvisioner;
 import com.cloud.hypervisor.Hypervisor.HypervisorType;
 import com.cloud.hypervisor.HypervisorGuru;
+import com.cloud.hypervisor.HypervisorGuruBase;
 import com.cloud.hypervisor.kvm.dpdk.DpdkHelper;
 import com.cloud.network.IpAddress;
 import com.cloud.network.IpAddressManager;
@@ -3596,6 +3597,10 @@ public class ConfigurationManagerImpl extends ManagerBase implements Configurati
                     }
                     detailsVOList.add(new ServiceOfferingDetailsVO(serviceOffering.getId(), overCommitKey, detailEntryValue, true));
                     continue;
+                }
+                if (detailEntry.getKey().equalsIgnoreCase(VmDetailConstants.NIC_MULTIQUEUE_NUMBER)
+                        && !HypervisorGuruBase.isValidNicMultiqueueNumber(detailEntryValue)) {
+                    throw new InvalidParameterValueException(String.format("[%s] must be -1 or an integer from 1 to 256.", VmDetailConstants.NIC_MULTIQUEUE_NUMBER));
                 }
                 if (detailEntry.getKey().equalsIgnoreCase(Volume.BANDWIDTH_LIMIT_IN_MBPS) || detailEntry.getKey().equalsIgnoreCase(Volume.IOPS_LIMIT)) {
                     // Add in disk offering details
