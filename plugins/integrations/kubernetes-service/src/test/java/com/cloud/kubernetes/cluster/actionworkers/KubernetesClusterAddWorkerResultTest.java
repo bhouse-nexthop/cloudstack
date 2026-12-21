@@ -36,6 +36,8 @@ import com.cloud.kubernetes.cluster.KubernetesClusterEventTypes;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
 import com.cloud.user.Account;
 import com.cloud.user.User;
+import com.cloud.kubernetes.cluster.utils.KubernetesClusterUtil;
+import com.cloud.utils.Pair;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.vm.UserVmVO;
 import com.cloud.vm.dao.UserVmDao;
@@ -68,7 +70,8 @@ public class KubernetesClusterAddWorkerResultTest {
 
     private void mockVm(long id, String name, String uuid) {
         UserVmVO vm = Mockito.mock(UserVmVO.class);
-        Mockito.lenient().when(vm.getName()).thenReturn(name);
+        Mockito.lenient().when(vm.getName()).thenReturn("i-" + id + "-VM");
+        Mockito.lenient().when(vm.getDisplayName()).thenReturn(name);
         Mockito.lenient().when(vm.getUuid()).thenReturn(uuid);
         Mockito.lenient().when(userVmDao.findByIdIncludingRemoved(id)).thenReturn(vm);
     }
@@ -188,5 +191,108 @@ public class KubernetesClusterAddWorkerResultTest {
         CloudRuntimeException e = worker.failNodesAddition(List.of(1L), List.of(1L), false);
         Assert.assertTrue(e.getMessage().startsWith("Failed to add 1 of 1 nodes"));
         Mockito.verify(worker).recordNodesAdditionFailure(e.getMessage());
+    }
+
+    @Test
+    public void testFailNodesNotReadyDetachesIsoAndRecordsFailure() {
+        KubernetesClusterAddWorker worker = spyForFailure();
+        worker.finalNodeIds.add(1L);
+        worker.finalNodeIds.add(2L);
+        CloudRuntimeException e = worker.failNodesNotReady(false);
+        String msg = "Added node-a (uuid-a), node-b (uuid-b) to Kubernetes cluster k8s (uuid-k8s), but they were not all Ready " +
+                "before the add-node timeout, so they may not have joined";
+        Assert.assertEquals(msg, e.getMessage());
+        InOrder inOrder = Mockito.inOrder(worker);
+        inOrder.verify(worker).detachCksIsoFromNodesAddedToCluster(List.of(1L, 2L), 0L, false);
+        inOrder.verify(worker).recordNodesAdditionFailure(msg);
+    }
+
+    @Test
+    public void testFailNodesNotReadyDetachesVirtualRouterIso() {
+        KubernetesClusterAddWorker worker = spyForFailure();
+        worker.finalNodeIds.add(1L);
+        worker.failNodesNotReady(true);
+        Mockito.verify(worker).detachCksIsoFromNodesAddedToCluster(List.of(1L), 0L, true);
+        Mockito.verify(worker, Mockito.never()).waitForReadyNodes();
+    }
+
+    /** The added nodes are checked by name: the wait never looks at how many nodes of the cluster are Ready */
+    private KubernetesClusterAddWorker spyForReadyWait() {
+        KubernetesClusterAddWorker worker = Mockito.spy(addWorker);
+        Mockito.doReturn(new Pair<>("192.0.2.10", 2222)).when(worker).getKubernetesClusterServerIpSshPort(null);
+        Mockito.doReturn("cloud").when(worker).getControlNodeLoginUser();
+        UserVmVO a = Mockito.mock(UserVmVO.class);
+        Mockito.when(a.getHostName()).thenReturn("Node-A");
+        Mockito.when(userVmDao.findById(1L)).thenReturn(a);
+        UserVmVO b = Mockito.mock(UserVmVO.class);
+        Mockito.when(b.getHostName()).thenReturn("node-b");
+        Mockito.lenient().when(userVmDao.findById(2L)).thenReturn(b);
+        worker.finalNodeIds.addAll(List.of(1L, 2L));
+        return worker;
+    }
+
+    @Test
+    public void testWaitForReadyNodesChecksEachAddedNodeByName() {
+        KubernetesClusterAddWorker worker = spyForReadyWait();
+        try (MockedStatic<KubernetesClusterUtil> util = Mockito.mockStatic(KubernetesClusterUtil.class)) {
+            util.when(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
+                    Mockito.anyString(), Mockito.any(), Mockito.anyString(), Mockito.anyLong(), Mockito.anyInt())).thenReturn(true);
+
+            Assert.assertTrue(worker.waitForReadyNodes());
+
+            util.verify(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
+                    Mockito.anyString(), Mockito.any(), Mockito.eq("node-a"), Mockito.anyLong(), Mockito.anyInt()));
+            util.verify(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
+                    Mockito.anyString(), Mockito.any(), Mockito.eq("node-b"), Mockito.anyLong(), Mockito.anyInt()));
+            util.verifyNoMoreInteractions();
+        }
+    }
+
+    @Test
+    public void testWaitForReadyNodesFailsWhenAnAddedNodeIsNotReady() {
+        KubernetesClusterAddWorker worker = spyForReadyWait();
+        try (MockedStatic<KubernetesClusterUtil> util = Mockito.mockStatic(KubernetesClusterUtil.class)) {
+            util.when(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
+                    Mockito.anyString(), Mockito.any(), Mockito.eq("node-a"), Mockito.anyLong(), Mockito.anyInt())).thenReturn(false);
+
+            Assert.assertFalse(worker.waitForReadyNodes());
+        }
+    }
+
+    @Test
+    public void testWaitForReadyNodesGivesANodeAMinimumWindowAfterTheTimeout() {
+        KubernetesClusterAddWorker worker = spyForReadyWait();
+        long start = System.currentTimeMillis();
+        try (MockedStatic<KubernetesClusterUtil> util = Mockito.mockStatic(KubernetesClusterUtil.class)) {
+            util.when(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
+                    Mockito.anyString(), Mockito.any(), Mockito.anyString(), Mockito.anyLong(), Mockito.anyInt())).thenReturn(true);
+
+            Assert.assertTrue(worker.waitForReadyNodes());
+
+            // the add-node timeout (never set here, so 0) is long past: the wait still gets MIN_READY_WAIT_MS
+            util.verify(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
+                    Mockito.anyString(), Mockito.any(), Mockito.eq("node-a"),
+                    Mockito.longThat(t -> t >= start + KubernetesClusterAddWorker.MIN_READY_WAIT_MS), Mockito.anyInt()));
+        }
+    }
+
+    @Test
+    public void testDescribeNodesFallsBackToTheHostName() {
+        UserVmVO vm = Mockito.mock(UserVmVO.class);
+        Mockito.when(vm.getHostName()).thenReturn("node-c");
+        Mockito.when(vm.getUuid()).thenReturn("uuid-c");
+        Mockito.when(userVmDao.findByIdIncludingRemoved(3L)).thenReturn(vm);
+
+        Assert.assertEquals("node-c (uuid-c)", addWorker.describeNodes(List.of(3L)));
+    }
+
+    @Test
+    public void testDescribeNodesFallsBackToTheInstanceName() {
+        UserVmVO vm = Mockito.mock(UserVmVO.class);
+        Mockito.when(vm.getName()).thenReturn("i-3-VM");
+        Mockito.when(vm.getUuid()).thenReturn("uuid-c");
+        Mockito.when(userVmDao.findByIdIncludingRemoved(3L)).thenReturn(vm);
+
+        Assert.assertEquals("i-3-VM (uuid-c)", addWorker.describeNodes(List.of(3L)));
     }
 }
