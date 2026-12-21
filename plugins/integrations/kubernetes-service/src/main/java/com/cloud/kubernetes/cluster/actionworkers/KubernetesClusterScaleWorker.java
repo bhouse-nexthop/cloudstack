@@ -1356,11 +1356,14 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         }
         scaleTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterScaleTimeout.value() * 1000;
         // The request was validated for the state it was accepted in, for example what Alert allows,
-        // and another operation may have started since
+        // and another operation may have started since. That operation may need the template launch
+        // permission, so the refusal must not revoke it.
         KubernetesClusterVO currentCluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
         if (currentCluster != null && !currentCluster.getState().equals(originalState)) {
-            logAndThrow(Level.WARN, String.format("Scaling Kubernetes cluster : %s failed, it went from %s to %s state after the request was accepted, please retry",
-                    kubernetesCluster.getName(), originalState, currentCluster.getState()));
+            String msg = String.format("Scaling Kubernetes cluster : %s failed, it went from %s to %s state after the request was accepted, please retry",
+                    kubernetesCluster.getName(), originalState, currentCluster.getState());
+            logger.warn(msg);
+            throw new CloudRuntimeException(msg);
         }
 
         // Only once the cluster is known to still be in the state the request was accepted in, as this may correct its stored counts
