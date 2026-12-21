@@ -123,6 +123,23 @@ public class KubernetesClusterScaleWorkerTest {
     }
 
     @Test
+    public void testScaleClusterRefusedAfterStateChangeKeepsLaunchPermission() {
+        Mockito.when(kubernetesCluster.getState()).thenReturn(KubernetesCluster.State.Running);
+        KubernetesClusterScaleWorker spyWorker = Mockito.spy(new KubernetesClusterScaleWorker(kubernetesCluster,
+                new java.util.HashMap<>(), 5L, null, false, null, null, clusterManager));
+        Mockito.doNothing().when(spyWorker).init();
+        KubernetesClusterVO current = Mockito.mock(KubernetesClusterVO.class);
+        Mockito.when(current.getState()).thenReturn(KubernetesCluster.State.Scaling);
+        spyWorker.kubernetesClusterDao = Mockito.mock(KubernetesClusterDao.class);
+        Mockito.when(spyWorker.kubernetesClusterDao.findById(Mockito.anyLong())).thenReturn(current);
+
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, spyWorker::scaleCluster);
+
+        Assert.assertTrue(e.getMessage().contains("went from Running to Scaling state"));
+        Mockito.verify(spyWorker, Mockito.never()).deleteTemplateLaunchPermission();
+    }
+
+    @Test
     public void testCalculateNewClusterCountAndCapacityAllNodesScaleSize() {
         long controlNodes = 3L;
         long etcdNodes = 2L;
