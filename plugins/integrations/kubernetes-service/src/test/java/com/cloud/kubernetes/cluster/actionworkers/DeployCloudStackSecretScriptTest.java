@@ -45,6 +45,8 @@ public class DeployCloudStackSecretScriptTest {
             "*'get secret'*) [ ! -e \"$dir/get-fails\" ] || exit 1\n" +
             "    [ -e \"$dir/secret\" ] || exit 0\n" +
             "    case \"$*\" in *jsonpath*) base64 < \"$dir/secret\" | tr -d '\\n' ;; *) echo secret/cloudstack-secret ;; esac ;;\n" +
+            "*' get '*) w=\"$*\"; w=${w##* get }; w=${w%% *}\n" +
+            "    ! grep -qx \"$w\" \"$dir/workloads\" 2>/dev/null || echo \"$w\" ;;\n" +
             "*create*) cat ;;\n" +
             "*apply*) cat > \"$dir/secret\" ;;\n" +
             "esac\n";
@@ -150,6 +152,20 @@ public class DeployCloudStackSecretScriptTest {
         Assert.assertFalse(output.startsWith("0\n"));
         Assert.assertFalse(output.contains("cloudstack-secret stored"));
         Assert.assertEquals(config, getSecret());
+    }
+
+    @Test
+    public void testRestartRestartsTheProviderWhateverItsKind() throws Exception {
+        FileUtils.writeStringToFile(dir.resolve("workloads").toFile(), "daemonset/cloud-controller-manager\ndeployment/cloudstack-csi-controller\n",
+                StandardCharsets.UTF_8);
+
+        Assert.assertEquals("0\ncloudstack-secret stored\nCloudStack components restarted\n", run("--restart"));
+
+        String calls = FileUtils.readFileToString(dir.resolve("calls").toFile(), StandardCharsets.UTF_8);
+        Assert.assertTrue(calls, calls.contains("rollout restart daemonset/cloud-controller-manager\n"));
+        Assert.assertTrue(calls, calls.contains("rollout status daemonset/cloud-controller-manager --timeout=15m\n"));
+        Assert.assertTrue(calls, calls.contains("rollout restart deployment/cloudstack-csi-controller\n"));
+        Assert.assertFalse(calls, calls.contains("rollout restart deployment/cloud-controller-manager"));
     }
 
     @Test
