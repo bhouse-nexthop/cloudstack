@@ -60,20 +60,54 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
 
     protected static final String KUBECTL = "/opt/bin/kubectl ";
     protected static final int ADDON_APPLY_TIMEOUT_MS = 12 * 60 * 1000;
-    protected static final String APPLY_PROVIDER_COMMAND = "sudo sh -c '" + KUBECTL + "apply -f /opt/provider/provider.yaml && "
-            + KUBECTL + "-n kube-system rollout status deployment/cloud-controller-manager --timeout=300s'";
     /**
-     * The snapshot CRDs are shared with anything else that takes snapshots, so they are only created when missing. Only the
-     * first control node gets the manifests at create, and an ISO built before the CSI driver was added has none.
+     * Sets kind to the provider's workload kind in the manifest: a Deployment, or a DaemonSet on the control nodes in
+     * later provider releases.
+     */
+    protected static final String SET_PROVIDER_KIND = "kind=deployment; "
+            + "grep -q \"^kind: DaemonSet\" /opt/provider/provider.yaml && kind=daemonset; ";
+    /**
+     * A provider pod without a readiness probe is available as soon as it starts, so one that exits at startup (for
+     * example when its account is refused an API) passes rollout status and replaces the old pod. With minReadySeconds
+     * the new pod must stay up that long first: a crash-looping pod never becomes available, the old pod keeps running
+     * and rollout status times out. It is set before the apply, so that it covers the rollout the apply starts.
+     */
+    protected static final String SET_PROVIDER_MIN_READY = KUBECTL + "-n kube-system patch $kind cloud-controller-manager "
+            + "-p \"{\\\"spec\\\":{\\\"minReadySeconds\\\":30}}\"";
+    /**
+     * kubectl apply of a DaemonSet leaves the old Deployment running, and its pod keeps the leader lease. It is deleted
+     * once the DaemonSet is available, so that a new provider that exits at startup leaves the old one running. On the
+     * host network the old pod holds the port the DaemonSet pod on its node needs, so it is deleted before the wait.
+     */
+    protected static final String DELETE_HOST_NETWORK_PROVIDER_DEPLOYMENT = "{ [ $kind = deployment ] || [ \"$("
+            + KUBECTL + "-n kube-system get deployment cloud-controller-manager --ignore-not-found "
+            + "-o jsonpath=\"{.spec.template.spec.hostNetwork}\")\" != true ] || "
+            + KUBECTL + "-n kube-system delete deployment cloud-controller-manager; }";
+    protected static final String DELETE_PROVIDER_DEPLOYMENT = "{ [ $kind = deployment ] || "
+            + KUBECTL + "-n kube-system delete deployment cloud-controller-manager --ignore-not-found; }";
+    protected static final String APPLY_PROVIDER_COMMAND = "sudo sh -c '"
+            + "[ -e /opt/provider/provider.yaml ] || { echo No provider manifest on this node, not applied; exit 0; }; "
+            + SET_PROVIDER_KIND
+            + SET_PROVIDER_MIN_READY + " >/dev/null 2>&1; "
+            + KUBECTL + "apply -f /opt/provider/provider.yaml && " + SET_PROVIDER_MIN_READY + " && "
+            + DELETE_HOST_NETWORK_PROVIDER_DEPLOYMENT + " && "
+            + "{ " + KUBECTL + "-n kube-system rollout status $kind/cloud-controller-manager --timeout=300s || "
+            + "{ " + KUBECTL + "-n kube-system get pods -l k8s-app=cloud-controller-manager; exit 1; }; } && "
+            + DELETE_PROVIDER_DEPLOYMENT + "'";
+    /**
+     * The snapshot CRDs are shared with anything else that takes snapshots, so the missing ones are created and the existing
+     * ones left as they are. Only the first control node gets the manifests at create, and an ISO built before the CSI driver
+     * was added has none. The node DaemonSet only warns: a node upgraded by hand, or one that is down, never imports the
+     * images of the new ISO, so its pod may never become ready.
      */
     protected static final String APPLY_CSI_DRIVER_COMMAND = "sudo sh -c '"
             + "[ -e /opt/csi/manifest.yaml ] || { echo No CSI driver manifest on this node, not applied; exit 0; }; "
-            + "if ! err=$(" + KUBECTL + "get crd volumesnapshotclasses.snapshot.storage.k8s.io volumesnapshotcontents.snapshot.storage.k8s.io "
-            + "volumesnapshots.snapshot.storage.k8s.io 2>&1 >/dev/null); then echo \"$err\"; echo \"$err\" | grep -q NotFound || exit 1; "
-            + KUBECTL + "apply -f /opt/csi/snapshot-crds.yaml && " + KUBECTL + "wait --for condition=established --timeout=60s -f /opt/csi/snapshot-crds.yaml || exit 1; fi; "
+            + KUBECTL + "create -f /opt/csi/snapshot-crds.yaml >/dev/null 2>&1; "
+            + KUBECTL + "wait --for condition=established --timeout=60s -f /opt/csi/snapshot-crds.yaml || exit 1; "
             + KUBECTL + "apply -f /opt/csi/manifest.yaml && "
-            + KUBECTL + "-n kube-system rollout status deployment/cloudstack-csi-controller --timeout=300s && "
-            + KUBECTL + "-n kube-system rollout status daemonset/cloudstack-csi-node --timeout=300s'";
+            + KUBECTL + "-n kube-system rollout status deployment/cloudstack-csi-controller --timeout=300s || exit 1; "
+            + KUBECTL + "-n kube-system rollout status daemonset/cloudstack-csi-node --timeout=300s || "
+            + "echo Warning: not every CSI node pod is ready; exit 0'";
 
     public KubernetesClusterUpgradeWorker(final KubernetesCluster kubernetesCluster,
                                           final KubernetesSupportedVersion upgradeVersion,

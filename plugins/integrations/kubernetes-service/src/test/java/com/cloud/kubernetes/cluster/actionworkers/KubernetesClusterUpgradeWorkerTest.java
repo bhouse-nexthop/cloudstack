@@ -122,6 +122,64 @@ public class KubernetesClusterUpgradeWorkerTest {
     }
 
     @Test
+    public void applyProviderCommandSetsMinReadySecondsBeforeTheRollout() {
+        String command = KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND;
+        int beforeApply = command.indexOf(KubernetesClusterUpgradeWorker.SET_PROVIDER_MIN_READY);
+        int apply = command.indexOf("apply -f /opt/provider/provider.yaml");
+        int afterApply = command.indexOf(KubernetesClusterUpgradeWorker.SET_PROVIDER_MIN_READY, apply);
+        Assert.assertTrue(command, beforeApply >= 0 && beforeApply < apply);
+        Assert.assertTrue(command, afterApply > apply && afterApply < command.indexOf("rollout status"));
+        Assert.assertTrue(KubernetesClusterUpgradeWorker.SET_PROVIDER_MIN_READY.contains("{\\\"spec\\\":{\\\"minReadySeconds\\\":30}}"));
+    }
+
+    @Test
+    public void applyProviderCommandReadsTheKindFromTheManifestBeforeUsingIt() {
+        String command = KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND;
+        Assert.assertTrue(KubernetesClusterUpgradeWorker.SET_PROVIDER_KIND,
+                KubernetesClusterUpgradeWorker.SET_PROVIDER_KIND.contains("grep -q \"^kind: DaemonSet\" /opt/provider/provider.yaml && kind=daemonset"));
+        int kind = command.indexOf(KubernetesClusterUpgradeWorker.SET_PROVIDER_KIND);
+        Assert.assertTrue(command, kind >= 0 && kind < command.indexOf("$kind"));
+        Assert.assertTrue(KubernetesClusterUpgradeWorker.SET_PROVIDER_MIN_READY.contains("patch $kind cloud-controller-manager"));
+        Assert.assertTrue(command, command.contains("rollout status $kind/cloud-controller-manager --timeout=300s"));
+        Assert.assertFalse(command, command.contains("deployment/cloud-controller-manager"));
+    }
+
+    @Test
+    public void applyProviderCommandDeletesTheOldDeploymentOfADaemonSetOnlyOnceTheDaemonSetIsAvailable() {
+        String command = KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND;
+        Assert.assertEquals("{ [ $kind = deployment ] || /opt/bin/kubectl -n kube-system delete deployment cloud-controller-manager --ignore-not-found; }",
+                KubernetesClusterUpgradeWorker.DELETE_PROVIDER_DEPLOYMENT);
+        Assert.assertTrue(command, command.endsWith("exit 1; }; } && " + KubernetesClusterUpgradeWorker.DELETE_PROVIDER_DEPLOYMENT + "'"));
+    }
+
+    @Test
+    public void applyProviderCommandDeletesAHostNetworkDeploymentOfADaemonSetBeforeTheRollout() {
+        String command = KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND;
+        String delete = KubernetesClusterUpgradeWorker.DELETE_HOST_NETWORK_PROVIDER_DEPLOYMENT;
+        Assert.assertTrue(delete, delete.startsWith("{ [ $kind = deployment ] || "));
+        Assert.assertTrue(delete, delete.contains("get deployment cloud-controller-manager --ignore-not-found -o jsonpath=\"{.spec.template.spec.hostNetwork}\")\" != true ] || "));
+        int index = command.indexOf(delete);
+        Assert.assertTrue(command, index > command.indexOf("apply -f /opt/provider/provider.yaml") && index < command.indexOf("rollout status"));
+    }
+
+    @Test
+    public void applyCsiDriverCommandCreatesOnlyMissingCrdsAndOnlyWarnsOnTheNodeDaemonSet() {
+        String command = KubernetesClusterUpgradeWorker.APPLY_CSI_DRIVER_COMMAND;
+        Assert.assertTrue(command, command.contains("create -f /opt/csi/snapshot-crds.yaml"));
+        Assert.assertFalse(command, command.contains("apply -f /opt/csi/snapshot-crds.yaml"));
+        Assert.assertTrue(command, command.contains("rollout status deployment/cloudstack-csi-controller --timeout=300s || exit 1; "));
+        Assert.assertTrue(command, command.endsWith("rollout status daemonset/cloudstack-csi-node --timeout=300s || "
+                + "echo Warning: not every CSI node pod is ready; exit 0'"));
+    }
+
+    @Test
+    public void applyProviderCommandSkipsANodeWithoutTheManifest() {
+        String command = KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND;
+        int guard = command.indexOf("[ -e /opt/provider/provider.yaml ] || { echo No provider manifest on this node, not applied; exit 0; }");
+        Assert.assertTrue(command, guard >= 0 && guard < command.indexOf(KubernetesClusterUpgradeWorker.SET_PROVIDER_MIN_READY));
+    }
+
+    @Test
     public void applyAddonsSkipsTheProviderOnASharedNetworkAndTheCsiDriverWhenNotEnabled() {
         mockAddons(false, false);
         try (MockedStatic<SshHelper> ssh = mockSsh(new Pair<>(true, ""))) {
