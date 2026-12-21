@@ -16,6 +16,8 @@
 // under the License.
 package com.cloud.kubernetes.cluster.actionworkers;
 
+import java.util.zip.GZIPInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -1278,5 +1280,113 @@ public class KubernetesClusterActionWorkerTest {
             Assert.assertFalse(template, config.contains("bash -x"));
             Assert.assertTrue(template, config.contains("  - path: /opt/bin/setup-containerd\n    permissions: '0700'\n"));
         }
+    }
+
+    private static final String SCRIPT = "#!/bin/bash -e\n\nif [[ -f /home/cloud/success ]]; then\n  exit 0\nfi\n" +
+            StringUtils.repeat("echo \"Waiting for the binaries\"; sleep 5\n", 20);
+
+    private static String literalBlock(String value) {
+        return "      " + value.replace("\n", "\n      ").replace("      \n", "\n").stripTrailing() + "\n";
+    }
+
+    private static String gunzipBase64(String value) throws IOException {
+        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(org.apache.commons.codec.binary.Base64.decodeBase64(value)))) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    @Test
+    public void testCompressWriteFilesContentEncodesScript() throws IOException {
+        String config = "#cloud-config\nwrite_files:\n  - path: /opt/bin/setup\n    permissions: '0700'\n    content: |\n" +
+                literalBlock(SCRIPT) + "\n\n  - path: /etc/conf.d/nfs\n    content: |\n      OPTS=\"\"\n    owner: root:root\n\nruncmd:\n  - /opt/bin/setup\n";
+
+        String compressed = KubernetesClusterActionWorker.compressWriteFilesContent(config);
+
+        String[] lines = compressed.split("\n");
+        Assert.assertEquals("    permissions: '0700'", lines[3]);
+        Assert.assertEquals("    encoding: gz+b64", lines[4]);
+        Assert.assertTrue(lines[5].startsWith("    content: "));
+        Assert.assertEquals(SCRIPT, gunzipBase64(lines[5].substring("    content: ".length())));
+        Assert.assertTrue(compressed.endsWith("  - path: /etc/conf.d/nfs\n    content: |\n      OPTS=\"\"\n    owner: root:root\n\nruncmd:\n  - /opt/bin/setup\n"));
+        Assert.assertTrue(compressed.length() < config.length() / 2);
+    }
+
+    @Test
+    public void testCompressWriteFilesContentKeepsIndentationBeyondTheBlocks() throws IOException {
+        String value = "[Service]\n  ExecStart=/opt/bin/deploy\n\n  Restart=on-failure\n" + StringUtils.repeat("# comment\n", 40);
+        String config = "write_files:\n  - path: /etc/systemd/system/x.service\n    content: |\n" + literalBlock(value);
+
+        String[] lines = KubernetesClusterActionWorker.compressWriteFilesContent(config).split("\n");
+
+        Assert.assertEquals(value, gunzipBase64(lines[3].substring("    content: ".length())));
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesJinjaForCloudInit() {
+        String config = "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT + "url={{registry.url}}\n");
+        Assert.assertEquals(config, KubernetesClusterActionWorker.compressWriteFilesContent(config));
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesEntryWithEncoding() {
+        String config = "write_files:\n  - path: /opt/bin/setup\n    encoding: b64\n    content: |\n" +
+                literalBlock(StringUtils.repeat("IyEvYmluL2Jhc2gK\n", 40));
+        Assert.assertEquals(config, KubernetesClusterActionWorker.compressWriteFilesContent(config));
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesEntryWithEncodingAsFirstKey() {
+        String config = "write_files:\n  - encoding: b64\n    path: /opt/bin/setup\n    content: |\n" +
+                literalBlock(StringUtils.repeat("IyEvYmluL2Jhc2gK\n", 40));
+        Assert.assertEquals(config, KubernetesClusterActionWorker.compressWriteFilesContent(config));
+    }
+
+    private static String block(String value, int indent) {
+        String pad = " ".repeat(indent);
+        return pad + value.replace("\n", "\n" + pad).replace(pad + "\n", "\n").stripTrailing() + "\n";
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesBlocksWithCarriageReturnsOrWhitespaceLines() {
+        String withCr = "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT).replace("\n", "\r\n");
+        String withSpaces = "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT) + "        \n";
+        Assert.assertEquals(withCr, KubernetesClusterActionWorker.compressWriteFilesContent(withCr));
+        Assert.assertEquals(withSpaces, KubernetesClusterActionWorker.compressWriteFilesContent(withSpaces));
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesEverythingOutsideWriteFiles() {
+        // a runcmd script that writes YAML holds a "content: |" line of its own; another module's content key too
+        String script = "cat > /etc/x.yaml <<EOF\ncontent: |\n" + block(SCRIPT, 2) + "EOF\n";
+        String before = "#cloud-config\nruncmd:\n  - |\n" + block(script, 4) + "other_module:\n  content: |\n" + block(SCRIPT, 4);
+        String config = before + "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT);
+
+        String compressed = KubernetesClusterActionWorker.compressWriteFilesContent(config);
+
+        Assert.assertTrue(compressed.startsWith(before + "write_files:\n  - path: /opt/bin/setup\n    encoding: gz+b64\n"));
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesOtherBlockScalarsInWriteFiles() {
+        String other = "  - path: /opt/bin/setup\n    description: |\n      content: |\n" + block(SCRIPT, 8);
+        String config = "write_files:\n" + other + "    content: |\n" + literalBlock(SCRIPT);
+
+        String compressed = KubernetesClusterActionWorker.compressWriteFilesContent(config);
+
+        Assert.assertTrue(compressed.startsWith("write_files:\n" + other + "    encoding: gz+b64\n"));
+        Assert.assertEquals(1, StringUtils.countMatches(compressed, "encoding: gz+b64"));
+    }
+
+    @Test
+    public void testCompressWriteFilesContentLeavesContentThatDoesNotShrink() {
+        String config = "write_files:\n  - path: /etc/conf.d/nfs\n    content: |\n      OPTS_RPC_MOUNTD=\"\"\n";
+        Assert.assertEquals(config, KubernetesClusterActionWorker.compressWriteFilesContent(config));
+    }
+
+    @Test
+    public void testEncodeNodeUserData() {
+        String config = "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT);
+        Assert.assertEquals(KubernetesClusterActionWorker.compressWriteFilesContent(config),
+                new String(org.apache.commons.codec.binary.Base64.decodeBase64(KubernetesClusterActionWorker.encodeNodeUserData(config)), StandardCharsets.UTF_8));
     }
 }
