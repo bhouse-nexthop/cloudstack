@@ -51,6 +51,7 @@ import org.apache.cloudstack.api.BaseCmd;
 import org.apache.cloudstack.api.command.user.vm.RebootVMCmd;
 import org.apache.cloudstack.context.CallContext;
 import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Level;
 
 import javax.inject.Inject;
@@ -71,6 +72,7 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
     @Inject
     private FirewallRulesDao firewallRulesDao;
     private long addNodeTimeoutTime;
+    protected static final long MIN_READY_WAIT_MS = 60000;
 
     List<Long> finalNodeIds = new ArrayList<>();
 
@@ -114,7 +116,9 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
             if (!failedNodeIds.isEmpty()) {
                 throw failNodesAddition(nodeIds, failedNodeIds, mountCksIsoOnVr);
             }
-            waitForReadyNodes();
+            if (!waitForReadyNodes()) {
+                throw failNodesNotReady(mountCksIsoOnVr);
+            }
             deleteJoinToken();
             detachCksIsoFromNodesAddedToCluster(nodeIds, kubernetesCluster.getId(), mountCksIsoOnVr);
             stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationSucceeded);
@@ -150,7 +154,11 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
         }
         return nodeIds.stream().map(nodeId -> {
             UserVmVO vm = userVmDao.findByIdIncludingRemoved(nodeId);
-            return Objects.isNull(vm) ? String.valueOf(nodeId) : String.format("%s (%s)", vm.getName(), vm.getUuid());
+            if (Objects.isNull(vm)) {
+                return String.valueOf(nodeId);
+            }
+            String name = StringUtils.firstNonBlank(vm.getDisplayName(), vm.getHostName(), vm.getName());
+            return String.format("%s (%s)", name, vm.getUuid());
         }).collect(Collectors.joining(", "));
     }
 
@@ -160,10 +168,24 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
                 describeNodes(failedNodeIds), describeNodes(finalNodeIds));
     }
 
+    /**
+     * Waits, until the add-node timeout, for each added node to be Ready by name. A count of the cluster's Ready
+     * nodes would never be reached while another node is down, as in a cluster in Alert. Each node gets at least
+     * {@link #MIN_READY_WAIT_MS}, so a node whose import took up the timeout is still checked.
+     */
     protected boolean waitForReadyNodes() {
         Pair<String, Integer> publicIpSshPort = getKubernetesClusterServerIpSshPort(null);
-        return KubernetesClusterUtil.validateKubernetesClusterReadyNodesCount(kubernetesCluster, publicIpSshPort.first(), publicIpSshPort.second(),
-                getControlNodeLoginUser(), sshKeyFile, addNodeTimeoutTime, 15000);
+        for (Long nodeId : finalNodeIds) {
+            UserVm vm = userVmDao.findById(nodeId);
+            String nodeName = vm == null ? null : vm.getHostName();
+            if (nodeName == null || nodeName.isEmpty() || !KubernetesClusterUtil.isKubernetesClusterNodeReady(kubernetesCluster,
+                    publicIpSshPort.first(), publicIpSshPort.second(), getControlNodeLoginUser(), sshKeyFile,
+                    nodeName.toLowerCase(), Math.max(addNodeTimeoutTime, System.currentTimeMillis() + MIN_READY_WAIT_MS), 15000)) {
+                logger.warn(String.format("Node %s of Kubernetes cluster %s is not Ready", nodeName, kubernetesCluster.getName()));
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -189,6 +211,17 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
         if (mountCksIsoOnVr || !finalNodeIds.isEmpty()) {
             detachCksIsoAfterFailure(finalNodeIds, mountCksIsoOnVr);
         }
+        recordNodesAdditionFailure(msg);
+        return new CloudRuntimeException(msg);
+    }
+
+    /**
+     * Every node was added and rebooted to join, but an added node was not Ready before the add-node timeout. The nodes stay in the cluster, where removeNodesFromKubernetesCluster can take them out.
+     */
+    protected CloudRuntimeException failNodesNotReady(boolean mountCksIsoOnVr) {
+        String msg = String.format("Added %s to Kubernetes cluster %s (%s), but they were not all Ready before the add-node timeout, " +
+                "so they may not have joined", describeNodes(finalNodeIds), kubernetesCluster.getName(), kubernetesCluster.getUuid());
+        detachCksIsoAfterFailure(finalNodeIds, mountCksIsoOnVr);
         recordNodesAdditionFailure(msg);
         return new CloudRuntimeException(msg);
     }
