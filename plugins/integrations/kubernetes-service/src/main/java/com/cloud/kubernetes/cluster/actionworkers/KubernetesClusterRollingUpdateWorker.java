@@ -1233,7 +1233,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         if (certificateKey != null) {
             userData = userData.replaceAll("--certificate-key \\S+", "--certificate-key " + certificateKey);
         }
-        return Base64.encodeBase64String(userData.getBytes(StandardCharsets.UTF_8));
+        return encodeNodeUserData(userData);
     }
 
     /** The user data of a new etcd node, base64 encoded, starting its member in the existing etcd cluster */
@@ -1241,7 +1241,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         String userData = StringUtils.defaultString(decodeUserData(vm))
                 .replaceAll("--initial-cluster \\S+", "--initial-cluster " + Matcher.quoteReplacement(initialCluster))
                 .replace("--initial-cluster-state new", "--initial-cluster-state existing");
-        return Base64.encodeBase64String(userData.getBytes(StandardCharsets.UTF_8));
+        return encodeNodeUserData(userData);
     }
 
     /**
@@ -1920,11 +1920,12 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         if (joinIp != null) {
             userData = userData.replace("ExecStartPre=/usr/bin/curl -k https://" + oldJoinIp + ":", "ExecStartPre=/usr/bin/curl -k https://" + joinIp + ":");
         }
-        return Base64.encodeBase64String(userData.getBytes(StandardCharsets.UTF_8));
+        return encodeNodeUserData(userData);
     }
 
     public static String decodeUserData(final UserVm vm) {
-        return StringUtils.isBlank(vm.getUserData()) ? null : new String(Base64.decodeBase64(vm.getUserData()), StandardCharsets.UTF_8);
+        return StringUtils.isBlank(vm.getUserData()) ? null
+                : expandWriteFilesContent(new String(Base64.decodeBase64(vm.getUserData()), StandardCharsets.UTF_8));
     }
 
     protected static long toGb(final Long bytes) {

@@ -1389,4 +1389,41 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertEquals(KubernetesClusterActionWorker.compressWriteFilesContent(config),
                 new String(org.apache.commons.codec.binary.Base64.decodeBase64(KubernetesClusterActionWorker.encodeNodeUserData(config)), StandardCharsets.UTF_8));
     }
+
+    @Test
+    public void testExpandWriteFilesContentIsTheInverseOfTheCompression() {
+        String config = "#cloud-config\nwrite_files:\n  - path: /opt/bin/setup\n    permissions: '0700'\n    content: |\n" +
+                literalBlock(SCRIPT + "\n  indented line\n\nlast\n") + "\nruncmd:\n  - /opt/bin/setup\n";
+        String compressed = KubernetesClusterActionWorker.compressWriteFilesContent(config);
+        Assert.assertTrue(compressed.contains("encoding: gz+b64"));
+
+        String expanded = KubernetesClusterActionWorker.expandWriteFilesContent(compressed);
+
+        Assert.assertFalse(expanded.contains("encoding: gz+b64"));
+        Assert.assertTrue(expanded.contains("\n    content: |\n      #!/bin/bash -e\n\n      if [[ -f /home/cloud/success ]]; then\n        exit 0\n"));
+        Assert.assertTrue(expanded.contains("\n        indented line\n\n      last\nruncmd:\n"));
+        Assert.assertEquals(compressed, KubernetesClusterActionWorker.compressWriteFilesContent(expanded));
+    }
+
+    @Test
+    public void testExpandWriteFilesContentKeepsOtherText() {
+        String config = "#cloud-config\nwrite_files:\n  - path: /etc/x\n    encoding: gz+b64\n    content: not-gzip\n";
+        Assert.assertEquals(config, KubernetesClusterActionWorker.expandWriteFilesContent(config));
+        Assert.assertEquals("plain\n", KubernetesClusterActionWorker.expandWriteFilesContent("plain\n"));
+        Assert.assertNull(KubernetesClusterActionWorker.expandWriteFilesContent(null));
+    }
+
+    @Test
+    public void testExpandWriteFilesContentKeepsContentThatWouldNotReadBack() throws IOException {
+        // gz+b64 content not made by the compression, such as the audit policy: an indented first line or CRLF
+        for (String value : new String[] {"  # indented\napiVersion: audit.k8s.io/v1\n", "a\r\nb\n", "a\n\n"}) {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(bytes)) {
+                gzip.write(value.getBytes(StandardCharsets.UTF_8));
+            }
+            String config = "write_files:\n  - path: /etc/kubernetes/audit-policy.yaml\n    encoding: gz+b64\n    content: "
+                    + org.apache.commons.codec.binary.Base64.encodeBase64String(bytes.toByteArray()) + "\n";
+            Assert.assertEquals(config, KubernetesClusterActionWorker.expandWriteFilesContent(config));
+        }
+    }
 }

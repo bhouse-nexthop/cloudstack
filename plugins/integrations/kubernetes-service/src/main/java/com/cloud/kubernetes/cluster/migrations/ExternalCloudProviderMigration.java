@@ -204,7 +204,7 @@ public class ExternalCloudProviderMigration extends KubernetesClusterMigration {
         StringBuilder config = new StringBuilder(userData);
         Matcher part = BASE64_PART.matcher(userData);
         while (part.find()) {
-            config.append('\n').append(new String(Base64.decodeBase64(part.group(1)), StandardCharsets.UTF_8));
+            config.append('\n').append(KubernetesClusterActionWorker.expandWriteFilesContent(new String(Base64.decodeBase64(part.group(1)), StandardCharsets.UTF_8)));
         }
         return config.toString();
     }
@@ -285,7 +285,7 @@ public class ExternalCloudProviderMigration extends KubernetesClusterMigration {
             throw new CloudRuntimeException(String.format("the user data of node %s does not set the kubelet arguments as CloudStack does", name));
         }
         // so that the node is not pending any more, and a recreate of it keeps the flag
-        String migratedUserData = plain ? Base64.encodeBase64String(userData.replace(KUBELET_ARGS_LINE, KUBELET_ARGS_WITH_FLAG_LINE).getBytes(StandardCharsets.UTF_8)) : null;
+        String migratedUserData = plain ? KubernetesClusterActionWorker.encodeNodeUserData(userData.replace(KUBELET_ARGS_LINE, KUBELET_ARGS_WITH_FLAG_LINE)) : null;
         if (plain) {
             KubernetesClusterVmMapVO vmMap = manager.kubernetesClusterVmMapDao.findByVmId(vm.getId());
             worker.validateNodeUserDataLength(migratedUserData, vmMap == null ? KubernetesClusterNodeType.WORKER : KubernetesClusterUtil.getNodeType(vmMap));

@@ -17,6 +17,7 @@
 package com.cloud.kubernetes.cluster.actionworkers;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileWriter;
@@ -42,6 +43,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BinaryOperator;
 import java.util.stream.Collectors;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import javax.inject.Inject;
@@ -484,7 +486,7 @@ public class KubernetesClusterActionWorker {
      * shorter. The node scripts shrink to about a third, which keeps the node user data under
      * vm.userdata.max.length; certificates and keys barely compress.
      */
-    protected static String encodeNodeUserData(final String cloudConfig) {
+    public static String encodeNodeUserData(final String cloudConfig) {
         return Base64.encodeBase64String(compressWriteFilesContent(cloudConfig).getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
     }
 
@@ -583,6 +585,52 @@ public class KubernetesClusterActionWorker {
             }
         }
         return false;
+    }
+
+    /**
+     * The inverse of {@link #compressWriteFilesContent}: each write_files content sent as gz+b64 back as a literal
+     * block, so that the cloud-config of a node can be read and changed as text, and encoded again with
+     * {@link #encodeNodeUserData}.
+     */
+    public static String expandWriteFilesContent(final String cloudConfig) {
+        if (cloudConfig == null || !cloudConfig.contains("encoding: gz+b64")) {
+            return cloudConfig;
+        }
+        List<String> lines = Arrays.asList(cloudConfig.split("\n", -1));
+        List<String> result = new ArrayList<>(lines.size());
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            int indent = indentOf(line);
+            String content = null;
+            if (i + 1 < lines.size() && line.substring(indent).equals("encoding: gz+b64") && indentOf(lines.get(i + 1)) == indent
+                    && lines.get(i + 1).startsWith("content: ", indent)) {
+                content = gunzipBase64(lines.get(i + 1).substring(indent + "content: ".length()).trim());
+            }
+            String key = line.substring(0, indent);
+            List<String> block = new ArrayList<>();
+            if (content != null && content.endsWith("\n")) {
+                for (String l : content.substring(0, content.length() - 1).split("\n", -1)) {
+                    block.add(l.isEmpty() ? "" : key + "  " + l);
+                }
+            }
+            // only content that reads back the same as a literal block, as the compression's own content does
+            if (block.isEmpty() || !content.equals(getLiteralBlockValue(block))) {
+                result.add(line);
+                continue;
+            }
+            result.add(key + "content: |");
+            result.addAll(block);
+            i++;
+        }
+        return String.join("\n", result);
+    }
+
+    private static String gunzipBase64(final String value) {
+        try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(Base64.decodeBase64(value)))) {
+            return new String(gzip.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static String gzipBase64(final String content) {

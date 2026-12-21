@@ -2853,4 +2853,23 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertEquals(List.of("10.0.0.1:2222 true"), commands);
         Mockito.verify(worker, Mockito.never()).getClusterNodesSshIpPorts(Mockito.anyList());
     }
+
+    @Test
+    public void userDataWithCompressedWriteFilesGetsItsJoinReplaced() {
+        String script = "#!/bin/bash -e\n" + "echo waiting\n".repeat(30) + OLD_JOIN + "\n";
+        String config = "#cloud-config\nwrite_files:\n  - path: /opt/bin/deploy-kube-system\n    permissions: '0700'\n    content: |\n      "
+                + script.replace("\n", "\n      ").stripTrailing() + "\nruncmd:\n  - /opt/bin/deploy-kube-system\n";
+        UserVmVO vm = Mockito.mock(UserVmVO.class);
+        Mockito.when(vm.getUserData()).thenReturn(KubernetesClusterActionWorker.encodeNodeUserData(config));
+        Assert.assertTrue(new String(org.apache.commons.codec.binary.Base64.decodeBase64(vm.getUserData())).contains("encoding: gz+b64"));
+
+        String userData = KubernetesClusterRollingUpdateWorker.getJoinUserData(vm, null, "fresh1.0123456789abcdef", JOIN_HASH);
+
+        String decoded = new String(org.apache.commons.codec.binary.Base64.decodeBase64(userData));
+        Assert.assertTrue(decoded.contains("encoding: gz+b64"));
+        UserVmVO replaced = Mockito.mock(UserVmVO.class);
+        Mockito.when(replaced.getUserData()).thenReturn(userData);
+        Assert.assertEquals(config.replace(OLD_JOIN, "kubeadm join 10.1.1.1:6443 --token fresh1.0123456789abcdef --discovery-token-ca-cert-hash " + JOIN_HASH),
+                KubernetesClusterRollingUpdateWorker.decodeUserData(replaced));
+    }
 }
