@@ -50,7 +50,6 @@ import org.apache.cloudstack.api.ApiCommandResourceType;
 import org.apache.cloudstack.api.BaseCmd;
 import org.apache.cloudstack.api.command.user.vm.RebootVMCmd;
 import org.apache.cloudstack.context.CallContext;
-import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.logging.log4j.Level;
 
@@ -282,7 +281,7 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
         if (Objects.isNull(k8sNodeConfig)) {
             logAndThrow(Level.ERROR, "Error generating worker node configuration");
         }
-        String base64UserData = Base64.encodeBase64String(k8sNodeConfig.getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
+        String base64UserData = encodeNodeUserData(k8sNodeConfig);
         validateNodeUserDataLength(base64UserData, WORKER);
         return base64UserData;
     }

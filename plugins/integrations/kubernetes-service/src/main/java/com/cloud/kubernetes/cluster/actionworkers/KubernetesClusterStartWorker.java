@@ -330,7 +330,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
             logAndThrow(Level.ERROR, "Failed to read Kubernetes control node configuration file", e);
         }
         String k8sControlNodeConfig = k8sControlNodeConfigAndControlIp.first();
-        String base64UserData = Base64.encodeBase64String(k8sControlNodeConfig.getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
+        String base64UserData = encodeNodeUserData(k8sControlNodeConfig);
         if (Objects.nonNull(userDataId)) {
             logger.info("concatenating userdata");
             UserDataVO cniConfigVo = userDataDao.findById(userDataId);
@@ -519,7 +519,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
             logAndThrow(Level.ERROR, "Failed to read Kubernetes control configuration file", e);
         }
 
-        String base64UserData = Base64.encodeBase64String(k8sControlNodeConfig.getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
+        String base64UserData = encodeNodeUserData(k8sControlNodeConfig);
         validateNodeUserDataLength(base64UserData, CONTROL);
         List<String> keypairs = new ArrayList<String>();
         if (StringUtils.isNotBlank(kubernetesCluster.getKeyPair())) {
@@ -565,7 +565,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
             logAndThrow(Level.ERROR, "Failed to read Kubernetes control configuration file", e);
         }
 
-        String base64UserData = Base64.encodeBase64String(k8sControlNodeConfig.getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
+        String base64UserData = encodeNodeUserData(k8sControlNodeConfig);
         validateNodeUserDataLength(base64UserData, ETCD);
         List<String> keypairs = new ArrayList<String>();
         if (StringUtils.isNotBlank(kubernetesCluster.getKeyPair())) {
