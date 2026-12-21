@@ -123,6 +123,7 @@ import org.apache.cloudstack.api.command.user.volume.DeleteVolumeCmd;
 import org.apache.cloudstack.api.command.user.volume.DetachVolumeCmd;
 import org.apache.cloudstack.api.command.user.volume.ListVolumesCmd;
 import org.apache.cloudstack.api.command.user.volume.ResizeVolumeCmd;
+import org.apache.cloudstack.api.command.user.vpc.ListVPCsCmd;
 import org.apache.cloudstack.api.response.KubernetesClusterConfigResponse;
 import org.apache.cloudstack.api.response.KubernetesClusterResponse;
 import org.apache.cloudstack.api.response.KubernetesUserVmResponse;
@@ -302,6 +303,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             DetachVolumeCmd.class,
             ResizeVolumeCmd.class,
             ListNetworksCmd.class,
+            ListVPCsCmd.class,
             CreateSnapshotCmd.class,
             ListSnapshotsCmd.class,
             DeleteSnapshotCmd.class,

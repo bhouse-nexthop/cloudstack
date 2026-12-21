@@ -1366,8 +1366,8 @@ public class KubernetesClusterManagerImplTest {
         Role role = mockProjectKubernetesAccountRole(KubernetesClusterService.PROJECT_KUBEADMIN_ACCOUNT_ROLE_NAME);
         Mockito.when(role.getId()).thenReturn(1L);
         Mockito.when(roleService.isEnabled()).thenReturn(true);
-        List<String> added = Arrays.asList("listCapabilities", "listLBStickinessPolicies", "createLBStickinessPolicy",
-                "deleteLBStickinessPolicy", "listNetworkACLLists", "updateNetworkACLItem");
+        List<String> added = Arrays.asList("listCapabilities", "listVPCs", "listLBStickinessPolicies",
+                "createLBStickinessPolicy", "deleteLBStickinessPolicy", "listNetworkACLLists", "updateNetworkACLItem");
         List<RolePermission> permissions = new ArrayList<>();
         for (String api : allowedApiNames()) {
             if (!added.contains(api)) {
