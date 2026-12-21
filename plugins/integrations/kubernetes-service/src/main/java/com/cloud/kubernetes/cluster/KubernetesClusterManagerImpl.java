@@ -135,6 +135,7 @@ import org.apache.cloudstack.api.command.user.volume.DeleteVolumeCmd;
 import org.apache.cloudstack.api.command.user.volume.DetachVolumeCmd;
 import org.apache.cloudstack.api.command.user.volume.ListVolumesCmd;
 import org.apache.cloudstack.api.command.user.volume.ResizeVolumeCmd;
+import org.apache.cloudstack.api.command.user.vpc.ListVPCsCmd;
 import org.apache.cloudstack.api.command.user.zone.ListZonesCmd;
 import org.apache.cloudstack.api.response.KubernetesClusterConfigResponse;
 import org.apache.cloudstack.api.response.KubernetesClusterMigrationResponse;
@@ -375,7 +376,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             DeleteSnapshotCmd.class
     );
     protected static final List<Class<?>> PROJECT_KUBERNETES_ACCOUNT_ROLE_ALLOWED_APIS = Collections.unmodifiableList(
-            Stream.concat(CLUSTER_KEY_PAIR_ALLOWED_APIS.stream(), CSI_KEY_PAIR_ALLOWED_APIS.stream()).collect(Collectors.toList()));
+            Stream.concat(Stream.concat(CLUSTER_KEY_PAIR_ALLOWED_APIS.stream(), CSI_KEY_PAIR_ALLOWED_APIS.stream()),
+                    Stream.of(ListVPCsCmd.class)).collect(Collectors.toList()));
     protected static final String KEY_PAIR_ID_DETAIL = "apiKeyPairId";
     protected static final String UPGRADED_KEY_PAIR_NAME = "Active key pair";
     /** The SHA-256 of the API key the cluster's cloudstack-secret held before the cluster had a key pair of its own */
