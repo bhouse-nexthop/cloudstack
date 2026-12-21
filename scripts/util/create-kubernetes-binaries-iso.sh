@@ -264,6 +264,7 @@ CSI_MANIFEST_URL="https://github.com/cloudstack/cloudstack-csi-driver/releases/d
 download "${CSI_SNAPSHOT_CRDS_URL}" "${working_dir}/snapshot-crds.yaml"
 download "${CSI_MANIFEST_URL}" "${csi_conf_file}"
 
+CEPH_CSI_VERSION="${CEPH_CSI_VERSION:-}"
 if [ -n "${CEPH_CSI_VERSION}" ]; then
   CEPH_CSI_VERSION="v${CEPH_CSI_VERSION#v}"
   echo "Including ceph-csi ${CEPH_CSI_VERSION} RBD driver manifests"
@@ -298,13 +299,13 @@ do
   output=$(printf "%s\n%s" "${output}" "${images}")
 done
 
+if [ -n "${CEPH_CSI_VERSION}" ]; then
+  ceph_csi_images=$({ grep -h "image:" "${ceph_csi_dir}"/*.yaml || true; } | cut -d ':' -f2- | tr -d " \"'")
+  output=$(printf "%s\n%s" "${output}" "${ceph_csi_images}")
+fi
+
 # The same image can be referenced several times, pull each one only once
 output=$(printf "%s\n" "${output}" | sed '/^$/d' | sort -u)
-
-if [ -n "${CEPH_CSI_VERSION}" ]; then
-  ceph_csi_images=`grep -h "image:" "${ceph_csi_dir}"/*.yaml | cut -d ':' -f2- | tr -d ' ' | tr -d "'" | sort -u`
-  output=`printf "%s\n%s" "${output}" "${ceph_csi_images}" | awk 'NF && !seen[$0]++'`
-fi
 
 image_list=""
 while read -r line; do
