@@ -38,9 +38,7 @@ import com.cloud.exception.NetworkRuleConflictException;
 import com.cloud.exception.ResourceUnavailableException;
 import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
-import com.cloud.kubernetes.cluster.KubernetesClusterVO;
 import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
-import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.network.IpAddress;
 import com.cloud.network.Network;
@@ -84,8 +82,6 @@ public class KubernetesClusterAddWorkerTest {
     @Mock
     private KubernetesClusterVmMapDao kubernetesClusterVmMapDao;
     @Mock
-    private KubernetesClusterDao kubernetesClusterDao;
-    @Mock
     private UserVm userVm;
 
     private final File pkFile = new File("/dev/null");
@@ -100,7 +96,6 @@ public class KubernetesClusterAddWorkerTest {
         worker.firewallService = firewallService;
         worker.rulesService = rulesService;
         worker.kubernetesClusterVmMapDao = kubernetesClusterVmMapDao;
-        worker.kubernetesClusterDao = kubernetesClusterDao;
         Mockito.lenient().when(publicIp.getAddress()).thenReturn(new Ip("192.0.2.10"));
         Mockito.lenient().when(publicIp.getId()).thenReturn(IP_ID);
         Mockito.lenient().when(network.getVpcId()).thenReturn(null);
@@ -272,185 +267,6 @@ public class KubernetesClusterAddWorkerTest {
         Mockito.verify(spy, Mockito.never()).provisionFirewallRules(Mockito.any(), Mockito.any(), Mockito.anyInt(), Mockito.anyInt());
         Mockito.verify(spy, Mockito.never()).provisionPublicIpPortForwardingRule(Mockito.any(), Mockito.any(), Mockito.any(),
                 Mockito.anyLong(), Mockito.anyInt(), Mockito.anyInt());
-    }
-
-    private FirewallRuleVO leftoverFirewallRule(long id, int port, String... cidrs) {
-        FirewallRuleVO rule = firewallRule(id);
-        Mockito.lenient().when(rule.getSourcePortStart()).thenReturn(port);
-        Mockito.lenient().when(rule.getSourceCidrList()).thenReturn(List.of(cidrs));
-        return rule;
-    }
-
-    private void mockPortFirewallRules(int port, FirewallRuleVO... rules) {
-        Mockito.when(firewallRulesDao.listByIpPurposePortsProtocolAndNotRevoked(IP_ID, port, port, "tcp",
-                FirewallRule.Purpose.Firewall)).thenReturn(List.of(rules));
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesRemovesOwnLeftover() {
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        mockPortFirewallRules(SSH_PORT, leftoverFirewallRule(2L, SSH_PORT, "0.0.0.0/0"));
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-        Mockito.when(firewallService.revokeIngressFirewallRule(2L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        InOrder inOrder = Mockito.inOrder(rulesService, firewallService);
-        inOrder.verify(firewallService).revokeIngressFirewallRule(2L, true);
-        inOrder.verify(rulesService).revokePortForwardingRule(1L, true);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesFindsLeftoverOnAnySshPort() {
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, 2300, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        mockPortFirewallRules(2300, leftoverFirewallRule(2L, 2300, "0.0.0.0/0"));
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-        Mockito.when(firewallService.revokeIngressFirewallRule(2L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verify(firewallService).revokeIngressFirewallRule(2L, true);
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesKeepsRulesOfClusterNode() {
-        KubernetesClusterVmMapVO map = Mockito.mock(KubernetesClusterVmMapVO.class);
-        Mockito.when(map.getClusterId()).thenReturn(40L);
-        Mockito.when(kubernetesClusterVmMapDao.listByVmId(VM_ID)).thenReturn(List.of(map));
-        Mockito.when(kubernetesClusterDao.findById(40L)).thenReturn(Mockito.mock(KubernetesClusterVO.class));
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verifyNoInteractions(portForwardingRulesDao, rulesService, firewallService);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesRemovesLeftoverOfVmMappedToGoneCluster() {
-        KubernetesClusterVmMapVO map = Mockito.mock(KubernetesClusterVmMapVO.class);
-        Mockito.when(map.getClusterId()).thenReturn(40L);
-        Mockito.when(kubernetesClusterVmMapDao.listByVmId(VM_ID)).thenReturn(List.of(map));
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        mockPortFirewallRules(SSH_PORT);
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesKeepsFirewallRuleOfPortInAnotherForwardRange() {
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        PortForwardingRuleVO other = pfRule(3L, IP_ID, SSH_PORT - 2, 22);
-        Mockito.when(other.getSourcePortEnd()).thenReturn(SSH_PORT + 6);
-        Mockito.when(firewallRulesDao.listByIp(IP_ID)).thenReturn(List.of(leftover, other));
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-        Mockito.verify(rulesService, Mockito.never()).revokePortForwardingRule(3L, true);
-        Mockito.verifyNoInteractions(firewallService);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesRemovesFirewallRuleOnceForLeftoversSharingPort() {
-        PortForwardingRuleVO first = pfRule(1L, IP_ID, SSH_PORT, 22);
-        PortForwardingRuleVO second = pfRule(3L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(first));
-        Mockito.when(portForwardingRulesDao.listByVm(21L)).thenReturn(List.of(second));
-        Mockito.when(firewallRulesDao.listByIp(IP_ID)).thenReturn(List.of(first, second));
-        mockPortFirewallRules(SSH_PORT, leftoverFirewallRule(2L, SSH_PORT, "0.0.0.0/0"));
-        Mockito.when(rulesService.revokePortForwardingRule(Mockito.anyLong(), Mockito.eq(true))).thenReturn(true);
-        Mockito.when(firewallService.revokeIngressFirewallRule(2L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID, 21L));
-
-        Mockito.verify(firewallService, Mockito.times(1)).revokeIngressFirewallRule(2L, true);
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-        Mockito.verify(rulesService).revokePortForwardingRule(3L, true);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesKeepsFirewallRuleWithDestinationCidrs() {
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        FirewallRuleVO withDest = leftoverFirewallRule(2L, SSH_PORT, "0.0.0.0/0");
-        Mockito.when(withDest.getDestinationCidrList()).thenReturn(List.of("10.1.1.5/32"));
-        mockPortFirewallRules(SSH_PORT, withDest);
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-        Mockito.verifyNoInteractions(firewallService);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesKeepsUserFirewallRuleNextToLeftover() {
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        mockPortFirewallRules(SSH_PORT, leftoverFirewallRule(2L, SSH_PORT, "203.0.113.0/24"));
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-        Mockito.verifyNoInteractions(firewallService);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesIgnoresRulesNotShapedLikeNodeSsh() {
-        PortForwardingRuleVO otherIp = pfRule(3L, 99L, SSH_PORT, 22);
-        PortForwardingRuleVO belowStart = pfRule(4L, IP_ID, 22, 22);
-        PortForwardingRuleVO otherDest = pfRule(5L, IP_ID, SSH_PORT, 80);
-        PortForwardingRuleVO range = pfRule(6L, IP_ID, SSH_PORT, 22);
-        Mockito.when(range.getSourcePortEnd()).thenReturn(SSH_PORT + 5);
-        PortForwardingRuleVO udp = pfRule(7L, IP_ID, SSH_PORT, 22);
-        Mockito.when(udp.getProtocol()).thenReturn("udp");
-        PortForwardingRuleVO restricted = pfRule(8L, IP_ID, SSH_PORT, 22);
-        Mockito.when(restricted.getSourceCidrList()).thenReturn(List.of("203.0.113.0/24"));
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(otherIp, belowStart, otherDest, range, udp, restricted));
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verifyNoInteractions(rulesService, firewallService);
-        Mockito.verify(firewallRulesDao, Mockito.never()).listByIpPurposePortsProtocolAndNotRevoked(Mockito.anyLong(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any());
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesKeepsPortForwardingWhenFirewallRevokeFails() {
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        mockPortFirewallRules(SSH_PORT, leftoverFirewallRule(2L, SSH_PORT, "0.0.0.0/0"));
-        Mockito.when(firewallService.revokeIngressFirewallRule(2L, true)).thenThrow(new CloudRuntimeException("apply failed"));
-
-        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class,
-                () -> worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID)));
-
-        Assert.assertTrue(e.getMessage().contains("uuid-2"));
-        Mockito.verifyNoInteractions(rulesService);
-    }
-
-    @Test
-    public void removeLeftoverNodeSshRulesInVpcRemovesOnlyPortForwarding() {
-        Mockito.when(network.getVpcId()).thenReturn(5L);
-        PortForwardingRuleVO leftover = pfRule(1L, IP_ID, SSH_PORT, 22);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(leftover));
-        Mockito.when(rulesService.revokePortForwardingRule(1L, true)).thenReturn(true);
-
-        worker.removeLeftoverNodeSshRules(network, publicIp, List.of(VM_ID));
-
-        Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
-        Mockito.verifyNoInteractions(firewallService);
-        Mockito.verify(firewallRulesDao, Mockito.never()).listByIpPurposePortsProtocolAndNotRevoked(Mockito.anyLong(), Mockito.any(),
-                Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     private FirewallRuleVO portRule(FirewallRule.Purpose purpose, Integer start, Integer end) {
