@@ -567,9 +567,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             throw new CloudRuntimeException(String.format("the binaries ISO of the Kubernetes version of cluster %s is not active and ready in the zone",
                     kubernetesCluster.getName()));
         }
-        if (node.vm.getIsoId() != null && node.vm.getIsoId() != iso.getId()) {
-            throw new CloudRuntimeException(String.format("the VM of node %s has another ISO attached, which has to be detached for the binaries ISO", name));
-        }
         final long oldSizeGb = roots.isEmpty() ? 0 : toGb(roots.get(0).getSize());
         final DiskOfferingVO diskOffering = roots.isEmpty() ? null : diskOfferingDao.findById(roots.get(0).getDiskOfferingId());
         if (diskOffering != null && diskOffering.getDiskSizeStrictness()) {
@@ -761,15 +758,14 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     }
 
     protected void attachBinariesIso(final Node node, final KubernetesSupportedVersion version) {
-        if (!Objects.equals(version.getIsoId(), node.vm.getIsoId())) {
-            registerVmContext(node.vm);
-            try {
-                if (!templateService.attachIso(version.getIsoId(), node.vm.getId(), true)) {
-                    throw new CloudRuntimeException(String.format("unable to attach the binaries ISO to the VM of node %s", getNodeName(node.vm)));
-                }
-            } finally {
-                CallContext.unregister();
+        registerVmContext(node.vm);
+        try {
+            if (!detachIsosOtherThanBinaries(node.vm, version.getIsoId())
+                    && !templateService.attachIso(version.getIsoId(), node.vm.getId(), true)) {
+                throw new CloudRuntimeException(String.format("unable to attach the binaries ISO to the VM of node %s", getNodeName(node.vm)));
             }
+        } finally {
+            CallContext.unregister();
         }
         node.isoAttached = true;
     }
