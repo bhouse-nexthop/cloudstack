@@ -121,6 +121,7 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     private static final long OLD_TEMPLATE = 30L;
     private static final long NEW_TEMPLATE = 40L;
     private static final long ISO = 50L;
+    private static final long OTHER_ISO = 51L;
 
     @Mock
     KubernetesClusterManagerImpl manager;
@@ -445,6 +446,7 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         worker.affinityGroupVMMapDao = affinityGroupVMMapDao;
         worker.templateDao = templateDao;
         worker.templateService = templateService;
+        worker.vmIsoMapDao = vmIsoMapDao;
         worker.launchPermissionDao = launchPermissionDao;
         worker.kubernetesSupportedVersionDao = kubernetesSupportedVersionDao;
         worker.owner = owner;
@@ -1155,6 +1157,56 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     }
 
     @Test
+    public void recreatedWorkerWithALeftoverIsoGetsTheBinariesIsoInstead() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        addStackedControlPlane(1);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        vmIsos.put(w1.getId(), OTHER_ISO);
+        Mockito.when(templateService.detachIso(w1.getId(), OTHER_ISO, true)).thenAnswer(i -> {
+            vmIsos.remove(w1.getId());
+            return calls.add("detachOtherIso:w1");
+        });
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+
+        Assert.assertTrue(worker.rollout());
+
+        Assert.assertEquals(List.of("tokenCreate", "annotate:w1", "cordon:w1", "drain:w1", "stop:w1", "userData:w1", "restore:w1:20", "detachOtherIso:w1",
+                "attachIso:w1", "start:w1", "release:w1", "tokenDelete:fresh1", "detachIso:w1", "event:OperationSucceeded"), calls);
+    }
+
+    @Test
+    public void binariesIsoOnAnotherCdromIsKeptAndTheOtherIsoDetached() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        vmIsos.put(w1.getId(), OTHER_ISO);
+        long id = w1.getId();
+        Mockito.when(vmIsoMapDao.listByVmId(id)).thenReturn(List.of(new VmIsoMapVO(id, ISO, 4)));
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        KubernetesClusterRollingUpdateWorker.Node node = new KubernetesClusterRollingUpdateWorker.Node(maps.get(0), w1);
+
+        worker.attachBinariesIso(node, kubernetesSupportedVersionDao.findById(1L));
+
+        Mockito.verify(templateService).detachIso(w1.getId(), OTHER_ISO, true);
+        Mockito.verify(templateService, Mockito.never()).attachIso(Mockito.anyLong(), Mockito.anyLong(), Mockito.any());
+        Assert.assertTrue(node.isoAttached);
+    }
+
+    @Test
+    public void binariesIsoAttachedAlreadyIsKept() {
+        setUpNewWorkerTemplate(Storage.TemplateType.USER);
+        UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
+        vmIsos.put(w1.getId(), ISO);
+        KubernetesClusterRollingUpdateWorker worker = newWorker(1);
+        KubernetesClusterRollingUpdateWorker.Node node = new KubernetesClusterRollingUpdateWorker.Node(maps.get(0), w1);
+
+        worker.attachBinariesIso(node, kubernetesSupportedVersionDao.findById(1L));
+
+        Mockito.verify(templateService, Mockito.never()).detachIso(Mockito.anyLong(), Mockito.any(), Mockito.any());
+        Mockito.verify(templateService, Mockito.never()).attachIso(Mockito.anyLong(), Mockito.anyLong(), Mockito.any());
+        Assert.assertTrue(node.isoAttached);
+    }
+
+    @Test
     public void recreateFromASystemVmTemplateLetsTheOwnerUseItMeanwhile() {
         setUpNewWorkerTemplate(Storage.TemplateType.SYSTEM);
         addStackedControlPlane(1);
@@ -1431,19 +1483,13 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     }
 
     @Test
-    public void aNodeWithAnotherIsoOrADeleteProtectedRootDiskIsRefusedBeforeTheDrain() {
+    public void aNodeWithADeleteProtectedRootDiskIsRefusedBeforeTheDrain() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
         addStackedControlPlane(1);
         UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
-        vmIsos.put(w1.getId(), 99L);
-        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, newWorker(1)::rollout);
-        Assert.assertTrue(e.getMessage(), e.getMessage().contains("another ISO"));
-
-        vmIsos.clear();
         VolumeVO root = volumeDao.findByInstanceAndType(w1.getId(), Volume.Type.ROOT).get(0);
         Mockito.when(root.isDeleteProtection()).thenReturn(true);
-        clusterState = KubernetesCluster.State.Updating;
-        e = Assert.assertThrows(CloudRuntimeException.class, newWorker(1)::rollout);
+        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, newWorker(1)::rollout);
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("delete protection"));
         Assert.assertFalse(calls.contains("drain:w1"));
     }
