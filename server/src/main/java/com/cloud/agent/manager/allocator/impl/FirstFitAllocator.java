@@ -308,7 +308,9 @@ public class FirstFitAllocator extends AdapterBase implements HostAllocator {
         } else if(vmAllocationAlgorithm.equals("firstfitleastconsumed")){
             hosts = reorderHostsByCapacity(plan, hosts);
         } else if (vmAllocationAlgorithm.equals("balancedweighted")) {
-            hosts = weightedHostScorer.rank(plan.getDataCenterId(), plan.getPodId(), plan.getClusterId(), hosts);
+            long vmMemoryMb = offering != null && offering.getRamSize() != null ? offering.getRamSize() : 0;
+            hosts = weightedHostScorer.rank(plan.getDataCenterId(), plan.getPodId(), plan.getClusterId(), hosts,
+                    vmMemoryMb);
         }
 
         if (logger.isDebugEnabled()) {

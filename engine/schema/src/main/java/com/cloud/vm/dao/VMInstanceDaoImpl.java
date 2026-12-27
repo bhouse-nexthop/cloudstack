@@ -22,6 +22,7 @@ import java.sql.Timestamp;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -1249,6 +1250,27 @@ public class VMInstanceDaoImpl extends GenericDaoBase<VMInstanceVO, Long> implem
         } catch (Throwable e) {
             throw new CloudRuntimeException("Caught: " + sql, e);
         }
+    }
+
+    @Override
+    public List<VMInstanceVO> listArrivingOnHosts(List<Long> hostIds, Date changedStateAfter) {
+        if (CollectionUtils.isEmpty(hostIds)) {
+            return Collections.emptyList();
+        }
+        SearchBuilder<VMInstanceVO> sb = createSearchBuilder();
+        sb.and("hostId", sb.entity().getHostId(), Op.IN);
+        sb.and().op("arriving", sb.entity().getState(), Op.IN);
+        sb.or().op("running", sb.entity().getState(), Op.EQ);
+        sb.and("changedAfter", sb.entity().getUpdateTime(), Op.GT);
+        sb.cp();
+        sb.cp();
+        sb.done();
+        SearchCriteria<VMInstanceVO> sc = sb.create();
+        sc.setParameters("hostId", hostIds.toArray());
+        sc.setParameters("arriving", State.Starting, State.Migrating);
+        sc.setParameters("running", State.Running);
+        sc.setParameters("changedAfter", changedStateAfter);
+        return listBy(sc);
     }
 
     @Override
