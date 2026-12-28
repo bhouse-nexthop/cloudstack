@@ -1303,7 +1303,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         kubernetesClusterVO.setNodeCount(clusterSize);
         boolean readyNodesCountValid = waitForScaledUpNodesReady(kubernetesClusterVO, clusterVMs);
         detachIsoKubernetesVMs(clusterVMs);
-        deleteJoinToken();
         deleteTemplateLaunchPermission();
         if (!readyNodesCountValid) { // Scaling failed
             logTransitStateToFailedIfNeededAndThrow(Level.ERROR, String.format("Scaling unsuccessful for Kubernetes cluster : %s as it does not have desired number of nodes in ready state", kubernetesCluster.getName()));
@@ -1328,7 +1327,12 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         if (newVmRequiredCount < 0) { // downscale
             scaleDownKubernetesClusterSize();
         } else { // upscale, same node count handled above
-            scaleUpKubernetesClusterSize(newVmRequiredCount);
+            try {
+                scaleUpKubernetesClusterSize(newVmRequiredCount);
+            } finally {
+                // a failed scale-up would otherwise leave its join token until the TTL
+                deleteJoinToken();
+            }
         }
         boolean updateNodeOffering = serviceOfferingNodeTypeMap.containsKey(nodeType.name());
         ServiceOffering nodeOffering = serviceOfferingNodeTypeMap.getOrDefault(nodeType.name(), null);
