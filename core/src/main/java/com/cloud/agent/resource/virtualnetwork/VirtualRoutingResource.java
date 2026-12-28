@@ -91,13 +91,8 @@ public class VirtualRoutingResource {
 
     protected Logger logger = LogManager.getLogger(getClass());
     private VirtualRouterDeployer _vrDeployer;
-    // Router name -> commands queued between an aggregation Start and its Finish. Synchronized, as agent
-    // request threads run in parallel; read and changed for a router only while holding that router's lock.
     private Map<String, Queue<NetworkElementCommand>> _vrAggregateCommandsSet;
-    // Router name -> failure details of the last aggregated apply on that router; no entry when it succeeded.
-    // Holds one failure per router, not per aggregation. Synchronized and locked like _vrAggregateCommandsSet.
     private Map<String, String> aggregatedApplyFailurePerRouter;
-    // Router name -> lock that serializes the commands for that router. Synchronized, as above.
     protected Map<String, Lock> _vrLockMap = Collections.synchronizedMap(new HashMap<>());
 
     private String _name;
@@ -620,8 +615,7 @@ public class VirtualRoutingResource {
 
         if (action == Action.Start) {
             if (_vrAggregateCommandsSet.containsKey(routerName)) {
-                // Another job is aggregating commands for this router. Keep its queue: replacing it would
-                // drop the commands queued so far, and the first Finish applies the commands of both jobs.
+                // Keep the running queue: the first Finish applies the commands of both jobs.
                 logger.warn("Command aggregation is already in progress for router {}, joining it", routerName);
                 return new Answer(cmd, true, "Command aggregation already in progress");
             }
@@ -631,8 +625,7 @@ public class VirtualRoutingResource {
         } else if (action == Action.Finish) {
             Queue<NetworkElementCommand> queue = _vrAggregateCommandsSet.get(routerName);
             if (queue == null) {
-                // A concurrent job joined this aggregation and its Finish has already applied the queued
-                // commands; commands sent since then were applied directly. Report the result of that apply.
+                // The first Finish of a joined aggregation already applied it; report that apply's result.
                 String failure = aggregatedApplyFailurePerRouter.get(routerName);
                 logger.warn("No command aggregation in progress for router {}, the last aggregated apply {}", routerName,
                         failure == null ? "succeeded" : "failed: " + failure);
