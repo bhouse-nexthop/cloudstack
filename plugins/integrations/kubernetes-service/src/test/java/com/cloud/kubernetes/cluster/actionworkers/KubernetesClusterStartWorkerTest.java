@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Objects;
 
 import org.apache.cloudstack.api.ApiConstants;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -109,5 +110,26 @@ public class KubernetesClusterStartWorkerTest {
     public void testGetExtraApiServerCertSansReadsDetail() {
         KubernetesClusterDetailsVO detail = new KubernetesClusterDetailsVO(1L, ApiConstants.API_SERVER_SANS, "k8s.example.com,198.51.100.7", true);
         Assert.assertEquals(List.of("k8s.example.com", "198.51.100.7"), workerWithExtraSans(detail).getExtraApiServerCertSans());
+    }
+
+    private static String renderControlNodeConfig(String kubernetesVersion) throws IOException {
+        try (InputStream in = KubernetesClusterStartWorkerTest.class.getResourceAsStream("/conf/k8s-control-node.yml")) {
+            return KubernetesClusterStartWorker.fillKubeadmConfig(new String(in.readAllBytes(), StandardCharsets.UTF_8), kubernetesVersion);
+        }
+    }
+
+    private static String clusterConfiguration(String config) {
+        String kubeadmConfig = StringUtils.substringAfter(config, "path: /etc/kubernetes/kubeadm-config.yaml");
+        return StringUtils.substringBetween(kubeadmConfig, "kind: ClusterConfiguration", "---");
+    }
+
+    @Test
+    public void testFillKubeadmConfigPinsClusterVersion() throws IOException {
+        String config = renderControlNodeConfig("1.35.4");
+        Assert.assertTrue(clusterConfiguration(config).contains("\n      kubernetesVersion: v1.35.4\n"));
+        Assert.assertTrue(config.contains("apiVersion: kubeadm.k8s.io/v1beta4\n      kind: ClusterConfiguration"));
+        Assert.assertFalse(config.contains("{{ k8s.kubernetes.version }}"));
+        Assert.assertFalse(config.contains("{{ k8s.kubeadm.api.version }}"));
+        Assert.assertTrue(clusterConfiguration(renderControlNodeConfig("1.30.14")).contains("\n      kubernetesVersion: v1.30.14\n"));
     }
 }
