@@ -46,6 +46,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker {
@@ -146,6 +147,11 @@ public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker
     protected boolean removeNodePortForwardingRules(Long nodeId, Network network, IpAddress publicIp, UserVmVO vm) {
         List<PortForwardingRuleVO> pfRules = portForwardingRulesDao.listByVm(nodeId).stream()
                 .filter(rule -> isNodeSshPfRule(rule, publicIp)).collect(Collectors.toList());
+        Set<Long> clusterRuleIds = getClusterRuleIds();
+        // The user's own SSH rules to the node stay. A rule created before CKS marked its rules can't be told from one.
+        if (pfRules.stream().anyMatch(rule -> clusterRuleIds.contains(rule.getId()))) {
+            pfRules = pfRules.stream().filter(rule -> clusterRuleIds.contains(rule.getId())).collect(Collectors.toList());
+        }
         boolean result = true;
         for (PortForwardingRuleVO pfRule : pfRules) {
             if (Objects.isNull(network.getVpcId())) {
