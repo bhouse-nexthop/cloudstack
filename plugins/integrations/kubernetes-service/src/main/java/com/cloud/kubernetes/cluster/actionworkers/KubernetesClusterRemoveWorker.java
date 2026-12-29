@@ -43,9 +43,11 @@ import org.apache.cloudstack.context.CallContext;
 import javax.inject.Inject;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker {
@@ -223,6 +225,17 @@ public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker
     }
 
     /**
+     * The node's port forwarding rule to port 22. One the cluster created comes first: a user's own rule to the node
+     * may not be reachable from the management server.
+     */
+    protected Optional<PortForwardingRuleVO> getNodeSshRule(long nodeId) {
+        Set<Long> clusterRuleIds = getClusterRuleIds();
+        return portForwardingRulesDao.listByVm(nodeId).stream().filter(rule -> rule.getDestinationPortStart() == DEFAULT_SSH_PORT
+                && rule.getVirtualMachineId() == nodeId && rule.getSourcePortStart() >= CLUSTER_NODES_DEFAULT_START_SSH_PORT)
+                .min(Comparator.comparing(rule -> !clusterRuleIds.contains(rule.getId())));
+    }
+
+    /**
      * Resets the node and deletes it from Kubernetes through the control node. A VM that is not running can't be
      * reached to reset it: it is only deleted from Kubernetes.
      */
@@ -233,9 +246,7 @@ public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker
         File pkFile = getManagementServerSshPublicKeyFile();
         String command;
         Pair<Boolean, String> result;
-        List<PortForwardingRuleVO> nodePfRules = portForwardingRulesDao.listByVm(nodeId);
-        Optional<PortForwardingRuleVO> nodeSshPort = nodePfRules.stream().filter(rule -> rule.getDestinationPortStart() == DEFAULT_SSH_PORT
-                && rule.getVirtualMachineId() == nodeId && rule.getSourcePortStart() >= CLUSTER_NODES_DEFAULT_START_SSH_PORT).findFirst();
+        Optional<PortForwardingRuleVO> nodeSshPort = getNodeSshRule(nodeId);
         if (nodeSshPort.isPresent()) {
             if (VirtualMachine.State.Running.equals(vm.getState())) {
                 copyScriptFile(publicIp, nodeSshPort.get().getSourcePortStart(), removeNodeScriptFile, removeNodeFromClusterScript);

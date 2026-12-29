@@ -869,8 +869,8 @@ public class KubernetesClusterActionWorker {
      *   <li>external load balancer: the load balancer's port for the node's place among the cluster's non-etcd nodes,
      *   as documented for operators</li>
      *   <li>otherwise: the public port (from 2222 up, any port for etcd nodes, whose rules follow the etcd start port
-     *   setting at their creation; Active, then Add, then Staged rules first) of the node's port forwarding rule to port 22
-     *   on the cluster's SSH IP</li>
+     *   setting at their creation; rules the cluster created, then Active, then Add, then Staged rules first) of the
+     *   node's port forwarding rule to port 22 on the cluster's SSH IP</li>
      * </ul>
      * @throws CloudRuntimeException when a node has no such port forwarding rule
      */
@@ -898,9 +898,30 @@ public class KubernetesClusterActionWorker {
         if (sshIp == null) {
             throw new CloudRuntimeException(String.format("Unable to find the SSH IP address %s of Kubernetes cluster %s", publicIpAddress, kubernetesCluster.getName()));
         }
+        Map<Long, PortForwardingRuleVO> sshRules = getPreferredNodeSshRules(sshIp);
+        for (UserVm vm : vms) {
+            PortForwardingRuleVO rule = sshRules.get(vm.getId());
+            if (rule == null) {
+                throw new CloudRuntimeException(String.format("No port forwarding rule to port %d of node %s found on %s",
+                        DEFAULT_SSH_PORT, vm.getHostName(), publicIpAddress));
+            }
+            result.put(vm.getId(), new Pair<>(publicIpAddress, rule.getSourcePortStart()));
+        }
+        return result;
+    }
+
+    /**
+     * Each node's port forwarding rule to TCP port 22 on the given IP, by VM id: from port 2222 up, any port for an
+     * etcd node. Of several rules for a node, one the cluster created comes first, as a user's own rule to port 22 of
+     * a node may not be reachable from the management server; then Active, then Add, then Staged rules, then the
+     * lowest port.
+     */
+    protected Map<Long, PortForwardingRuleVO> getPreferredNodeSshRules(IpAddress sshIp) {
         List<FirewallRule.State> stateOrder = List.of(FirewallRule.State.Active, FirewallRule.State.Add, FirewallRule.State.Staged);
+        Set<Long> clusterRuleIds = getClusterRuleIds();
         Comparator<PortForwardingRuleVO> preferred = Comparator
-                .comparing((PortForwardingRuleVO rule) -> stateOrder.indexOf(rule.getState()))
+                .comparing((PortForwardingRuleVO rule) -> !clusterRuleIds.contains(rule.getId()))
+                .thenComparing(rule -> stateOrder.indexOf(rule.getState()))
                 .thenComparing(PortForwardingRuleVO::getSourcePortStart);
         Set<Long> etcdVmIds = getKubernetesClusterVMMaps().stream().filter(KubernetesClusterVmMapVO::isEtcdNode)
                 .map(KubernetesClusterVmMapVO::getVmId).collect(Collectors.toSet());
@@ -914,15 +935,7 @@ public class KubernetesClusterActionWorker {
                 sshRules.merge(rule.getVirtualMachineId(), rule, BinaryOperator.minBy(preferred));
             }
         }
-        for (UserVm vm : vms) {
-            PortForwardingRuleVO rule = sshRules.get(vm.getId());
-            if (rule == null) {
-                throw new CloudRuntimeException(String.format("No port forwarding rule to port %d of node %s found on %s",
-                        DEFAULT_SSH_PORT, vm.getHostName(), publicIpAddress));
-            }
-            result.put(vm.getId(), new Pair<>(publicIpAddress, rule.getSourcePortStart()));
-        }
-        return result;
+        return sshRules;
     }
 
     protected void attachIsoKubernetesVMs(List<UserVm> clusterVMs, final KubernetesSupportedVersion kubernetesSupportedVersion) throws CloudRuntimeException {

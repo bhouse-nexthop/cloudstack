@@ -50,6 +50,7 @@ import java.io.File;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 
 @RunWith(MockitoJUnitRunner.class)
 public class KubernetesClusterUpgradeWorkerTest {
@@ -293,6 +294,7 @@ public class KubernetesClusterUpgradeWorkerTest {
         worker.kubernetesClusterDetailsDao = kubernetesClusterDetailsDao;
         worker.ipAddressDao = ipAddressDao;
         worker.portForwardingRulesDao = portForwardingRulesDao;
+        worker.firewallRuleDetailsDao = Mockito.mock(FirewallRuleDetailsDao.class);
         worker.publicIpAddress = SSH_IP;
         worker.sshPort = KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT;
         worker.clusterVMs = vms;
@@ -374,4 +376,5 @@ public class KubernetesClusterUpgradeWorkerTest {
             Mockito.verify(spy, Mockito.never()).attachIsoKubernetesVMs(ArgumentMatchers.any(), ArgumentMatchers.any());
         }
     }
+
 }
