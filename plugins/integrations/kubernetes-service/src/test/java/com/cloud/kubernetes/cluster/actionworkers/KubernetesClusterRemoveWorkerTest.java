@@ -368,4 +368,26 @@ public class KubernetesClusterRemoveWorkerTest {
         Mockito.verify(rulesService, Mockito.never()).revokePortForwardingRule(1L, true);
         Mockito.verify(firewallRulesDao, Mockito.never()).listByIpPurposePortsProtocolAndNotRevoked(IP_ID, 2230, 2230, "tcp", FirewallRule.Purpose.Firewall);
     }
+
+    private PortForwardingRuleVO nodeSshRule(long id, int publicPort) {
+        PortForwardingRuleVO rule = pfRule(id, IP_ID, publicPort, 22);
+        Mockito.lenient().when(rule.getVirtualMachineId()).thenReturn(VM_ID);
+        return rule;
+    }
+
+    @Test
+    public void testGetNodeSshRulePrefersClusterRuleOverUserRule() {
+        List<PortForwardingRuleVO> rules = List.of(nodeSshRule(7L, 2230), nodeSshRule(8L, 2225));
+        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(rules);
+        Mockito.when(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(Mockito.eq(KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL),
+                Mockito.argThat(values -> values.length == 1 && "1".equals(values[0])))).thenReturn(List.of(8L));
+        Assert.assertEquals(2225, worker.getNodeSshRule(VM_ID).get().getSourcePortStart().intValue());
+    }
+
+    @Test
+    public void testGetNodeSshRuleWithoutClusterRuleTakesFirst() {
+        List<PortForwardingRuleVO> rules = List.of(nodeSshRule(7L, 2230), nodeSshRule(8L, 2225));
+        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(rules);
+        Assert.assertEquals(2230, worker.getNodeSshRule(VM_ID).get().getSourcePortStart().intValue());
+    }
 }
