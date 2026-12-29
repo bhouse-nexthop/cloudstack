@@ -182,6 +182,16 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         return "kubeadm.k8s.io/v1beta3";
     }
 
+    /**
+     * Fills in the kubeadm config used to init a cluster with external etcd nodes. kubeadm init takes no
+     * --kubernetes-version with --config, and without a kubernetesVersion it looks up the latest patch release online
+     * instead of using the images of the cluster's Kubernetes version.
+     */
+    protected static String fillKubeadmConfig(String config, String kubernetesVersion) {
+        return config.replace("{{ k8s.kubeadm.api.version }}", getKubeadmApiVersion(kubernetesVersion))
+                .replace("{{ k8s.kubernetes.version }}", "v" + kubernetesVersion);
+    }
+
     private Pair<String, String> getKubernetesControlNodeConfig(final String controlNodeIp, final String serverIp,
                                                                 final List<Network.IpAddresses> etcdIps, final String hostName, final boolean haSupported,
                                                                 final boolean ejectIso, final boolean externalCni, final boolean setupCsi) throws IOException {
@@ -203,7 +213,6 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         final String externalCniPlugin = "{{ k8s.external.cni.plugin }}";
         final String setupCsiDriver = "{{ k8s.setup.csi.driver }}";
         final String k8sVersionKey = "{{ k8s.version }}";
-        final String kubeadmApiVersion = "{{ k8s.kubeadm.api.version }}";
 
         final List<String> addresses = getApiServerAddresses(controlNodeIp, serverIp);
 
@@ -257,7 +266,7 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         k8sControlNodeConfig = k8sControlNodeConfig.replace(externalCniPlugin, String.valueOf(externalCni));
         k8sControlNodeConfig = k8sControlNodeConfig.replace(setupCsiDriver, String.valueOf(setupCsi));
         k8sControlNodeConfig = replaceKubeletCloudProviderArg(k8sControlNodeConfig);
-        k8sControlNodeConfig = k8sControlNodeConfig.replace(kubeadmApiVersion, getKubeadmApiVersion(getKubernetesClusterVersion().getSemanticVersion()));
+        k8sControlNodeConfig = fillKubeadmConfig(k8sControlNodeConfig, getKubernetesClusterVersion().getSemanticVersion());
 
         k8sControlNodeConfig = updateKubeConfigWithRegistryDetails(k8sControlNodeConfig);
 
