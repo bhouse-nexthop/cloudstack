@@ -33,6 +33,7 @@ import java.util.stream.Collectors;
 import org.apache.cloudstack.affinity.dao.AffinityGroupVMMapDao;
 import org.apache.cloudstack.api.ApiConstants;
 import org.apache.cloudstack.context.CallContext;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -2177,6 +2178,7 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         worker.ipAddressDao = ipAddressDao;
         // the field of the class that resolves them, which KubernetesClusterResourceModifierActionWorker hides
         ((KubernetesClusterActionWorker) worker).portForwardingRulesDao = portForwardingRulesDao;
+        worker.firewallRuleDetailsDao = Mockito.mock(FirewallRuleDetailsDao.class);
         IPAddressVO ip = Mockito.mock(IPAddressVO.class);
         Mockito.when(ip.getId()).thenReturn(SSH_IP_ID);
         Mockito.when(ipAddressDao.findByIpAndDcId(Mockito.anyLong(), Mockito.eq(SSH_IP))).thenReturn(ip);

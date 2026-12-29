@@ -81,6 +81,13 @@ import com.cloud.utils.Pair;
 import com.cloud.utils.net.Ip;
 import com.cloud.vm.UserVmVO;
 import com.cloud.vm.dao.UserVmDao;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
+import com.cloud.network.NetworkModel;
+import com.cloud.network.rules.RulesService;
+import com.cloud.user.Account;
+import com.cloud.utils.db.Transaction;
+import com.cloud.utils.db.TransactionCallbackWithException;
+import com.cloud.vm.Nic;
 import com.cloud.utils.crypt.DBEncryptionUtil;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -116,6 +123,9 @@ public class KubernetesClusterActionWorkerTest {
     @Mock
     PortForwardingRulesDao portForwardingRulesDao;
 
+    @Mock
+    FirewallRuleDetailsDao firewallRuleDetailsDao;
+
     KubernetesCluster kubernetesCluster;
 
     @Mock
@@ -139,6 +149,7 @@ public class KubernetesClusterActionWorkerTest {
         actionWorker.userVmDao = userVmDao;
         actionWorker.affinityGroupDao = affinityGroupDao;
         actionWorker.portForwardingRulesDao = portForwardingRulesDao;
+        actionWorker.firewallRuleDetailsDao = firewallRuleDetailsDao;
     }
 
     private KubernetesClusterActionWorker joinIpWorker(String printedIp) {
@@ -922,6 +933,56 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertEquals(2226, result.get(12L).second().intValue());
         Assert.assertEquals(2222, result.get(10L).second().intValue());
     }
+
+    private PortForwardingRuleVO sshRuleWithId(long id, long vmId, int publicPort) {
+        PortForwardingRuleVO rule = Mockito.spy(sshRule(vmId, publicPort, 22, "tcp"));
+        Mockito.doReturn(id).when(rule).getId();
+        return rule;
+    }
+
+    private void mockClusterRuleIds(Long... ids) {
+        Mockito.when(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(Mockito.eq(KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL),
+                Mockito.argThat(values -> Arrays.equals(values, new Object[]{String.valueOf(DEFAULT_ID)})))).thenReturn(Arrays.asList(ids));
+    }
+
+    @Test
+    public void testGetClusterNodesSshIpPortsPrefersClusterRuleOverUserRule() {
+        actionWorker.publicIpAddress = SSH_IP;
+        actionWorker.sshPort = KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT;
+        mockSshIpRules(Arrays.asList(sshRuleWithId(7L, 12L, 2223), sshRuleWithId(8L, 12L, 2225), sshRuleWithId(9L, 10L, 2222)));
+        mockClusterRuleIds(8L);
+        Map<Long, Pair<String, Integer>> result = actionWorker.getClusterNodesSshIpPorts(Arrays.asList(mockNode(10L), mockNode(12L)));
+        Assert.assertEquals(2225, result.get(12L).second().intValue());
+        // A rule created before CKS marked its rules is still used
+        Assert.assertEquals(2222, result.get(10L).second().intValue());
+    }
+
+    @Test
+    public void testProvisionPublicIpPortForwardingRuleMarksRuleAsClusters() throws Exception {
+        NetworkModel networkModel = Mockito.mock(NetworkModel.class);
+        RulesService rulesService = Mockito.mock(RulesService.class);
+        actionWorker.networkModel = networkModel;
+        actionWorker.rulesService = rulesService;
+        Nic nic = Mockito.mock(Nic.class);
+        Mockito.when(nic.getIPv4Address()).thenReturn("10.1.1.10");
+        Mockito.when(networkModel.getNicInNetwork(12L, 3L)).thenReturn(nic);
+        Network network = Mockito.mock(Network.class);
+        Mockito.when(network.getId()).thenReturn(3L);
+        IpAddress publicIp = Mockito.mock(IpAddress.class);
+        Mockito.when(publicIp.getId()).thenReturn(SSH_IP_ID);
+        Mockito.lenient().when(publicIp.getAddress()).thenReturn(new Ip(SSH_IP));
+        Account account = Mockito.mock(Account.class);
+        PortForwardingRuleVO persisted = Mockito.mock(PortForwardingRuleVO.class);
+        Mockito.when(persisted.getId()).thenReturn(9L);
+        Mockito.when(portForwardingRulesDao.persist(Mockito.any(PortForwardingRuleVO.class))).thenReturn(persisted);
+        try (MockedStatic<Transaction> transaction = Mockito.mockStatic(Transaction.class)) {
+            transaction.when(() -> Transaction.execute(Mockito.any(TransactionCallbackWithException.class)))
+                    .thenAnswer(invocation -> ((TransactionCallbackWithException<?, ?>) invocation.getArgument(0)).doInTransaction(null));
+            actionWorker.provisionPublicIpPortForwardingRule(publicIp, network, account, 12L, 2225, 22);
+        }
+        Mockito.verify(firewallRuleDetailsDao).addDetail(9L, KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL, String.valueOf(DEFAULT_ID), false);
+    }
+
 
     @Test
     public void testGetClusterNodesSshIpPortsEtcdNodeBelowDefaultStartPort() {
