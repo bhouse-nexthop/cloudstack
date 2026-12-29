@@ -88,6 +88,7 @@ import org.apache.cloudstack.config.ApiServiceConfiguration;
 import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.engine.orchestration.service.NetworkOrchestrationService;
 import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.apache.cloudstack.userdata.UserDataManager;
 import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.collections.CollectionUtils;
@@ -265,6 +266,8 @@ public class KubernetesClusterActionWorker {
     protected AffinityGroupVMMapDao affinityGroupVMMapDao;
     @Inject
     protected VMInstanceDao vmInstanceDao;
+    @Inject
+    protected FirewallRuleDetailsDao firewallRuleDetailsDao;
 
     protected KubernetesClusterDao kubernetesClusterDao;
     protected KubernetesClusterVmMapDao kubernetesClusterVmMapDao;
@@ -1888,6 +1891,22 @@ public class KubernetesClusterActionWorker {
         return false;
     }
 
+    /**
+     * Detail of a port forwarding rule CKS created, with the cluster's id as its value. It tells the rule from a rule
+     * the user created for the same VM and port, which otherwise looks the same.
+     */
+    public static final String KUBERNETES_CLUSTER_RULE_DETAIL = "kubernetesclusterid";
+
+    protected void markAsClusterRule(final long ruleId) {
+        firewallRuleDetailsDao.addDetail(ruleId, KUBERNETES_CLUSTER_RULE_DETAIL, String.valueOf(kubernetesCluster.getId()), false);
+    }
+
+    /** Ids of the port forwarding rules this cluster created. Rules created before CKS marked its rules are not among them. */
+    protected Set<Long> getClusterRuleIds() {
+        return new HashSet<>(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(KUBERNETES_CLUSTER_RULE_DETAIL,
+                new Object[]{String.valueOf(kubernetesCluster.getId())}));
+    }
+
     protected void provisionPublicIpPortForwardingRule(IpAddress publicIp, Network network, Account account,
                                                        final long vmId, final int sourcePort, final int destPort) throws NetworkRuleConflictException, ResourceUnavailableException {
         final long publicIpId = publicIp.getId();
@@ -1906,6 +1925,7 @@ public class KubernetesClusterActionWorker {
             newRule.setDisplay(true);
             newRule.setState(FirewallRule.State.Add);
             newRule = portForwardingRulesDao.persist(newRule);
+            markAsClusterRule(newRule.getId());
             return newRule;
         });
         rulesService.applyPortForwardingRules(publicIp.getId(), account);
