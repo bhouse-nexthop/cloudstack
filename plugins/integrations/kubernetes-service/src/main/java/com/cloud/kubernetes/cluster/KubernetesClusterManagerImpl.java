@@ -389,7 +389,10 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     private static final String NODE_SETTINGS_UPDATE_PARAMETERS = String.join(", ", KubernetesNodeSettings.PARAMETERS);
     private static final String PROJECT_KUBERNETES_ACCOUNT_FIRST_NAME = "Kubernetes";
     private static final String PROJECT_KUBERNETES_ACCOUNT_LAST_NAME = "Service User";
-    // The ceph-csi values are written into Kubernetes manifests, so only characters that cannot break them are accepted
+    /**
+     * The ceph-csi values are written into Kubernetes manifests, so this and the patterns below accept only characters
+     * that cannot break them.
+     */
     private static final Pattern CEPH_CSI_MONITOR_PATTERN = Pattern.compile("[A-Za-z0-9.:\\[\\]-]+");
     private static final Pattern CEPH_CSI_NAME_PATTERN = Pattern.compile("[A-Za-z0-9._-]+");
     private static final Pattern CEPH_CSI_KEY_PATTERN = Pattern.compile("[A-Za-z0-9+/]+={0,2}");

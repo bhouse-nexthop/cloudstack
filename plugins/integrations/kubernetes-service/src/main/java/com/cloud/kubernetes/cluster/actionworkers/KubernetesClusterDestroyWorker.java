@@ -95,16 +95,24 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
         }
     }
 
+    /**
+     * Deletes the persistent volumes with reclaim policy Delete of a cluster with a CSI driver, if a control node is
+     * still there. It runs before any node goes: etcd nodes come first in the list, and the CSI driver needs the whole
+     * cluster.
+     */
+    private void deleteCsiVolumesWhileControlNodeExists() {
+        boolean controlNodeExists = clusterVMs.stream()
+                .anyMatch(clusterVM -> clusterVM.isControlNode() && userVmDao.findById(clusterVM.getVmId()) != null);
+        if (controlNodeExists && (kubernetesCluster.isCsiEnabled() || isCephCsiEnabled())) {
+            deletePVsWithReclaimPolicyDelete();
+        }
+    }
+
     boolean destroyClusterVMs() {
         boolean vmDestroyed = true;
         List<KubernetesClusterVmMapVO> staleVmMaps = new ArrayList<>();
         if (!CollectionUtils.isEmpty(clusterVMs)) {
-            // Before any node goes: etcd nodes come first in the list, and the CSI driver needs the whole cluster
-            boolean controlNodeExists = clusterVMs.stream()
-                    .anyMatch(clusterVM -> clusterVM.isControlNode() && userVmDao.findById(clusterVM.getVmId()) != null);
-            if (controlNodeExists && (kubernetesCluster.isCsiEnabled() || isCephCsiEnabled())) {
-                deletePVsWithReclaimPolicyDelete();
-            }
+            deleteCsiVolumesWhileControlNodeExists();
             for (KubernetesClusterVmMapVO clusterVM : clusterVMs) {
                 long vmID = clusterVM.getVmId();
 
