@@ -346,4 +346,13 @@ public class SnapshotHelperTest {
 
         snapshotHelperSpy.checkKvmVolumeSnapshotsOnlyInPrimaryStorage(volumeVoMock, HypervisorType.KVM);
     }
+
+    @Test
+    public void isSnapshotCopyInRoleUsableKeepsTheZoneCopyOnlyWhenNoPrimaryCopyIsFound() {
+        SnapshotInfo copy = Mockito.mock(SnapshotInfo.class);
+        Assert.assertTrue(SnapshotHelper.isSnapshotCopyInRoleUsable(copy, DataStoreRole.Primary));
+        Assert.assertTrue(SnapshotHelper.isSnapshotCopyInRoleUsable(copy, DataStoreRole.Image));
+        Assert.assertTrue(SnapshotHelper.isSnapshotCopyInRoleUsable(null, DataStoreRole.Image));
+        Assert.assertFalse(SnapshotHelper.isSnapshotCopyInRoleUsable(null, DataStoreRole.Primary));
+    }
 }
