@@ -363,7 +363,9 @@ public abstract class HypervisorGuruBase extends AdapterBase implements Hypervis
 
     /**
      * Gives the VM the NIC queue count of its offering. The VM's own value wins. A router is skipped: its queue
-     * count comes from its network or VPC offering, and a VM detail would override that.
+     * count comes from its network or VPC offering, and a VM detail would override that. An invalid offering value is
+     * logged and ignored, as addResourceDetail stores offering details unchecked and one bad value must not stop every
+     * VM on the offering.
      */
     protected void addServiceOfferingNicMultiqueueNumber(ServiceOffering offering, VirtualMachineTO to) {
         if (to.getType() == VirtualMachine.Type.DomainRouter) {
@@ -376,7 +378,6 @@ public abstract class HypervisorGuruBase extends AdapterBase implements Hypervis
         try {
             NetworkOrchestrationService.validateMultiqueueNumberParameter(Integer.valueOf(detail.getValue()), VmDetailConstants.NIC_MULTIQUEUE_NUMBER);
         } catch (NumberFormatException | InvalidParameterValueException e) {
-            // addResourceDetail stores offering details unchecked; one bad value must not stop every VM on the offering
             logger.warn("Ignoring invalid {} [{}] of service offering {}.", VmDetailConstants.NIC_MULTIQUEUE_NUMBER, detail.getValue(), offering);
             return;
         }
