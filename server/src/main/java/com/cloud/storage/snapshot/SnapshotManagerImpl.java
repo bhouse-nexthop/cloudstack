@@ -2350,6 +2350,15 @@ public class SnapshotManagerImpl extends MutualExclusiveIdsManagerBase implement
         return failedZones;
     }
 
+    /**
+     * The zone of the snapshot's volume. The volume may have been removed since the snapshot was taken; the snapshot
+     * then gives the zone, as it records the same one.
+     */
+    private long getSnapshotVolumeZoneId(SnapshotVO snapshot) {
+        Volume volume = _volsDao.findById(snapshot.getVolumeId());
+        return volume != null ? volume.getDataCenterId() : snapshot.getDataCenterId();
+    }
+
     protected Pair<SnapshotVO, Long> getCheckedSnapshotForCopy(final SnapshotVO snapshot, final List<Long> destZoneIds, Long sourceZoneId, boolean useStorageReplication) {
         // Verify snapshot is BackedUp and is on secondary store
         if (!Snapshot.State.BackedUp.equals(snapshot.getState()) && !useStorageReplication) {
@@ -2359,9 +2368,7 @@ public class SnapshotManagerImpl extends MutualExclusiveIdsManagerBase implement
             throw new InvalidParameterValueException("Snapshot is not backed up");
         }
         if (sourceZoneId == null) {
-            // The volume may have been removed since the snapshot was taken; the snapshot records the same zone.
-            Volume volume = _volsDao.findById(snapshot.getVolumeId());
-            sourceZoneId = volume != null ? volume.getDataCenterId() : snapshot.getDataCenterId();
+            sourceZoneId = getSnapshotVolumeZoneId(snapshot);
         }
         if (CollectionUtils.isEmpty(destZoneIds)) {
                 throw new InvalidParameterValueException("Please specify valid destination zone(s).");
