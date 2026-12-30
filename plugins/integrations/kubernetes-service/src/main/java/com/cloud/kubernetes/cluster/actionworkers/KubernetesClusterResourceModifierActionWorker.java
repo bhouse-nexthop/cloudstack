@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -643,8 +644,24 @@ public class KubernetesClusterResourceModifierActionWorker extends KubernetesClu
     }
 
     protected List<PortForwardingRuleVO> listNodeSshPortForwardingRules(IpAddress sshIp, long vmId) {
-        return portForwardingRulesDao.listByVm(vmId).stream()
-                .filter(rule -> isNodeSshPortForwardingRule(rule, sshIp)).collect(Collectors.toList());
+        return filterClusterSshRules(portForwardingRulesDao.listByVm(vmId).stream()
+                .filter(rule -> isNodeSshPortForwardingRule(rule, sshIp)).collect(Collectors.toList()));
+    }
+
+    /**
+     * Of the given node SSH rules, the ones the cluster created, for each node that has one. A user's own rule to a
+     * node must not be opened or revoked by CKS. The rules of a node with no marked rule, made before CKS marked its
+     * rules, are all kept: they can't be told from a user's.
+     */
+    protected List<PortForwardingRuleVO> filterClusterSshRules(List<PortForwardingRuleVO> rules) {
+        if (rules.isEmpty()) {
+            return rules;
+        }
+        Set<Long> clusterRuleIds = getClusterRuleIds();
+        Set<Long> markedVmIds = rules.stream().filter(rule -> clusterRuleIds.contains(rule.getId()))
+                .map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
+        return rules.stream().filter(rule -> clusterRuleIds.contains(rule.getId()) || !markedVmIds.contains(rule.getVirtualMachineId()))
+                .collect(Collectors.toList());
     }
 
     /**
