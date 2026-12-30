@@ -1000,12 +1000,15 @@ public class NetworkACLServiceImpl extends ManagerBase implements NetworkACLServ
         }
     }
 
+    /**
+     * Sets the ICMP code and type of a full update. An ICMP rule gets -1 for a value not given. A rule of another
+     * protocol keeps what was given, so that validateProtocol() refuses an ICMP type or code on it, as on create.
+     */
     private void updateIcmpCodeAndTypeFullUpgrade (Integer icmpCode, Integer icmpType, NetworkACLItemVO networkACLItemVo) {
         if (networkACLItemVo.getProtocol().equalsIgnoreCase(NetUtils.ICMP_PROTO)) {
             networkACLItemVo.setIcmpCode(icmpCode != null ? icmpCode : -1);
             networkACLItemVo.setIcmpType(icmpType != null ? icmpType : -1);
         } else {
-            // keep what was given, so that validateProtocol() refuses an ICMP type or code on another protocol, as on create
             networkACLItemVo.setIcmpCode(icmpCode);
             networkACLItemVo.setIcmpType(icmpType);
         }
