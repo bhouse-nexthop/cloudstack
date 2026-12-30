@@ -184,6 +184,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
     KubernetesCluster.State clusterState;
     long nextVmId = 100;
 
+    /**
+     * Kubernetes keeps a stopped node Ready for a while.
+     */
     @Before
     public void setUp() throws Exception {
         CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
@@ -222,7 +225,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Mockito.when(userVmService.stopVirtualMachine(Mockito.anyLong(), Mockito.eq(false))).thenAnswer(i -> {
             long id = i.getArgument(0);
             calls.add("stop:" + name(id));
-            // Kubernetes keeps the node Ready for a while
             vmStates.put(id, VirtualMachine.State.Stopped);
             return null;
         });
@@ -323,6 +325,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         return "";
     }
 
+    /**
+     * The worker unregisters the call context after each VM action.
+     */
     private KubernetesClusterRollingUpdateWorker newWorker(int maxUnavailable) {
         KubernetesClusterRollingUpdateWorker worker = Mockito.spy(new KubernetesClusterRollingUpdateWorker(cluster, maxUnavailable, manager));
         worker.userVmDao = userVmDao;
@@ -372,7 +377,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         }).when(worker).resolveNodeSshAddresses();
         Mockito.doReturn(false).when(worker).sleepBeforeRetry(Mockito.anyLong());
         Mockito.doReturn(true).when(worker).isEtcdMemberHealthy(Mockito.any());
-        // the worker unregisters it after each VM action
         Mockito.doAnswer(i -> CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class))).when(worker).registerVmContext(Mockito.any());
         Mockito.doAnswer(i -> kubectl(i.getArgument(0))).when(worker).runKubectl(Mockito.anyString());
         Mockito.doAnswer(i -> {
@@ -394,8 +398,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
             addNode("c" + i, CONTROL, OLD_OFFERING);
         }
     }
-
-    // pure decisions
 
     @Test
     public void clampMaxUnavailableLeavesAWorkerRunning() {
@@ -445,8 +447,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(KubernetesClusterRollingUpdateWorker.isBack(new KubernetesClusterRollingUpdateWorker.NodeStatus(true, "b2", "b1", true), "b1"));
     }
 
-    // selection
-
     @Test
     public void selectNodesTakesOutOfDateStoppedAndAnnotatedNodesFirst() {
         addStackedControlPlane(1);
@@ -468,8 +468,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertNotNull(external);
     }
 
-    // the sequence
-
     @Test
     public void rolloutAnnotatesDrainsStopsChangesStartsAndReleases() {
         addStackedControlPlane(1);
@@ -490,6 +488,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(details.isEmpty());
     }
 
+    /**
+     * The node is left cordoned and annotated, for the next rollout to take up first.
+     */
     @Test
     public void rolloutRejectsAStaleReadyWithTheSameBootId() {
         addStackedControlPlane(1);
@@ -501,7 +502,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("not Ready with a new boot ID"));
         Assert.assertFalse(calls.contains("release:w1"));
-        // left cordoned and annotated, for the next rollout to take up first
         Assert.assertTrue(kube.get("w1").unschedulable);
         Assert.assertNotNull(kube.get("w1").annotation);
         Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
@@ -549,8 +549,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertEquals(KubernetesCluster.State.Alert, clusterState);
     }
 
-    // quorum
-
     @Test
     public void quorumRefusesTheControlNodeOfATwoNodeStackedControlPlane() {
         addStackedControlPlane(2);
@@ -564,6 +562,10 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("annotate:") || call.startsWith("stop:")));
     }
 
+    /**
+     * The control node can never be restarted, so a rerun would fail the same way: it is reported, not failed. The
+     * cluster is healthy, and the error is recorded.
+     */
     @Test
     public void workersOfASingleControlNodeClusterRollWhileItsControlNodeIsReported() {
         addStackedControlPlane(1);
@@ -572,14 +574,12 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         desiredOfferings.put(CONTROL, NEW_OFFERING);
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
 
-        // the control node can never be restarted, so a rerun would fail the same way: it is reported, not failed
         Assert.assertTrue(worker.rollout());
 
         Mockito.verify(detailsDao).addDetail(Mockito.eq(CLUSTER_ID), Mockito.eq(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL),
                 Mockito.contains("the 1 control node(s) were not restarted"), Mockito.anyBoolean());
         Assert.assertEquals(List.of("stop:w1", "release:w1", "stop:w2", "release:w2"),
                 calls.stream().filter(call -> call.startsWith("stop:") || call.startsWith("release:")).collect(Collectors.toList()));
-        // the cluster is healthy, the error is recorded
         Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
         Assert.assertTrue(details.contains(KubernetesClusterManagerImpl.ROLLOUT_LAST_ERROR_DETAIL));
     }
@@ -635,6 +635,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         }
     }
 
+    /**
+     * The cancel is asked for while the settings are stored.
+     */
     @Test
     public void aCancelAskedForAfterBeginIsKept() {
         addStackedControlPlane(1);
@@ -642,7 +645,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
         details.add(KubernetesClusterManagerImpl.ROLLOUT_CANCEL_DETAIL);
         worker.begin();
-        // asked for while the settings are stored
         details.add(KubernetesClusterManagerImpl.ROLLOUT_CANCEL_DETAIL);
 
         CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, worker::rollout);
@@ -693,8 +695,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Mockito.verify(worker).resolveKubectlAddress(Set.of(maps.get(0).getVmId()));
     }
 
-    // every exit releases, idempotently
-
     private List<String> releaseAgain(KubernetesClusterRollingUpdateWorker worker, String error) {
         Set<String> detailsBefore = new HashSet<>(details);
         KubernetesCluster.State stateBefore = clusterState;
@@ -705,6 +705,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         return calls.subList(callsBefore, calls.size());
     }
 
+    /**
+     * Nothing is done once the cluster has left Updating, when another operation may hold it.
+     */
     @Test
     public void releaseAfterSuccessIsIdempotent() {
         addStackedControlPlane(1);
@@ -714,7 +717,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertEquals(List.of(), releaseAgain(worker, null));
         Mockito.verify(manager, Mockito.times(2)).updateKubernetesClusterCapacity(CLUSTER_ID);
-        // not once the cluster has left Updating, when another operation may hold it
         Mockito.verify(manager).syncClusterServiceOffering(CLUSTER_ID);
     }
 
@@ -761,6 +763,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertEquals(List.of(), releaseAgain(worker, e.getMessage()));
     }
 
+    /**
+     * The rollout is asked to stop while the first batch runs.
+     */
     @Test
     public void releaseAfterACancelStopsBetweenBatches() {
         addStackedControlPlane(1);
@@ -769,7 +774,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
         Mockito.doAnswer(i -> {
             Object result = i.callRealMethod();
-            // asked to stop while the first batch runs
             details.add(KubernetesClusterManagerImpl.ROLLOUT_CANCEL_DETAIL);
             return result;
         }).when(worker).rollBatch(Mockito.anyList());
@@ -830,8 +834,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(kube.get("w3").unschedulable);
     }
 
-    // a rerun after a failure
-
+    /**
+     * w2 is stopped and annotated: it is started first, without a drain or a stop, and w3 after it.
+     */
     @Test
     public void rerunAfterAFailureTakesUpTheStoppedNodeFirst() {
         addStackedControlPlane(1);
@@ -849,7 +854,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         KubernetesClusterRollingUpdateWorker second = newWorker(1);
         second.rollout();
 
-        // w2 is stopped and annotated: started first, without a drain or a stop; w3 after it
         Assert.assertEquals(List.of("cordon:w2", "start:w2", "release:w2", "annotate:w3", "cordon:w3", "drain:w3", "stop:w3", "upgrade:w3", "start:w3",
                 "release:w3", "event:OperationSucceeded"), calls);
         Assert.assertEquals(KubernetesCluster.State.Running, clusterState);
@@ -867,8 +871,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertEquals(List.of("release:w1", "event:OperationSucceeded"), calls);
     }
-
-    // a new template
 
     /** Gives the worker nodes a new template; the VM of a node is recreated from it, and Kubernetes sees the node go down */
     private void setUpNewWorkerTemplate(Storage.TemplateType templateType) {
@@ -920,6 +922,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         });
     }
 
+    /**
+     * The root disk keeps its 20 GB, the larger of it and the 5 GB template.
+     */
     @Test
     public void workerWithAnotherTemplateIsRecreatedFromTheTemplateOfItsType() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
@@ -931,7 +936,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertTrue(worker.rollout());
 
-        // the root disk keeps its 20 GB, the larger of it and the 5 GB template
         Assert.assertEquals(List.of("tokenCreate", "annotate:w1", "cordon:w1", "drain:w1", "stop:w1", "userData:w1", "restore:w1:20", "attachIso:w1", "start:w1",
                 "release:w1", "tokenDelete:fresh1",
                 "detachIso:w1", "event:OperationSucceeded"), calls);
@@ -955,6 +959,11 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Mockito.verify(launchPermissionDao).removePermissions(NEW_TEMPLATE, List.of(callerId));
     }
 
+    /**
+     * Kubernetes still sees the node Ready. The wait is bounded by the NotReady timeout, not by the node timeout of the
+     * batch. The ISO stays for the VM to install from once started; the node stays cordoned, and the detail has the
+     * next rollout recreate it.
+     */
     @Test
     public void recreateWaitsForTheNodeToBeNotReady() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
@@ -962,7 +971,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         addNode("w1", WORKER, NEW_OFFERING);
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
         try {
-            // Kubernetes still sees the node Ready
             Mockito.doAnswer(i -> calls.add("restore:" + name(i.getArgument(0))) ? null : null).when(itMgr)
                     .restoreVirtualMachine(Mockito.anyLong(), Mockito.anyLong(), Mockito.isNull(), Mockito.eq(false), Mockito.anyMap());
         } catch (Exception e) {
@@ -973,14 +981,12 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, worker::rollout);
 
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("did not report NotReady after 300 seconds of waiting"));
-        // bounded by the NotReady timeout, not by the node timeout of the batch
         ArgumentCaptor<Long> until = ArgumentCaptor.forClass(Long.class);
         Mockito.verify(worker, Mockito.atLeastOnce()).pollUntil(until.capture(), Mockito.any());
         Assert.assertTrue(until.getAllValues().stream().anyMatch(t -> t >= start + KubernetesClusterRollingUpdateWorker.NOT_READY_TIMEOUT
                 && t <= System.currentTimeMillis() + KubernetesClusterRollingUpdateWorker.NOT_READY_TIMEOUT));
         Assert.assertTrue(KubernetesClusterRollingUpdateWorker.NOT_READY_TIMEOUT < worker.getNodeTimeout() * 1000);
         Assert.assertFalse(calls.contains("start:w1"));
-        // the ISO stays for the VM to install from once started; the node stays cordoned, and the detail has the next rollout recreate it
         Assert.assertFalse(calls.contains("detachIso:w1"));
         Assert.assertTrue(kube.get("w1").unschedulable);
         Assert.assertEquals(1, recreating.size());
@@ -1010,12 +1016,14 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(until.getAllValues().stream().allMatch(t -> t <= System.currentTimeMillis() + 60000 && t >= start + 60000));
     }
 
+    /**
+     * The node was recreated from the new template, but stopped before it joined again.
+     */
     @Test
     public void rerunRecreatesAgainANodeWhoseRecreateDidNotFinish() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
         addStackedControlPlane(1);
         UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
-        // recreated from the new template, but stopped before it joined again
         vmTemplates.put(w1.getId(), NEW_TEMPLATE);
         vmStates.put(w1.getId(), VirtualMachine.State.Stopped);
         kube.get("w1").ready = false;
@@ -1043,6 +1051,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("restore:") || call.startsWith("attachIso:")));
     }
 
+    /**
+     * The node joins after all: the next rollout releases it without recreating it again.
+     */
     @Test
     public void aStartedRecreatedNodeThatIsNotBackKeepsTheIsoUntilALaterRolloutSeesItBack() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
@@ -1053,7 +1064,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertThrows(CloudRuntimeException.class, first::rollout);
         Assert.assertFalse(calls.contains("detachIso:w1"));
 
-        // it joins after all: the next rollout releases it without recreating it again
         kube.get("w1").ready = true;
         kube.get("w1").bootId = UUID.randomUUID().toString();
         calls.clear();
@@ -1092,6 +1102,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertFalse(calls.contains("drain:w1"));
     }
 
+    /**
+     * The node is not recreated again, and is left cordoned, as someone else cordoned it.
+     */
     @Test
     public void aRecreatedNodeSomeoneElseCordonedIsCleanedUpOnceItIsReady() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
@@ -1105,7 +1118,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
 
         Assert.assertTrue(worker.rollout());
 
-        // not recreated again, and left cordoned, as someone else cordoned it
         Assert.assertEquals(List.of("detachIso:w1", "event:OperationSucceeded"), calls);
         Assert.assertTrue(recreating.isEmpty());
         Assert.assertTrue(kube.get("w1").unschedulable);
@@ -1172,19 +1184,20 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(recreating.isEmpty());
     }
 
+    /**
+     * The detach fails, and only logs it. A later rollout for another setting restarts the node, without recreating it.
+     */
     @Test
     public void aFailedIsoDetachDoesNotHaveTheNodeRecreatedAgain() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
         addStackedControlPlane(1);
         UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
-        // the detach fails, and only logs it
         Mockito.doAnswer(i -> calls.add("detachIsoFailed") ? null : null).when(worker).detachIsoKubernetesVMs(Mockito.anyList());
 
         Assert.assertTrue(worker.rollout());
 
         Assert.assertTrue(recreating.isEmpty());
-        // a later rollout for another setting restarts the node, without recreating it
         vmOfferings.put(w1.getId(), OLD_OFFERING);
         calls.clear();
         clusterState = KubernetesCluster.State.Updating;
@@ -1207,6 +1220,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertFalse(calls.contains("drain:w1"));
     }
 
+    /**
+     * The rollout before recreated the node someone else had cordoned, but it did not come back.
+     */
     @Test
     public void aRecreatedNodeSomeoneElseCordonedThatIsNotBackIsRecreatedAgain() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
@@ -1216,7 +1232,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         kube.get("w1").unschedulable = true;
         kube.get("w1").ready = false;
         recreating.put(w1.getId(), kube.get("w1").bootId);
-        // the rollout before recreated the node someone else had cordoned, but it did not come back
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
 
         Assert.assertTrue(worker.rollout());
@@ -1276,12 +1291,14 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("restore:")));
     }
 
+    /**
+     * The user data is that of a cluster that already pins the CA.
+     */
     @Test
     public void aRecreatedWorkerJoinsWithAFreshTokenAndThePinnedCa() {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
         addStackedControlPlane(1);
         UserVmVO w1 = addNode("w1", WORKER, NEW_OFFERING);
-        // user data of a cluster that already pins the CA
         vmUserData.put(w1.getId(), "x\n  kubeadm join 10.1.1.1:6443 --token old123.0123456789abcdef --discovery-token-ca-cert-hash sha256:" + "cd".repeat(32) + "\ny\n");
 
         Assert.assertTrue(newWorker(1).rollout());
@@ -1422,6 +1439,9 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertFalse(calls.contains("drain:w1"));
     }
 
+    /**
+     * The restore was refused, so the VM keeps the user data it had.
+     */
     @Test
     public void theJoinTokenIsDeletedOnAFailureBeforeAnyNodeWasStarted() throws Exception {
         setUpNewWorkerTemplate(Storage.TemplateType.USER);
@@ -1433,7 +1453,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertThrows(CloudRuntimeException.class, newWorker(1)::rollout);
 
         Assert.assertTrue(calls.toString(), calls.contains("tokenDelete:fresh1"));
-        // the restore was refused, so the VM keeps the user data it had
         Assert.assertTrue(vmUserData.get(w1.getId()).contains(OLD_JOIN));
     }
 
@@ -1466,8 +1485,6 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         Assert.assertTrue(calls.stream().noneMatch(call -> call.startsWith("tokenDelete:")));
     }
 
-    // SSH addresses
-
     private static final String SSH_IP = "203.0.113.10";
     private static final long SSH_IP_ID = 5L;
 
@@ -1475,13 +1492,17 @@ public class KubernetesClusterRollingUpdateWorkerTest {
         return vms.values().stream().filter(vm -> vm.getHostName().equals(name)).findFirst().get();
     }
 
-    /** The worker resolves the SSH addresses for real, from the given tcp port forwarding rules to port 22 on the SSH IP */
+    /**
+     * The worker resolves the SSH addresses for real, from the given tcp port forwarding rules to port 22 on the SSH IP
+     *
+     * The DAO is set on the field of the class that resolves the rules, which
+     * KubernetesClusterResourceModifierActionWorker hides.
+     */
     private KubernetesClusterRollingUpdateWorker newWorkerWithSshRules(Map<String, Integer> publicPorts) {
         KubernetesClusterRollingUpdateWorker worker = newWorker(1);
         Mockito.doCallRealMethod().when(worker).resolveNodeSshAddresses();
         Mockito.doReturn(new Pair<>(SSH_IP, KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT)).when(worker).getKubernetesClusterServerIpSshPort(null);
         worker.ipAddressDao = ipAddressDao;
-        // the field of the class that resolves them, which KubernetesClusterResourceModifierActionWorker hides
         ((KubernetesClusterActionWorker) worker).portForwardingRulesDao = portForwardingRulesDao;
         IPAddressVO ip = Mockito.mock(IPAddressVO.class);
         Mockito.when(ip.getId()).thenReturn(SSH_IP_ID);
