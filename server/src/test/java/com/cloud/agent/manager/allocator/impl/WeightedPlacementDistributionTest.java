@@ -338,9 +338,6 @@ public class WeightedPlacementDistributionTest {
         return Arrays.stream(values).min().orElse(0);
     }
 
-    // A maintenance drain: many migrations start within a minute, so every placement after the
-    // first sees the earlier ones only as VMs in Migrating. Load samples do not move in that time.
-
     private static final long ZONE = 1L;
     private static final long CLUSTER = 1L;
     private static final long MIB = 1024L * 1024L;
@@ -359,12 +356,14 @@ public class WeightedPlacementDistributionTest {
         long recentStarts;
         long arrivingMb;
 
+        /**
+         * A host at 30% of its overprovisioned CPU and 20% of its overprovisioned memory.
+         */
         DrainHost(long id, double cpuUsed, double memoryUsed) {
             host = Mockito.mock(Host.class);
             Mockito.lenient().when(host.getId()).thenReturn(id);
             Mockito.lenient().when(host.getName()).thenReturn("h" + id);
             frozenLoad = new HostLoad(cpuUsed, memoryUsed, 10, System.currentTimeMillis());
-            // a host at 30% of its overprovisioned CPU and 20% of its overprovisioned memory
             cpuAllocated = (long) (DRAIN_HOST_CPU * CPU_OVERCOMMIT * 0.30);
             memoryAllocated = (long) (DRAIN_HOST_MEMORY * MEMORY_OVERCOMMIT * 0.20);
             vms = 30;
@@ -417,13 +416,7 @@ public class WeightedPlacementDistributionTest {
         HostLoadTracker hostLoadTracker = Mockito.mock(HostLoadTracker.class);
         Mockito.when(hostLoadTracker.getLoad(Mockito.anyLong()))
                 .thenAnswer(invocation -> byId.get((Long) invocation.getArgument(0)).frozenLoad);
-        ServiceOfferingDao serviceOfferingDao = Mockito.mock(ServiceOfferingDao.class);
-        Mockito.when(serviceOfferingDao.findByIdIncludingRemoved(Mockito.anyLong(), Mockito.anyLong())).thenAnswer(invocation -> {
-            ServiceOfferingVO offering = Mockito.mock(ServiceOfferingVO.class);
-            // offering ids are the VM's size in MiB
-            Mockito.when(offering.getRamSize()).thenReturn(((Long) invocation.getArgument(1)).intValue());
-            return offering;
-        });
+        ServiceOfferingDao serviceOfferingDao = offeringDaoWithSizeAsId();
 
         WeightedHostScorer scorer = new WeightedHostScorer();
         ReflectionTestUtils.setField(scorer, "capacityDao", capacityDao);
@@ -435,6 +428,19 @@ public class WeightedPlacementDistributionTest {
         return scorer;
     }
 
+    /**
+     * An offering DAO whose offering ids are the VM's size in MiB.
+     */
+    private static ServiceOfferingDao offeringDaoWithSizeAsId() {
+        ServiceOfferingDao serviceOfferingDao = Mockito.mock(ServiceOfferingDao.class);
+        Mockito.when(serviceOfferingDao.findByIdIncludingRemoved(Mockito.anyLong(), Mockito.anyLong())).thenAnswer(invocation -> {
+            ServiceOfferingVO offering = Mockito.mock(ServiceOfferingVO.class);
+            Mockito.when(offering.getRamSize()).thenReturn(((Long) invocation.getArgument(1)).intValue());
+            return offering;
+        });
+        return serviceOfferingDao;
+    }
+
     private static CapacityVO capacityRow(long hostId, short type, long used, long total) {
         CapacityVO capacity = new CapacityVO(hostId, ZONE, 1L, CLUSTER, used, total, type);
         capacity.setReservedCapacity(0L);
@@ -442,7 +448,9 @@ public class WeightedPlacementDistributionTest {
     }
 
     /**
-     * Places the drained VMs one after another, as the drain does, and returns the targets.
+     * Places the drained VMs one after another, as a maintenance drain does, and returns the targets. Many migrations
+     * start within a minute, so every placement after the first sees the earlier ones only as VMs in Migrating. Load
+     * samples do not move in that time.
      *
      * @param countArriving false reproduces ranking that cannot see memory on its way: no VMs
      *        are reported arriving and the size of the VM being placed is not given
@@ -462,13 +470,7 @@ public class WeightedPlacementDistributionTest {
                     : scorer.rank(ZONE, 1L, CLUSTER, hosts);
             DrainHost chosen = byId.get(ranked.get(0).getId());
 
-            // what entering Migrating does to the target: allocation is charged and the VM is
-            // counted on it, while its load samples stay as they were
-            chosen.memoryAllocated += mb * MIB;
-            chosen.cpuAllocated += 8 * 2400L;
-            chosen.vms++;
-            chosen.recentStarts++;
-            chosen.arrivingMb += mb;
+            startMigrationTo(chosen, mb);
             if (countArriving) {
                 long hostId = chosen.host.getId();
                 VMInstanceVO vm = Mockito.mock(VMInstanceVO.class);
@@ -482,6 +484,18 @@ public class WeightedPlacementDistributionTest {
         return targets;
     }
 
+    /**
+     * What entering Migrating does to the target: allocation is charged and the VM is counted on it, while its load
+     * samples stay as they were.
+     */
+    private static void startMigrationTo(DrainHost target, int mb) {
+        target.memoryAllocated += mb * MIB;
+        target.cpuAllocated += 8 * 2400L;
+        target.vms++;
+        target.recentStarts++;
+        target.arrivingMb += mb;
+    }
+
     private static String memoryInUse(List<DrainHost> targets) {
         return targets.stream().map(t -> String.format("%s=%.3f", t.host.getName(), t.memoryInUse()))
                 .collect(Collectors.joining(", "));
@@ -491,10 +505,12 @@ public class WeightedPlacementDistributionTest {
         return targets.stream().anyMatch(t -> t.memoryInUse() > limit);
     }
 
+    /**
+     * The control: the scenario must overfill a host when arriving memory is invisible, or the next test proves
+     * nothing.
+     */
     @Test
     public void testDrainWithoutArrivingMemoryOverfillsAHost() {
-        // the control: the scenario must overfill a host when arriving memory is invisible, or the
-        // next test proves nothing
         double limit = WeightedHostScorer.MemoryUtilisationThreshold.value();
         for (long seed : new long[] {1L, 7L, 42L, 99L, 12345L}) {
             List<DrainHost> targets = drain(seed, false);

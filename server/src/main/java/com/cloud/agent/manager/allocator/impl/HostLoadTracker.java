@@ -204,9 +204,12 @@ public class HostLoadTracker extends ManagerBase implements HostLoadService, Con
         return collected;
     }
 
+    /**
+     * Asks the host's agent for its stats. The command bypasses host maintenance, as the agent connection refuses most
+     * commands while its host is in maintenance.
+     */
     private HostStats askInMaintenance(HostVO host) {
         GetHostStatsCommand command = new GetHostStatsCommand(host.getGuid(), host.getName(), host.getId());
-        // the agent connection refuses most commands while its host is in maintenance
         command.setBypassHostMaintenance(true);
         Answer answer = agentManager.easySend(host.getId(), command);
         if (answer instanceof GetHostStatsAnswer && answer.getResult()) {
