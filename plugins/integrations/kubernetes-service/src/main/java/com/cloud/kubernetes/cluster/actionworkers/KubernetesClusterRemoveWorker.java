@@ -146,13 +146,8 @@ public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker
     }
 
     protected boolean removeNodePortForwardingRules(Long nodeId, Network network, IpAddress publicIp, UserVmVO vm) {
-        List<PortForwardingRuleVO> pfRules = portForwardingRulesDao.listByVm(nodeId).stream()
-                .filter(rule -> isNodeSshPfRule(rule, publicIp)).collect(Collectors.toList());
-        Set<Long> clusterRuleIds = getClusterRuleIds();
-        // The user's own SSH rules to the node stay. A rule created before CKS marked its rules can't be told from one.
-        if (pfRules.stream().anyMatch(rule -> clusterRuleIds.contains(rule.getId()))) {
-            pfRules = pfRules.stream().filter(rule -> clusterRuleIds.contains(rule.getId())).collect(Collectors.toList());
-        }
+        List<PortForwardingRuleVO> pfRules = filterClusterSshRules(portForwardingRulesDao.listByVm(nodeId).stream()
+                .filter(rule -> isNodeSshPfRule(rule, publicIp)).collect(Collectors.toList()));
         boolean result = true;
         for (PortForwardingRuleVO pfRule : pfRules) {
             if (Objects.isNull(network.getVpcId())) {
@@ -200,7 +195,7 @@ public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker
      * If the drain fails, the node is uncordoned unless it was cordoned already, and its removal fails.
      */
     protected void drainNodeToRemove(UserVmVO vm) throws CloudRuntimeException {
-        final String nodeName = getNodeName(vm);
+        final String nodeName = getKubernetesNodeName(vm);
         if (!VirtualMachine.State.Running.equals(vm.getState())) {
             logger.warn("VM: {} of Kubernetes node: {} is {}, removing the node without draining it", vm, nodeName, vm.getState());
             return;
@@ -215,8 +210,7 @@ public class KubernetesClusterRemoveWorker extends KubernetesClusterActionWorker
         if (!Boolean.TRUE.equals(found.first())) {
             throw new CloudRuntimeException(String.format("unable to find Kubernetes node %s to drain it: %s", nodeName, found.second()));
         }
-        // The output also holds anything written to stderr, such as a warning from sudo
-        if (found.second() == null || found.second().lines().noneMatch(line -> line.trim().equals("node/" + nodeName))) {
+        if (!outputHasLine(found.second(), "node/" + nodeName)) {
             logger.info("Kubernetes cluster: {} has no node: {}, nothing to drain", kubernetesCluster, nodeName);
             return;
         }

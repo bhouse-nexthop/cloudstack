@@ -77,8 +77,7 @@ public class KubernetesClusterActionWorkerNodeTemplateTest {
     }
 
     @Test
-    public void testInitClusterWithoutNodeTypeTemplates() {
-        // a cluster created before 4.21
+    public void testInitClusterCreatedBefore421WithoutNodeTypeTemplates() {
         mockClusterTemplates(null, null, null);
 
         actionWorker.init();

@@ -16,29 +16,29 @@
 // under the License.
 package com.cloud.kubernetes.cluster.actionworkers;
 
-import java.io.ByteArrayInputStream;
 import java.util.Collections;
 import java.util.List;
 import java.io.File;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
-import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 
 import org.apache.cloudstack.api.ApiConstants;
 import org.apache.cloudstack.framework.config.dao.ConfigurationDao;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.apache.commons.io.IOUtils;
 import org.apache.cloudstack.userdata.UserDataManager;
+import org.apache.commons.codec.binary.Base64;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Level;
-import org.apache.commons.io.FileUtils;
-import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -54,18 +54,19 @@ import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterDetailsVO;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
 import com.cloud.kubernetes.cluster.KubernetesClusterVO;
-import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
 import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
+import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.version.KubernetesSupportedVersionVO;
 import com.cloud.kubernetes.version.dao.KubernetesSupportedVersionDao;
 import com.cloud.network.IpAddress;
-import com.cloud.network.NetworkModel;
 import com.cloud.network.Network;
+import com.cloud.network.NetworkModel;
 import com.cloud.network.dao.IPAddressDao;
 import com.cloud.network.dao.IPAddressVO;
+import com.cloud.network.rules.FirewallRule;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.network.rules.PortForwardingRuleVO;
 import com.cloud.network.rules.RulesService;
@@ -73,14 +74,13 @@ import com.cloud.network.rules.dao.PortForwardingRulesDao;
 import com.cloud.user.Account;
 import com.cloud.uservm.UserVm;
 import com.cloud.utils.Pair;
-import com.cloud.utils.net.Ip;
-import com.cloud.utils.ssh.SshHelper;
-import com.cloud.vm.UserVmVO;
-import com.cloud.network.rules.FirewallRule;
-import com.cloud.vm.dao.UserVmDao;
 import com.cloud.utils.db.Transaction;
 import com.cloud.utils.db.TransactionCallbackWithException;
+import com.cloud.utils.net.Ip;
+import com.cloud.utils.ssh.SshHelper;
 import com.cloud.vm.Nic;
+import com.cloud.vm.UserVmVO;
+import com.cloud.vm.dao.UserVmDao;
 
 @RunWith(MockitoJUnitRunner.class)
 public class KubernetesClusterActionWorkerTest {
@@ -104,6 +104,9 @@ public class KubernetesClusterActionWorkerTest {
     IPAddressDao ipAddressDao;
 
     @Mock
+    UserVmDao userVmDao;
+
+    @Mock
     PortForwardingRulesDao portForwardingRulesDao;
 
     @Mock
@@ -111,10 +114,6 @@ public class KubernetesClusterActionWorkerTest {
 
     @Mock
     ConfigurationDao configurationDao;
-
-    @Mock
-    UserVmDao userVmDao;
-
     KubernetesCluster kubernetesCluster;
 
     KubernetesClusterActionWorker actionWorker = null;
@@ -131,10 +130,10 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.when(kubernetesCluster.getId()).thenReturn(DEFAULT_ID);
         actionWorker = new KubernetesClusterActionWorker(kubernetesCluster, kubernetesClusterManager);
         actionWorker.ipAddressDao = ipAddressDao;
-        actionWorker.portForwardingRulesDao = portForwardingRulesDao;
-        actionWorker.configurationDao = configurationDao;
         actionWorker.userVmDao = userVmDao;
+        actionWorker.portForwardingRulesDao = portForwardingRulesDao;
         actionWorker.firewallRuleDetailsDao = firewallRuleDetailsDao;
+        actionWorker.configurationDao = configurationDao;
     }
 
     private KubernetesClusterActionWorker joinIpWorker(String printedIp) {
@@ -282,12 +281,15 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertTrue(actionWorker.transitToOperationState(KubernetesCluster.Event.UpgradeRequested));
     }
 
+    /**
+     * The compare-and-set misses even where the operation could go on without a transition: the other operation owns
+     * the state now.
+     */
     @Test(expected = CloudRuntimeException.class)
     public void testTransitToOperationStateFailsWhenAnotherOperationMovedClusterFirst() {
         KubernetesClusterVO cluster = mockClusterInState(KubernetesCluster.State.Running);
         Mockito.when(kubernetesClusterDao.updateState(KubernetesCluster.State.Running, KubernetesCluster.Event.StopRequested,
                 KubernetesCluster.State.Stopping, cluster, null)).thenReturn(false);
-        // the compare-and-set misses even where the operation could go on without a transition: the other operation owns the state now
         actionWorker.transitToOperationState(KubernetesCluster.Event.StopRequested, KubernetesCluster.State.Running);
     }
 
@@ -304,6 +306,9 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
     }
 
+    /**
+     * A step that failed and was retried successfully still completes the operation.
+     */
     @Test
     public void testStateTransitToFollowsTheStatesTheOperationMovesTheClusterTo() {
         KubernetesClusterVO cluster = mockClusterInState(KubernetesCluster.State.Running);
@@ -322,7 +327,6 @@ public class KubernetesClusterActionWorkerTest {
 
         actionWorker.transitToOperationState(KubernetesCluster.Event.UpgradeRequested);
         Assert.assertTrue(actionWorker.stateTransitTo(DEFAULT_ID, KubernetesCluster.Event.OperationFailed));
-        // a step that failed and was retried successfully still completes the operation
         Assert.assertTrue(actionWorker.stateTransitTo(DEFAULT_ID, KubernetesCluster.Event.OperationSucceeded));
     }
 
@@ -396,6 +400,7 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.verify(worker, Mockito.times(1)).sleepBeforeRetry(5);
     }
 
+    /** The node is not uncordoned: the caller does that, as only it knows whether it cordoned the node. */
     @Test
     public void testDrainKubernetesClusterNodeUsesEveryAttempt() throws Exception {
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
@@ -410,10 +415,12 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertEquals("pdb", result.second());
         Mockito.verify(worker, Mockito.times(3)).executeSshCommand(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
         Mockito.verify(worker, Mockito.times(2)).sleepBeforeRetry(5);
-        // The caller uncordons the node, as only it knows whether it cordoned it
         Mockito.verify(worker, Mockito.never()).uncordonKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.any());
     }
 
+    /**
+     * With 90 seconds left there is one attempt, with kubectl's timeout cut to what is left after the SSH margin.
+     */
     @Test
     public void testDrainKubernetesClusterNodeStopsRetryingAtDeadline() throws Exception {
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
@@ -421,7 +428,6 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.doReturn(new Pair<>(false, "timed out"))
                 .when(worker).executeSshCommand(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
 
-        // 90 seconds left: one attempt, with kubectl's timeout cut to what is left after the SSH margin
         Pair<Boolean, String> result = worker.drainKubernetesClusterNode("10.0.0.1", 2222, vm, 3, 60000, System.currentTimeMillis() + 90500);
 
         Assert.assertFalse(result.first());
@@ -560,7 +566,6 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.when(version.getSemanticVersion()).thenReturn("1.33.1");
         Mockito.when(actionWorker.kubernetesCluster.getKubernetesVersionId()).thenReturn(DEFAULT_ID);
         Mockito.when(kubernetesSupportedVersionDao.findById(DEFAULT_ID)).thenReturn(version);
-        // the join token and CA hash are filled in with the version
         actionWorker.joinToken = "abcdef.0123456789abcdef";
         actionWorker.joinCaCertHash = "sha256:" + "ab".repeat(32);
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
@@ -612,28 +617,6 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertEquals("Scaling failed due to bad offering", e.getMessage());
     }
 
-    @Test
-    public void testGetKubernetesNodeNameLowercasesHostName() {
-        UserVmVO vm = Mockito.mock(UserVmVO.class);
-        Mockito.when(vm.getHostName()).thenReturn("External-Node-1");
-        Assert.assertEquals("external-node-1", actionWorker.getKubernetesNodeName(vm));
-        Mockito.verify(vm, Mockito.never()).getDisplayName();
-    }
-
-    @Test
-    public void testGetKubernetesNodeNameBlankHostName() {
-        for (String hostName : new String[] {null, "", " "}) {
-            UserVmVO vm = Mockito.mock(UserVmVO.class);
-            Mockito.when(vm.getHostName()).thenReturn(hostName);
-            Assert.assertNull("hostName=" + hostName, actionWorker.getKubernetesNodeName(vm));
-        }
-    }
-
-    @Test
-    public void testGetKubernetesNodeNameNullVm() {
-        Assert.assertNull(actionWorker.getKubernetesNodeName(null));
-    }
-
     private static final String SCRIPT = "#!/bin/bash -e\n\nif [[ -f /home/cloud/success ]]; then\n  exit 0\nfi\n" +
             StringUtils.repeat("echo \"Waiting for the binaries\"; sleep 5\n", 20);
 
@@ -642,7 +625,7 @@ public class KubernetesClusterActionWorkerTest {
     }
 
     private static String gunzipBase64(String value) throws IOException {
-        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(value)))) {
+        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(Base64.decodeBase64(value)))) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
@@ -708,9 +691,8 @@ public class KubernetesClusterActionWorkerTest {
 
     @Test
     public void testCompressWriteFilesContentLeavesEverythingOutsideWriteFiles() {
-        // a runcmd script that writes YAML holds a "content: |" line of its own; another module's content key too
-        String script = "cat > /etc/x.yaml <<EOF\ncontent: |\n" + block(SCRIPT, 2) + "EOF\n";
-        String before = "#cloud-config\nruncmd:\n  - |\n" + block(script, 4) + "other_module:\n  content: |\n" + block(SCRIPT, 4);
+        String runcmdScriptWritingYaml = "cat > /etc/x.yaml <<EOF\ncontent: |\n" + block(SCRIPT, 2) + "EOF\n";
+        String before = "#cloud-config\nruncmd:\n  - |\n" + block(runcmdScriptWritingYaml, 4) + "other_module:\n  content: |\n" + block(SCRIPT, 4);
         String config = before + "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT);
 
         String compressed = KubernetesClusterActionWorker.compressWriteFilesContent(config);
@@ -739,7 +721,29 @@ public class KubernetesClusterActionWorkerTest {
     public void testEncodeNodeUserData() {
         String config = "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT);
         Assert.assertEquals(KubernetesClusterActionWorker.compressWriteFilesContent(config),
-                new String(Base64.getDecoder().decode(KubernetesClusterActionWorker.encodeNodeUserData(config)), StandardCharsets.UTF_8));
+                new String(Base64.decodeBase64(KubernetesClusterActionWorker.encodeNodeUserData(config)), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void testGetKubernetesNodeNameLowercasesHostName() {
+        UserVmVO vm = Mockito.mock(UserVmVO.class);
+        Mockito.when(vm.getHostName()).thenReturn("External-Node-1");
+        Assert.assertEquals("external-node-1", actionWorker.getKubernetesNodeName(vm));
+        Mockito.verify(vm, Mockito.never()).getDisplayName();
+    }
+
+    @Test
+    public void testGetKubernetesNodeNameBlankHostName() {
+        for (String hostName : new String[] {null, "", " "}) {
+            UserVmVO vm = Mockito.mock(UserVmVO.class);
+            Mockito.when(vm.getHostName()).thenReturn(hostName);
+            Assert.assertNull("hostName=" + hostName, actionWorker.getKubernetesNodeName(vm));
+        }
+    }
+
+    @Test
+    public void testGetKubernetesNodeNameNullVm() {
+        Assert.assertNull(actionWorker.getKubernetesNodeName(null));
     }
 
     private static final String SSH_IP = "203.0.113.10";
@@ -788,55 +792,6 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertEquals(SSH_IP, result.get(12L).first());
         Assert.assertEquals(2226, result.get(12L).second().intValue());
         Assert.assertEquals(2222, result.get(10L).second().intValue());
-    }
-
-    private PortForwardingRuleVO sshRuleWithId(long id, long vmId, int publicPort) {
-        PortForwardingRuleVO rule = Mockito.spy(sshRule(vmId, publicPort, 22, "tcp"));
-        Mockito.doReturn(id).when(rule).getId();
-        return rule;
-    }
-
-    private void mockClusterRuleIds(Long... ids) {
-        Mockito.when(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(Mockito.eq(KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL),
-                Mockito.argThat(values -> Arrays.equals(values, new Object[]{String.valueOf(DEFAULT_ID)})))).thenReturn(Arrays.asList(ids));
-    }
-
-    @Test
-    public void testGetClusterNodesSshIpPortsPrefersClusterRuleOverUserRule() {
-        actionWorker.publicIpAddress = SSH_IP;
-        actionWorker.sshPort = KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT;
-        mockSshIpRules(Arrays.asList(sshRuleWithId(7L, 12L, 2223), sshRuleWithId(8L, 12L, 2225), sshRuleWithId(9L, 10L, 2222)));
-        mockClusterRuleIds(8L);
-        Map<Long, Pair<String, Integer>> result = actionWorker.getClusterNodesSshIpPorts(Arrays.asList(mockNode(10L), mockNode(12L)));
-        Assert.assertEquals(2225, result.get(12L).second().intValue());
-        // A rule created before CKS marked its rules is still used
-        Assert.assertEquals(2222, result.get(10L).second().intValue());
-    }
-
-    @Test
-    public void testProvisionPublicIpPortForwardingRuleMarksRuleAsClusters() throws Exception {
-        NetworkModel networkModel = Mockito.mock(NetworkModel.class);
-        RulesService rulesService = Mockito.mock(RulesService.class);
-        actionWorker.networkModel = networkModel;
-        actionWorker.rulesService = rulesService;
-        Nic nic = Mockito.mock(Nic.class);
-        Mockito.when(nic.getIPv4Address()).thenReturn("10.1.1.10");
-        Mockito.when(networkModel.getNicInNetwork(12L, 3L)).thenReturn(nic);
-        Network network = Mockito.mock(Network.class);
-        Mockito.when(network.getId()).thenReturn(3L);
-        IpAddress publicIp = Mockito.mock(IpAddress.class);
-        Mockito.when(publicIp.getId()).thenReturn(SSH_IP_ID);
-        Mockito.lenient().when(publicIp.getAddress()).thenReturn(new Ip(SSH_IP));
-        Account account = Mockito.mock(Account.class);
-        PortForwardingRuleVO persisted = Mockito.mock(PortForwardingRuleVO.class);
-        Mockito.when(persisted.getId()).thenReturn(9L);
-        Mockito.when(portForwardingRulesDao.persist(Mockito.any(PortForwardingRuleVO.class))).thenReturn(persisted);
-        try (MockedStatic<Transaction> transaction = Mockito.mockStatic(Transaction.class)) {
-            transaction.when(() -> Transaction.execute(Mockito.any(TransactionCallbackWithException.class)))
-                    .thenAnswer(invocation -> ((TransactionCallbackWithException<?, ?>) invocation.getArgument(0)).doInTransaction(null));
-            actionWorker.provisionPublicIpPortForwardingRule(publicIp, network, account, 12L, 2225, 22);
-        }
-        Mockito.verify(firewallRuleDetailsDao).addDetail(9L, KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL, String.valueOf(DEFAULT_ID), false);
     }
 
     @Test
@@ -936,6 +891,54 @@ public class KubernetesClusterActionWorkerTest {
         CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> actionWorker.getClusterNodesSshIpPorts(List.of(etcd)));
         Assert.assertTrue(e.getMessage().contains("cks1-etcd-1"));
         Mockito.verifyNoInteractions(portForwardingRulesDao);
+    }
+    private PortForwardingRuleVO sshRuleWithId(long id, long vmId, int publicPort) {
+        PortForwardingRuleVO rule = Mockito.spy(sshRule(vmId, publicPort, 22, "tcp"));
+        Mockito.doReturn(id).when(rule).getId();
+        return rule;
+    }
+
+    private void mockClusterRuleIds(Long... ids) {
+        Mockito.when(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(Mockito.eq(KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL),
+                Mockito.argThat(values -> Arrays.equals(values, new Object[]{String.valueOf(DEFAULT_ID)})))).thenReturn(Arrays.asList(ids));
+    }
+
+    /** Node 12 has a user rule and a marked rule; node 10 has only a rule created before CKS marked its rules, which is still used. */
+    @Test
+    public void testGetClusterNodesSshIpPortsPrefersClusterRuleOverUserRule() {
+        actionWorker.publicIpAddress = SSH_IP;
+        actionWorker.sshPort = KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT;
+        mockSshIpRules(Arrays.asList(sshRuleWithId(7L, 12L, 2223), sshRuleWithId(8L, 12L, 2225), sshRuleWithId(9L, 10L, 2222)));
+        mockClusterRuleIds(8L);
+        Map<Long, Pair<String, Integer>> result = actionWorker.getClusterNodesSshIpPorts(Arrays.asList(mockNode(10L), mockNode(12L)));
+        Assert.assertEquals(2225, result.get(12L).second().intValue());
+        Assert.assertEquals(2222, result.get(10L).second().intValue());
+    }
+
+    @Test
+    public void testProvisionPublicIpPortForwardingRuleMarksRuleAsClusters() throws Exception {
+        NetworkModel networkModel = Mockito.mock(NetworkModel.class);
+        RulesService rulesService = Mockito.mock(RulesService.class);
+        actionWorker.networkModel = networkModel;
+        actionWorker.rulesService = rulesService;
+        Nic nic = Mockito.mock(Nic.class);
+        Mockito.when(nic.getIPv4Address()).thenReturn("10.1.1.10");
+        Mockito.when(networkModel.getNicInNetwork(12L, 3L)).thenReturn(nic);
+        Network network = Mockito.mock(Network.class);
+        Mockito.when(network.getId()).thenReturn(3L);
+        IpAddress publicIp = Mockito.mock(IpAddress.class);
+        Mockito.when(publicIp.getId()).thenReturn(SSH_IP_ID);
+        Mockito.lenient().when(publicIp.getAddress()).thenReturn(new Ip(SSH_IP));
+        Account account = Mockito.mock(Account.class);
+        PortForwardingRuleVO persisted = Mockito.mock(PortForwardingRuleVO.class);
+        Mockito.when(persisted.getId()).thenReturn(9L);
+        Mockito.when(portForwardingRulesDao.persist(Mockito.any(PortForwardingRuleVO.class))).thenReturn(persisted);
+        try (MockedStatic<Transaction> transaction = Mockito.mockStatic(Transaction.class)) {
+            transaction.when(() -> Transaction.execute(Mockito.any(TransactionCallbackWithException.class)))
+                    .thenAnswer(invocation -> ((TransactionCallbackWithException<?, ?>) invocation.getArgument(0)).doInTransaction(null));
+            actionWorker.provisionPublicIpPortForwardingRule(publicIp, network, account, 12L, 2225, 22);
+        }
+        Mockito.verify(firewallRuleDetailsDao).addDetail(9L, KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL, String.valueOf(DEFAULT_ID), false);
     }
 
     private KubernetesClusterVmMapVO mockClusterVm(long vmId, boolean control, boolean etcd, boolean external, String ip) {
@@ -1057,47 +1060,8 @@ public class KubernetesClusterActionWorkerTest {
                     "  - bash /opt/bin/setup-containerd\n"));
             Assert.assertTrue(template, config.contains("url=$(echo 'aHR0cDovL3JlZ2lzdHJ5LmV4YW1wbGU6NTAwMA==' | base64 -d)"));
             Assert.assertTrue(template, config.contains("\"dXNlcjpwYXNz\" >> \"$config_new\""));
-        }
-    }
-
-    private static final String REGISTRY_URL = "https://registry.example.com:5000/p'$(x)&y";
-    private static final String REGISTRY_USERNAME = "fake\"user";
-    private static final String REGISTRY_PASSWORD = "fake{{pass}}{% if %}'\"\\: $(x)\nline";
-
-    private String renderWithRegistry(String template) throws IOException {
-        Mockito.when(kubernetesClusterDetailsDao.listDetails(DEFAULT_ID)).thenReturn(List.of(
-                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_URL, REGISTRY_URL, true),
-                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_USER_NAME, REGISTRY_USERNAME, true),
-                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_PASSWORD, REGISTRY_PASSWORD, false)));
-        return actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/" + template));
-    }
-
-    private static String encode(String value) {
-        return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
-    }
-
-    @Test
-    public void testUpdateKubeConfigWithRegistryDetailsSpecialCharacters() throws IOException {
-        for (String template : new String[] {"k8s-node.yml", "k8s-control-node.yml", "k8s-control-node-add.yml"}) {
-            String config = renderWithRegistry(template);
-            Assert.assertFalse(template, config.contains(REGISTRY_URL));
-            Assert.assertFalse(template, config.contains(REGISTRY_USERNAME));
-            Assert.assertFalse(template, config.contains(REGISTRY_PASSWORD));
-            Assert.assertFalse(template, config.contains("{{pass}}"));
-            Assert.assertFalse(template, config.contains("{{registry."));
-            Assert.assertTrue(template, config.contains("url=$(echo '" + encode(REGISTRY_URL) + "' | base64 -d)"));
-            Assert.assertTrue(template, config.contains("host=$(echo '" + encode("registry.example.com:5000/p'$(x)&y") + "' | base64 -d)"));
-            Assert.assertTrue(template, config.contains("\"$auth_table\" \"" + encode(REGISTRY_USERNAME + ":" + REGISTRY_PASSWORD) + "\" >> \"$config_new\""));
-        }
-    }
-
-    @Test
-    public void testUpdateKubeConfigWithRegistryDetailsDoesNotTraceSetupScript() throws IOException {
-        for (String template : new String[] {"k8s-node.yml", "k8s-control-node.yml", "k8s-control-node-add.yml"}) {
-            String config = renderWithRegistry(template);
-            Assert.assertTrue(template, config.contains("\n  - bash /opt/bin/setup-containerd\n"));
             Assert.assertFalse(template, config.contains("bash -x"));
-            Assert.assertTrue(template, config.contains("  - path: /opt/bin/setup-containerd\n    permissions: '0700'\n"));
+            Assert.assertFalse(template, config.contains("set -x"));
         }
     }
 
@@ -1192,5 +1156,46 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertTrue(config.contains("{% if \"false\" == \"true\" %}"));
         Assert.assertFalse(config.contains("{{ registry.enabled }}"));
         Assert.assertFalse(config.contains("- bash /opt/bin/setup-containerd"));
+    }
+
+    private static final String REGISTRY_URL = "https://registry.example.com:5000/p'$(x)&y";
+    private static final String REGISTRY_USERNAME = "fake\"user";
+    private static final String REGISTRY_PASSWORD = "fake{{pass}}{% if %}'\"\\: $(x)\nline";
+
+    private String renderWithRegistry(String template) throws IOException {
+        Mockito.when(kubernetesClusterDetailsDao.listDetails(DEFAULT_ID)).thenReturn(List.of(
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_URL, REGISTRY_URL, true),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_USER_NAME, REGISTRY_USERNAME, true),
+                new KubernetesClusterDetailsVO(DEFAULT_ID, ApiConstants.DOCKER_REGISTRY_PASSWORD, REGISTRY_PASSWORD, false)));
+        return actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/" + template));
+    }
+
+    private static String encode(String value) {
+        return java.util.Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void testUpdateKubeConfigWithRegistryDetailsSpecialCharacters() throws IOException {
+        for (String template : new String[] {"k8s-node.yml", "k8s-control-node.yml", "k8s-control-node-add.yml"}) {
+            String config = renderWithRegistry(template);
+            Assert.assertFalse(template, config.contains(REGISTRY_URL));
+            Assert.assertFalse(template, config.contains(REGISTRY_USERNAME));
+            Assert.assertFalse(template, config.contains(REGISTRY_PASSWORD));
+            Assert.assertFalse(template, config.contains("{{pass}}"));
+            Assert.assertFalse(template, config.contains("{{registry."));
+            Assert.assertTrue(template, config.contains("url=$(echo '" + encode(REGISTRY_URL) + "' | base64 -d)"));
+            Assert.assertTrue(template, config.contains("host=$(echo '" + encode("registry.example.com:5000/p'$(x)&y") + "' | base64 -d)"));
+            Assert.assertTrue(template, config.contains("\"$auth_table\" \"" + encode(REGISTRY_USERNAME + ":" + REGISTRY_PASSWORD) + "\" >> \"$config_new\""));
+        }
+    }
+
+    @Test
+    public void testUpdateKubeConfigWithRegistryDetailsDoesNotTraceSetupScript() throws IOException {
+        for (String template : new String[] {"k8s-node.yml", "k8s-control-node.yml", "k8s-control-node-add.yml"}) {
+            String config = renderWithRegistry(template);
+            Assert.assertTrue(template, config.contains("\n  - bash /opt/bin/setup-containerd\n"));
+            Assert.assertFalse(template, config.contains("bash -x"));
+            Assert.assertTrue(template, config.contains("  - path: /opt/bin/setup-containerd\n    permissions: '0700'\n"));
+        }
     }
 }

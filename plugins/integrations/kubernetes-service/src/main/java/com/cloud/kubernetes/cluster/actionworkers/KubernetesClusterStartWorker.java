@@ -839,6 +839,10 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         certificateKey = KubernetesClusterUtil.generateCertificateKey();
     }
 
+    /**
+     * Copies the cluster CA to the control node. kubeadm init starts once both files exist, so
+     * each is renamed into place whole.
+     */
     private boolean copyClusterCaToControlNode(final String ipAddress, final int port, final long timeoutTime) {
         final byte[] caCert;
         final byte[] caKey;
@@ -849,7 +853,6 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
             logger.error("Failed to encode the CA for Kubernetes cluster {}", kubernetesCluster, e);
             return false;
         }
-        // kubeadm init starts once both files exist, so each is renamed into place whole
         String command = "sudo mkdir -p /etc/kubernetes/pki && " +
                 "sudo install -m 0644 -o root -g root ca.crt /etc/kubernetes/pki/ca.crt.tmp && " +
                 "sudo install -m 0600 -o root -g root ca.key /etc/kubernetes/pki/ca.key.tmp && " +
@@ -1050,14 +1053,17 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
 
 
 
+    /**
+     * Starts the cluster. A cluster in Error, whose create failed, is started without taking a state, so that it
+     * stays in Error if the start fails too, rather than going to Alert where it could be marked Running without
+     * being set up.
+     */
     public boolean startStoppedKubernetesCluster(Long domainId, Long accountId) throws CloudRuntimeException {
         init();
         if (logger.isInfoEnabled()) {
             logger.info("Starting Kubernetes cluster: {}", kubernetesCluster);
         }
         final long startTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterStartTimeout.value() * 1000;
-        // a cluster in Error, whose create failed, is started without taking a state, so that it stays in Error if the
-        // start fails too, rather than going to Alert where it could be marked Running without being set up
         transitToOperationState(KubernetesCluster.Event.StartRequested, KubernetesCluster.State.Error);
         startKubernetesClusterVMs(domainId, accountId);
         try {
@@ -1090,6 +1096,12 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         return true;
     }
 
+    /**
+     * Moves a cluster in Alert back to Running when all of its nodes are Ready and its API server, kubeconfig and
+     * dashboard are available. The cluster is left as it is if an operation started on it while the checks ran, for
+     * example a retry of an upgrade: that operation now owns the cluster's state, and completing it here would end that
+     * state early.
+     */
     public boolean reconcileAlertCluster() {
         init();
         final long startTimeoutTime = System.currentTimeMillis() + 3 * 60 * 1000;
@@ -1129,8 +1141,6 @@ public class KubernetesClusterStartWorker extends KubernetesClusterResourceModif
         if (!isKubernetesClusterDashboardServiceRunning(false, startTimeoutTime)) {
             return false;
         }
-        // mark the cluster to be running, unless an operation started on it while the checks above ran: the
-        // operation now owns the cluster's state, and completing it here would end that state early
         if (!stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.RecoveryRequested)) {
             return false;
         }

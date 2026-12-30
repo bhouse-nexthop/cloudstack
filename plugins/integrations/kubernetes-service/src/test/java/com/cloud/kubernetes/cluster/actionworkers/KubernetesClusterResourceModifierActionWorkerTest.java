@@ -24,9 +24,6 @@ import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterDetailsDao;
 import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.kubernetes.version.dao.KubernetesSupportedVersionDao;
-import com.cloud.utils.exception.CloudRuntimeException;
-import com.cloud.utils.db.Transaction;
-import com.cloud.utils.db.TransactionCallback;
 import com.cloud.network.IpAddress;
 import com.cloud.network.Network;
 import com.cloud.network.NetworkModel;
@@ -34,6 +31,9 @@ import com.cloud.network.rules.PortForwardingRuleVO;
 import com.cloud.network.rules.RulesService;
 import com.cloud.network.rules.dao.PortForwardingRulesDao;
 import com.cloud.user.Account;
+import com.cloud.utils.db.Transaction;
+import com.cloud.utils.db.TransactionCallback;
+import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.utils.db.TransactionCallbackWithException;
 import com.cloud.utils.net.Ip;
 import com.cloud.vm.Nic;
@@ -154,60 +154,6 @@ public class KubernetesClusterResourceModifierActionWorkerTest {
         Assert.assertEquals(expectedPrefix, kubernetesClusterResourceModifierActionWorker.getKubernetesClusterNodeNamePrefix());
     }
 
-    @Test
-    public void enterScalingStateTransitionsOnlyOnceForAllStepsOfAnOperation() {
-        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
-        Mockito.when(cluster.getState()).thenReturn(KubernetesCluster.State.Running);
-        Mockito.when(kubernetesClusterMock.getId()).thenReturn(1L);
-        Mockito.when(kubernetesClusterMock.getState()).thenReturn(KubernetesCluster.State.Running);
-        kubernetesClusterResourceModifierActionWorker = new KubernetesClusterResourceModifierActionWorker(kubernetesClusterMock, kubernetesClusterManagerMock);
-        Mockito.when(kubernetesClusterDaoMock.findById(1L)).thenReturn(cluster);
-        Mockito.when(kubernetesClusterDaoMock.updateState(KubernetesCluster.State.Running, KubernetesCluster.Event.ScaleUpRequested,
-                KubernetesCluster.State.Scaling, cluster, null)).thenReturn(true);
-
-        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
-        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleDownRequested);
-
-        Mockito.verify(kubernetesClusterDaoMock, Mockito.times(1)).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
-    }
-
-    @Test(expected = CloudRuntimeException.class)
-    public void enterScalingStateFailsWhenAnotherOperationMovedTheClusterFirst() {
-        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
-        Mockito.when(cluster.getState()).thenReturn(KubernetesCluster.State.Upgrading);
-        Mockito.when(kubernetesClusterMock.getId()).thenReturn(1L);
-        Mockito.when(kubernetesClusterMock.getState()).thenReturn(KubernetesCluster.State.Running);
-        kubernetesClusterResourceModifierActionWorker = new KubernetesClusterResourceModifierActionWorker(kubernetesClusterMock, kubernetesClusterManagerMock);
-        Mockito.when(kubernetesClusterDaoMock.findById(1L)).thenReturn(cluster);
-
-        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
-    }
-
-    private void mockNeverStartedClusterNowIn(KubernetesCluster.State state) {
-        Mockito.when(kubernetesClusterMock.getId()).thenReturn(1L);
-        Mockito.when(kubernetesClusterMock.getState()).thenReturn(KubernetesCluster.State.Created);
-        kubernetesClusterResourceModifierActionWorker = new KubernetesClusterResourceModifierActionWorker(kubernetesClusterMock, kubernetesClusterManagerMock);
-        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
-        Mockito.when(cluster.getState()).thenReturn(state);
-        Mockito.when(kubernetesClusterDaoMock.findById(1L)).thenReturn(cluster);
-    }
-
-    @Test
-    public void enterScalingStateLeavesNeverStartedClusterInItsState() {
-        mockNeverStartedClusterNowIn(KubernetesCluster.State.Created);
-
-        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
-
-        Mockito.verify(kubernetesClusterDaoMock, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
-    }
-
-    @Test(expected = CloudRuntimeException.class)
-    public void enterScalingStateFailsForNeverStartedClusterTakenByAStart() {
-        mockNeverStartedClusterNowIn(KubernetesCluster.State.Starting);
-
-        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
-    }
-
     private KubernetesClusterVO createClusterWithNodeOfferings(long clusterOfferingId, Long controlOfferingId, Long workerOfferingId) {
         KubernetesClusterVO cluster = new KubernetesClusterVO();
         cluster.setServiceOfferingId(clusterOfferingId);
@@ -264,6 +210,60 @@ public class KubernetesClusterResourceModifierActionWorkerTest {
         Assert.assertEquals(Long.valueOf(2L), stored.getServiceOfferingId());
         Mockito.verify(kubernetesClusterDaoMock).persist(forUpdate);
         Mockito.verify(kubernetesClusterDaoMock).update(stored.getId(), stored);
+    }
+
+    @Test
+    public void enterScalingStateTransitionsOnlyOnceForAllStepsOfAnOperation() {
+        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
+        Mockito.when(cluster.getState()).thenReturn(KubernetesCluster.State.Running);
+        Mockito.when(kubernetesClusterMock.getId()).thenReturn(1L);
+        Mockito.when(kubernetesClusterMock.getState()).thenReturn(KubernetesCluster.State.Running);
+        kubernetesClusterResourceModifierActionWorker = new KubernetesClusterResourceModifierActionWorker(kubernetesClusterMock, kubernetesClusterManagerMock);
+        Mockito.when(kubernetesClusterDaoMock.findById(1L)).thenReturn(cluster);
+        Mockito.when(kubernetesClusterDaoMock.updateState(KubernetesCluster.State.Running, KubernetesCluster.Event.ScaleUpRequested,
+                KubernetesCluster.State.Scaling, cluster, null)).thenReturn(true);
+
+        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
+        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleDownRequested);
+
+        Mockito.verify(kubernetesClusterDaoMock, Mockito.times(1)).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test(expected = CloudRuntimeException.class)
+    public void enterScalingStateFailsWhenAnotherOperationMovedTheClusterFirst() {
+        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
+        Mockito.when(cluster.getState()).thenReturn(KubernetesCluster.State.Upgrading);
+        Mockito.when(kubernetesClusterMock.getId()).thenReturn(1L);
+        Mockito.when(kubernetesClusterMock.getState()).thenReturn(KubernetesCluster.State.Running);
+        kubernetesClusterResourceModifierActionWorker = new KubernetesClusterResourceModifierActionWorker(kubernetesClusterMock, kubernetesClusterManagerMock);
+        Mockito.when(kubernetesClusterDaoMock.findById(1L)).thenReturn(cluster);
+
+        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
+    }
+
+    private void mockNeverStartedClusterNowIn(KubernetesCluster.State state) {
+        Mockito.when(kubernetesClusterMock.getId()).thenReturn(1L);
+        Mockito.when(kubernetesClusterMock.getState()).thenReturn(KubernetesCluster.State.Created);
+        kubernetesClusterResourceModifierActionWorker = new KubernetesClusterResourceModifierActionWorker(kubernetesClusterMock, kubernetesClusterManagerMock);
+        KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
+        Mockito.when(cluster.getState()).thenReturn(state);
+        Mockito.when(kubernetesClusterDaoMock.findById(1L)).thenReturn(cluster);
+    }
+
+    @Test
+    public void enterScalingStateLeavesNeverStartedClusterInItsState() {
+        mockNeverStartedClusterNowIn(KubernetesCluster.State.Created);
+
+        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
+
+        Mockito.verify(kubernetesClusterDaoMock, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test(expected = CloudRuntimeException.class)
+    public void enterScalingStateFailsForNeverStartedClusterTakenByAStart() {
+        mockNeverStartedClusterNowIn(KubernetesCluster.State.Starting);
+
+        kubernetesClusterResourceModifierActionWorker.enterScalingState(KubernetesCluster.Event.ScaleUpRequested);
     }
 
     @Test

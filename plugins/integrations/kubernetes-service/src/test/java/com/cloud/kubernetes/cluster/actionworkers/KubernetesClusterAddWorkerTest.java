@@ -281,9 +281,11 @@ public class KubernetesClusterAddWorkerTest {
         return ipRule(id, FirewallRule.Purpose.PortForwarding, port, port, cidrs);
     }
 
+    /**
+     * An SSH rule to a VM being added, the user's or one left by a failed add-node: the new node takes the next port.
+     */
     @Test
     public void freePortStepsPastSshRuleOfRequestedVm() {
-        // an SSH rule to a VM being added, the user's or left by a failed add-node: the new node takes the next port
         mockPositionalNodes(2);
         mockIpRules(sshRule(1L, VM_ID, SSH_PORT), ipRule(2L, FirewallRule.Purpose.Firewall, SSH_PORT, SSH_PORT, "0.0.0.0/0"));
 
@@ -338,9 +340,12 @@ public class KubernetesClusterAddWorkerTest {
         Mockito.verify(firewallRulesDao).loadDestinationCidrs(nodeRange);
     }
 
+    /**
+     * The control node and two workers are on START to START+2, added nodes on START+3 and START+5; the node on
+     * START+4 was removed.
+     */
     @Test
     public void freePortFillsGapLeftByRemovedNode() {
-        // control + 2 workers on START..START+2, added nodes on START+3 and START+5, START+4 was removed
         mockRules(pf(START + 5), pf(START + 3), pf(START + 1), pf(START), pf(START + 2),
                 firewall(START + 5, START + 5), firewall(START + 3, START + 3), firewall(START, START + 2));
         Assert.assertEquals(Integer.valueOf(START + 4), freePort());

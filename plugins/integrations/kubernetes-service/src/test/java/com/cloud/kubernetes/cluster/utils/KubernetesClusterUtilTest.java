@@ -17,15 +17,14 @@
 package com.cloud.kubernetes.cluster.utils;
 
 import java.io.File;
-
-import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
-import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import java.security.KeyFactory;
 import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 
 import com.cloud.kubernetes.cluster.KubernetesClusterVO;
+import com.cloud.kubernetes.cluster.KubernetesClusterVmMapVO;
+import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.utils.Pair;
 import com.cloud.utils.ssh.SshHelper;
 import org.junit.Assert;
@@ -122,7 +121,7 @@ public class KubernetesClusterUtilTest {
     }
 
     @Test
-    public void testClusterNodeVersionMatchesRecordsVersion() {
+    public void testClusterNodeVersionMatchesRecordsVersionNotCommandOutput() {
         KubernetesClusterVmMapDao vmMapDao = Mockito.mock(KubernetesClusterVmMapDao.class);
         KubernetesClusterVmMapVO vmMapVO = new KubernetesClusterVmMapVO(1L, 2L, false);
         vmMapVO.setNodeVersion("1.24.0");
@@ -135,7 +134,6 @@ public class KubernetesClusterUtilTest {
             Assert.assertTrue(KubernetesClusterUtil.clusterNodeVersionMatches("1.25.1", "10.1.1.1", 2222, "cloud",
                     new File("id_rsa"), "node-1", System.currentTimeMillis() + 60000, 1, 2L, vmMapDao));
         }
-        // in the same form as for a new node, not the kubectl output
         Assert.assertEquals("1.25.1", vmMapVO.getNodeVersion());
         Mockito.verify(vmMapDao).update(vmMapVO.getId(), vmMapVO);
     }

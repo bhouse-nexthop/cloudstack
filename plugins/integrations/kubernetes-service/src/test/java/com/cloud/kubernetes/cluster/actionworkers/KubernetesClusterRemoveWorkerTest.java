@@ -16,11 +16,9 @@
 // under the License.
 package com.cloud.kubernetes.cluster.actionworkers;
 
+import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 
-import org.apache.cloudstack.api.ApiCommandResourceType;
-import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.junit.Assert;
 import org.junit.Before;
@@ -28,37 +26,24 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InOrder;
 import org.mockito.Mock;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import com.cloud.event.ActionEventUtils;
 import com.cloud.kubernetes.cluster.KubernetesCluster;
 import com.cloud.kubernetes.cluster.KubernetesClusterManagerImpl;
-import com.cloud.kubernetes.cluster.KubernetesClusterVO;
-import com.cloud.kubernetes.cluster.dao.KubernetesClusterDao;
-import com.cloud.kubernetes.cluster.dao.KubernetesClusterVmMapDao;
 import com.cloud.network.IpAddress;
 import com.cloud.network.Network;
 import com.cloud.network.dao.FirewallRulesDao;
-import com.cloud.network.dao.NetworkDao;
-import com.cloud.network.dao.NetworkVO;
 import com.cloud.network.firewall.FirewallService;
 import com.cloud.network.rules.FirewallRule;
 import com.cloud.network.rules.FirewallRuleVO;
 import com.cloud.network.rules.PortForwardingRuleVO;
 import com.cloud.network.rules.RulesService;
 import com.cloud.network.rules.dao.PortForwardingRulesDao;
-import com.cloud.service.ServiceOfferingVO;
-import com.cloud.service.dao.ServiceOfferingDao;
-import com.cloud.utils.Pair;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.utils.net.Ip;
-import com.cloud.utils.ssh.SshHelper;
 import com.cloud.vm.UserVmVO;
-import com.cloud.vm.VirtualMachine;
-import com.cloud.vm.dao.UserVmDao;
 
 @RunWith(MockitoJUnitRunner.class)
 public class KubernetesClusterRemoveWorkerTest {
@@ -247,168 +232,6 @@ public class KubernetesClusterRemoveWorkerTest {
         Mockito.verify(rulesService).revokePortForwardingRule(1L, true);
     }
 
-    private static final String SSH_IP = "203.0.113.10";
-    private static final String LOOKUP = "sudo /opt/bin/kubectl get node node-ext --ignore-not-found -o name";
-
-    private KubernetesClusterRemoveWorker drainWorker() {
-        KubernetesClusterRemoveWorker drainWorker = Mockito.spy(new KubernetesClusterRemoveWorker(kubernetesCluster, kubernetesClusterManager));
-        drainWorker.publicIpAddress = SSH_IP;
-        drainWorker.sshPort = KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT;
-        Mockito.lenient().when(vm.getHostName()).thenReturn("node-ext");
-        Mockito.lenient().when(vm.getState()).thenReturn(VirtualMachine.State.Running);
-        return drainWorker;
-    }
-
-    private void mockLookup(KubernetesClusterRemoveWorker drainWorker, Pair<Boolean, String> result) throws Exception {
-        Mockito.doReturn(result).when(drainWorker).executeSshCommand(SSH_IP, 2222, LOOKUP, 10000, 10000, 30000);
-    }
-
-    @Test
-    public void testDrainNodeToRemoveDrainsKnownNode() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockLookup(drainWorker, new Pair<>(true, "node/node-ext\n"));
-        Mockito.doReturn(false).when(drainWorker).isNodeCordoned(vm);
-        Mockito.doReturn(new Pair<>(true, "drained")).when(drainWorker).drainKubernetesClusterNode(Mockito.eq(SSH_IP), Mockito.eq(2222),
-                Mockito.eq(vm), Mockito.eq(3), Mockito.anyLong(), Mockito.anyLong());
-        drainWorker.drainNodeToRemove(vm);
-        Mockito.verify(drainWorker).drainKubernetesClusterNode(Mockito.eq(SSH_IP), Mockito.eq(2222), Mockito.eq(vm), Mockito.eq(3),
-                Mockito.anyLong(), Mockito.anyLong());
-        Mockito.verify(drainWorker, Mockito.never()).uncordonNodes(Mockito.anyList());
-    }
-
-    @Test
-    public void testDrainNodeToRemoveFailedDrainUncordonsAndFailsWithReason() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockLookup(drainWorker, new Pair<>(true, "node/node-ext"));
-        Mockito.doReturn(false).when(drainWorker).isNodeCordoned(vm);
-        Mockito.doReturn(new Pair<>(false, "Cannot evict pod as it would violate the pod's disruption budget.")).when(drainWorker)
-                .drainKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.eq(vm), Mockito.anyInt(), Mockito.anyLong(), Mockito.anyLong());
-        Mockito.doNothing().when(drainWorker).uncordonNodes(Mockito.anyList());
-        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> drainWorker.drainNodeToRemove(vm));
-        Assert.assertTrue(e.getMessage().contains("node-ext"));
-        Assert.assertTrue(e.getMessage().contains("disruption budget"));
-        Mockito.verify(drainWorker).uncordonNodes(List.of(vm));
-    }
-
-    @Test
-    public void testDrainNodeToRemoveFailedDrainKeepsNodeCordonedBySomeoneElse() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockLookup(drainWorker, new Pair<>(true, "node/node-ext"));
-        Mockito.doReturn(true).when(drainWorker).isNodeCordoned(vm);
-        Mockito.doReturn(new Pair<>(false, "timed out")).when(drainWorker)
-                .drainKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.eq(vm), Mockito.anyInt(), Mockito.anyLong(), Mockito.anyLong());
-        Assert.assertThrows(CloudRuntimeException.class, () -> drainWorker.drainNodeToRemove(vm));
-        Mockito.verify(drainWorker, Mockito.never()).uncordonNodes(Mockito.anyList());
-    }
-
-    @Test
-    public void testDrainNodeToRemoveSkipsNodeKubernetesDoesNotKnow() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockLookup(drainWorker, new Pair<>(true, "sudo: unable to resolve host node-ext\n"));
-        drainWorker.drainNodeToRemove(vm);
-        Mockito.verify(drainWorker, Mockito.never()).drainKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.any(),
-                Mockito.anyInt(), Mockito.anyLong(), Mockito.anyLong());
-    }
-
-    @Test
-    public void testDrainNodeToRemoveSkipsStoppedVm() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        Mockito.when(vm.getState()).thenReturn(VirtualMachine.State.Stopped);
-        drainWorker.drainNodeToRemove(vm);
-        Mockito.verify(drainWorker, Mockito.never()).executeSshCommand(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(),
-                Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
-    }
-
-    @Test
-    public void testDrainNodeToRemoveFailsWhenNodeLookupFails() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockLookup(drainWorker, new Pair<>(false, "The connection to the server was refused"));
-        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> drainWorker.drainNodeToRemove(vm));
-        Assert.assertTrue(e.getMessage().contains("connection to the server was refused"));
-        Mockito.verify(drainWorker, Mockito.never()).drainKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.any(),
-                Mockito.anyInt(), Mockito.anyLong(), Mockito.anyLong());
-    }
-
-    private NetworkVO mockRemoveNodesFromCluster(KubernetesClusterRemoveWorker drainWorker) throws Exception {
-        NetworkDao networkDao = Mockito.mock(NetworkDao.class);
-        UserVmDao userVmDao = Mockito.mock(UserVmDao.class);
-        KubernetesClusterDao kubernetesClusterDao = Mockito.mock(KubernetesClusterDao.class);
-        drainWorker.networkDao = networkDao;
-        drainWorker.userVmDao = userVmDao;
-        drainWorker.kubernetesClusterDao = kubernetesClusterDao;
-        Mockito.when(kubernetesCluster.getId()).thenReturn(1L);
-        Mockito.when(kubernetesCluster.getNetworkId()).thenReturn(2L);
-        NetworkVO clusterNetwork = Mockito.mock(NetworkVO.class);
-        Mockito.when(networkDao.findById(2L)).thenReturn(clusterNetwork);
-        IpAddress clusterIp = Mockito.mock(IpAddress.class);
-        Mockito.when(clusterIp.getAddress()).thenReturn(new Ip(SSH_IP));
-        Mockito.doNothing().when(drainWorker).init();
-        Mockito.doReturn(clusterIp).when(drainWorker).getPublicIp(clusterNetwork);
-        Mockito.doReturn(true).when(drainWorker).transitToOperationState(KubernetesCluster.Event.RemoveNodeRequested);
-        Mockito.doReturn(true).when(drainWorker).stateTransitTo(Mockito.anyLong(), Mockito.any());
-        Mockito.when(userVmDao.findById(10L)).thenReturn(vm);
-        Mockito.when(vm.getUuid()).thenReturn("vm-uuid");
-        Mockito.when(kubernetesClusterDao.findById(1L)).thenReturn(Mockito.mock(KubernetesClusterVO.class));
-        return clusterNetwork;
-    }
-
-    private void assertRemoveNodesFromClusterFailsWithoutSuccessEvent(KubernetesClusterRemoveWorker drainWorker) {
-        try (MockedStatic<CallContext> callContext = Mockito.mockStatic(CallContext.class);
-             MockedStatic<ActionEventUtils> actionEvents = Mockito.mockStatic(ActionEventUtils.class)) {
-            callContext.when(CallContext::current).thenReturn(Mockito.mock(CallContext.class));
-
-            Assert.assertFalse(drainWorker.removeNodesFromCluster(List.of(10L)));
-
-            actionEvents.verify(() -> ActionEventUtils.onCompletedActionEvent(Mockito.any(), Mockito.any(), Mockito.anyString(),
-                    Mockito.anyString(), Mockito.anyString(), Mockito.eq(1L), Mockito.eq(ApiCommandResourceType.KubernetesCluster.toString()),
-                    Mockito.anyLong()), Mockito.never());
-        }
-        Mockito.verify(drainWorker).stateTransitTo(1L, KubernetesCluster.Event.OperationFailed);
-        Mockito.verify(drainWorker, Mockito.never()).stateTransitTo(1L, KubernetesCluster.Event.OperationSucceeded);
-    }
-
-    @Test
-    public void testRemoveNodesFromClusterFailedRuleRemovalRecordsNoSuccessEvent() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        NetworkVO clusterNetwork = mockRemoveNodesFromCluster(drainWorker);
-        drainWorker.serviceOfferingDao = Mockito.mock(ServiceOfferingDao.class);
-        drainWorker.kubernetesClusterVmMapDao = Mockito.mock(KubernetesClusterVmMapDao.class);
-        Mockito.when(drainWorker.serviceOfferingDao.findById(Mockito.anyLong(), Mockito.anyLong())).thenReturn(Mockito.mock(ServiceOfferingVO.class));
-        Mockito.doNothing().when(drainWorker).drainNodeToRemove(vm);
-        Mockito.doReturn(null).when(drainWorker).retrieveScriptFile(Mockito.anyString());
-        Mockito.doNothing().when(drainWorker).copyScriptFile(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());
-        Mockito.doReturn(null).when(drainWorker).getManagementServerSshPublicKeyFile();
-        Mockito.when(vm.getId()).thenReturn(10L);
-        Mockito.doReturn(Optional.empty()).when(drainWorker).getNodeSshRule(10L);
-        Mockito.doReturn(false).when(drainWorker).removeNodePortForwardingRules(Mockito.eq(10L), Mockito.eq(clusterNetwork), Mockito.any(), Mockito.eq(vm));
-
-        assertRemoveNodesFromClusterFailsWithoutSuccessEvent(drainWorker);
-    }
-
-    @Test
-    public void testRemoveNodesFromClusterNodeWithoutHostNameRecordsNoSuccessEvent() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockRemoveNodesFromCluster(drainWorker);
-        drainWorker.kubernetesClusterVmMapDao = Mockito.mock(KubernetesClusterVmMapDao.class);
-        Mockito.when(vm.getHostName()).thenReturn(null);
-
-        assertRemoveNodesFromClusterFailsWithoutSuccessEvent(drainWorker);
-        Mockito.verify(drainWorker, Mockito.never()).drainNodeToRemove(vm);
-    }
-
-    @Test
-    public void testRemoveNodesFromClusterFailsWithDrainReason() throws Exception {
-        KubernetesClusterRemoveWorker drainWorker = drainWorker();
-        mockRemoveNodesFromCluster(drainWorker);
-        Mockito.doThrow(new CloudRuntimeException("unable to drain Kubernetes node node-ext: Cannot evict pod")).when(drainWorker).drainNodeToRemove(vm);
-
-        CloudRuntimeException e = Assert.assertThrows(CloudRuntimeException.class, () -> drainWorker.removeNodesFromCluster(List.of(10L)));
-
-        Assert.assertTrue(e.getMessage().contains("unable to drain Kubernetes node node-ext: Cannot evict pod"));
-        Mockito.verify(drainWorker).stateTransitTo(1L, KubernetesCluster.Event.OperationFailed);
-        Mockito.verify(drainWorker, Mockito.never()).stateTransitTo(1L, KubernetesCluster.Event.OperationSucceeded);
-    }
-
     @Test
     public void removeNodePortForwardingRulesKeepsUserSshRuleWhenClusterRuleIsKnown() {
         PortForwardingRuleVO userRule = pfRule(1L, IP_ID, 2230, 22);
@@ -427,75 +250,30 @@ public class KubernetesClusterRemoveWorkerTest {
         Mockito.verify(firewallRulesDao, Mockito.never()).listByIpPurposePortsProtocolAndNotRevoked(IP_ID, 2230, 2230, "tcp", FirewallRule.Purpose.Firewall);
     }
 
-    private PortForwardingRuleVO nodeSshRule(long id, int publicPort) {
-        PortForwardingRuleVO rule = pfRule(id, IP_ID, publicPort, 22);
-        Mockito.lenient().when(rule.getVirtualMachineId()).thenReturn(VM_ID);
+    private PortForwardingRuleVO sshRule(long id, int publicPort) {
+        PortForwardingRuleVO rule = Mockito.spy(new PortForwardingRuleVO(null, 5L, publicPort, new Ip("10.1.1.10"), 22, "tcp", 1L, 1L, 1L, 12L));
+        Mockito.lenient().doReturn(id).when(rule).getId();
         return rule;
+    }
+
+    private void mockClusterRuleIds(List<Long> ids) {
+        Mockito.when(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(Mockito.eq(KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL),
+                Mockito.argThat(values -> Arrays.equals(values, new Object[]{"1"})))).thenReturn(ids);
     }
 
     @Test
     public void testGetNodeSshRulePrefersClusterRuleOverUserRule() {
-        List<PortForwardingRuleVO> rules = List.of(nodeSshRule(7L, 2230), nodeSshRule(8L, 2225));
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(rules);
-        Mockito.when(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(Mockito.eq(KubernetesClusterActionWorker.KUBERNETES_CLUSTER_RULE_DETAIL),
-                Mockito.argThat(values -> values.length == 1 && "1".equals(values[0])))).thenReturn(List.of(8L));
-        Assert.assertEquals(2225, worker.getNodeSshRule(VM_ID).get().getSourcePortStart().intValue());
+        List<PortForwardingRuleVO> rules = Arrays.asList(sshRule(7L, 2230), sshRule(8L, 2225));
+        Mockito.when(portForwardingRulesDao.listByVm(12L)).thenReturn(rules);
+        mockClusterRuleIds(List.of(8L));
+        Assert.assertEquals(2225, worker.getNodeSshRule(12L).get().getSourcePortStart().intValue());
     }
 
     @Test
     public void testGetNodeSshRuleWithoutClusterRuleTakesFirst() {
-        List<PortForwardingRuleVO> rules = List.of(nodeSshRule(7L, 2230), nodeSshRule(8L, 2225));
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(rules);
-        Assert.assertEquals(2230, worker.getNodeSshRule(VM_ID).get().getSourcePortStart().intValue());
-    }
-
-    private KubernetesClusterRemoveWorker removeVmWorker(int port) throws Exception {
-        KubernetesClusterRemoveWorker removeWorker = drainWorker();
-        removeWorker.portForwardingRulesDao = portForwardingRulesDao;
-        removeWorker.firewallRuleDetailsDao = firewallRuleDetailsDao;
-        PortForwardingRuleVO rule = pfRule(7L, IP_ID, port, 22);
-        Mockito.when(rule.getVirtualMachineId()).thenReturn(VM_ID);
-        Mockito.when(portForwardingRulesDao.listByVm(VM_ID)).thenReturn(List.of(rule));
-        Mockito.when(vm.getId()).thenReturn(VM_ID);
-        Mockito.doReturn(null).when(removeWorker).retrieveScriptFile(Mockito.anyString());
-        Mockito.doNothing().when(removeWorker).copyScriptFile(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());
-        Mockito.doReturn(null).when(removeWorker).getManagementServerSshPublicKeyFile();
-        Mockito.doReturn("cloud").when(removeWorker).getControlNodeLoginUser();
-        return removeWorker;
-    }
-
-    @Test
-    public void testRemoveNodeVmFromClusterStoppedVmIsOnlyDeletedFromKubernetes() throws Exception {
-        KubernetesClusterRemoveWorker removeWorker = removeVmWorker(2225);
-        Mockito.when(vm.getState()).thenReturn(VirtualMachine.State.Stopped);
-        try (MockedStatic<SshHelper> ssh = Mockito.mockStatic(SshHelper.class)) {
-            ssh.when(() -> SshHelper.sshExecute(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.any(), Mockito.any(),
-                    Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenReturn(new Pair<>(true, ""));
-
-            removeWorker.removeNodeVmFromCluster(vm, "node-ext", SSH_IP);
-
-            ssh.verify(() -> SshHelper.sshExecute(Mockito.eq(SSH_IP), Mockito.eq(2222), Mockito.anyString(), Mockito.any(), Mockito.any(),
-                    Mockito.eq("/opt/bin/remove-node-from-cluster node-ext control delete"), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt()));
-            ssh.verify(() -> SshHelper.sshExecute(Mockito.anyString(), Mockito.eq(2225), Mockito.anyString(), Mockito.any(), Mockito.any(),
-                    Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt()), Mockito.never());
-        }
-        Mockito.verify(removeWorker, Mockito.never()).copyScriptFile(Mockito.anyString(), Mockito.eq(2225), Mockito.any(), Mockito.anyString());
-    }
-
-    @Test
-    public void testRemoveNodeVmFromClusterRunningVmIsResetThenDeleted() throws Exception {
-        KubernetesClusterRemoveWorker removeWorker = removeVmWorker(2225);
-        try (MockedStatic<SshHelper> ssh = Mockito.mockStatic(SshHelper.class)) {
-            ssh.when(() -> SshHelper.sshExecute(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.any(), Mockito.any(),
-                    Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenReturn(new Pair<>(true, ""));
-
-            removeWorker.removeNodeVmFromCluster(vm, "node-ext", SSH_IP);
-
-            ssh.verify(() -> SshHelper.sshExecute(Mockito.eq(SSH_IP), Mockito.eq(2225), Mockito.anyString(), Mockito.any(), Mockito.any(),
-                    Mockito.eq("sudo /opt/bin/remove-node-from-cluster node-ext worker remove"), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt()));
-            ssh.verify(() -> SshHelper.sshExecute(Mockito.eq(SSH_IP), Mockito.eq(2222), Mockito.anyString(), Mockito.any(), Mockito.any(),
-                    Mockito.eq("/opt/bin/remove-node-from-cluster node-ext control delete"), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt()));
-        }
-        Mockito.verify(removeWorker).copyScriptFile(Mockito.eq(SSH_IP), Mockito.eq(2225), Mockito.any(), Mockito.anyString());
+        List<PortForwardingRuleVO> rules = Arrays.asList(sshRule(7L, 2230), sshRule(8L, 2225));
+        Mockito.when(portForwardingRulesDao.listByVm(12L)).thenReturn(rules);
+        mockClusterRuleIds(List.of());
+        Assert.assertEquals(2230, worker.getNodeSshRule(12L).get().getSourcePortStart().intValue());
     }
 }

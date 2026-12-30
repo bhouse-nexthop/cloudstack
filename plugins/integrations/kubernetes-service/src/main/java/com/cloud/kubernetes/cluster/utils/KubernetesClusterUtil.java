@@ -26,10 +26,10 @@ import java.net.Socket;
 import java.net.URL;
 import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.util.List;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.List;
 import java.util.stream.Collectors;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -435,6 +435,10 @@ public class KubernetesClusterUtil {
         return commonOfferingId;
     }
 
+    /**
+     * Waits for the node to report {@code version}, then records {@code version} as the node's version, in the form a
+     * new node gets. The command output ends with a newline and may hold more than the version.
+     */
     public static boolean clusterNodeVersionMatches(final String version,
                                                     final String ipAddress, final int port,
                                                     final String user, final File sshKeyFile,
@@ -454,8 +458,6 @@ public class KubernetesClusterUtil {
                 Pair<Boolean, String> clusterVersionMatchesAndValue = clusterNodeVersionMatches(result, version);
                 if (Boolean.TRUE.equals(clusterVersionMatchesAndValue.first())) {
                     KubernetesClusterVmMapVO vmMapVO = vmMapDao.getClusterMapFromVmId(vmId);
-                    // Record the version in the form a new node gets, not the command output, which ends with a
-                    // newline and may hold more than the version
                     LOGGER.debug(String.format("Updating node %s Kubernetes version to %s", hostName, version));
                     vmMapVO.setNodeVersion(version);
                     vmMapDao.update(vmMapVO.getId(), vmMapVO);
