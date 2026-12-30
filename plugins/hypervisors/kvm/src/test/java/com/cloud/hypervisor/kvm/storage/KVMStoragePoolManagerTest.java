@@ -154,14 +154,14 @@ public class KVMStoragePoolManagerTest {
         verify(manager, times(100)).sleepBeforeRetry(anyLong());
     }
 
+    /**
+     * A teardown of a pool holds that pool's lock, and can sit in an umount for as long as the storage takes to
+     * answer. A create of the same pool has to wait for it, but must do so without holding the manager wide lock, or
+     * the creates of every other pool on the host wait behind the umount too. The test holds the pool's lock in place
+     * of the teardown.
+     */
     @Test(timeout = 60000)
     public void testCreateWaitingForPoolLockDoesNotHoldManagerLock() throws Exception {
-        /*
-         * A teardown of a pool holds that pool's lock, and can sit in an umount for as long as the
-         * storage takes to answer. A create of the same pool has to wait for it, but must do so
-         * without holding the manager wide lock, or the creates of every other pool on the host wait
-         * behind the umount too.
-         */
         final KVMStoragePoolManager manager = Mockito.mock(KVMStoragePoolManager.class, Mockito.CALLS_REAL_METHODS);
         final KVMStoragePool pool = Mockito.mock(KVMStoragePool.class);
         final String uuid = String.valueOf(UUID.randomUUID());
@@ -170,7 +170,6 @@ public class KVMStoragePoolManagerTest {
         final AtomicReference<KVMStoragePool> created = new AtomicReference<>();
         final Thread create;
         synchronized (KVMStoragePoolLocks.get(uuid)) {
-            // the teardown in progress
             create = new Thread(() -> created.set(manager.createStoragePool(uuid, "127.0.0.1", 0, "/export/primary",
                     null, StoragePoolType.NetworkFilesystem)));
             create.start();
