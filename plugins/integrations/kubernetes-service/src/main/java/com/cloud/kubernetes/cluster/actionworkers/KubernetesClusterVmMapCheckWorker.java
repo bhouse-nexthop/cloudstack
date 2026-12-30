@@ -67,6 +67,8 @@ public class KubernetesClusterVmMapCheckWorker extends KubernetesClusterResource
     /**
      * Lists the nodes of the cluster with kubectl on its control node, over SSH as the other operations do.
      *
+     * When kubectl succeeds, no node listed means the cluster has none.
+     *
      * @return the lower case names of the nodes, or null if they could not be listed
      */
     public List<String> listKubernetesNodeNames() {
@@ -82,7 +84,6 @@ public class KubernetesClusterVmMapCheckWorker extends KubernetesClusterResource
                 logger.debug("Failed to list the nodes of Kubernetes cluster {}: {}", kubernetesCluster, result.second());
                 return null;
             }
-            // kubectl succeeded, so no node listed means the cluster has none
             return parseNodeNames(result.second());
         } catch (Exception e) {
             logger.debug("Failed to list the nodes of Kubernetes cluster {}", kubernetesCluster, e);
@@ -90,11 +91,14 @@ public class KubernetesClusterVmMapCheckWorker extends KubernetesClusterResource
         }
     }
 
+    /**
+     * Falls back to the default user, as the VM of the first map entry may itself be gone, which is what the check is
+     * looking for.
+     */
     private String getLoginUser() {
         try {
             return getControlNodeLoginUser();
         } catch (CloudRuntimeException e) {
-            // the VM of the first map entry may itself be gone, which is what the check is looking for
             return CLUSTER_NODE_VM_USER;
         }
     }
