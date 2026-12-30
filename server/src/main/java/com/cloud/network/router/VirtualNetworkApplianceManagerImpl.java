@@ -3563,12 +3563,17 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
         return false;
     }
 
+    /**
+     * Sends the aggregation command to each router. A failed Finish goes on to the other routers: a router that got
+     * Start but no Finish keeps queueing, and answering, commands it never applies. A failed Start stops at the first
+     * failure and finishes the routers it started.
+     */
     protected boolean aggregationExecution(final AggregationControlCommand.Action action, final Network network, final List<DomainRouterVO> routers)
             throws ResourceUnavailableException {
 
         int errors = 0;
         boolean result = true;
-        ResourceUnavailableException sendError = null;
+        final List<ResourceUnavailableException> sendErrors = new ArrayList<>();
         final List<DomainRouterVO> started = new ArrayList<>();
 
         for (final DomainRouterVO router : routers) {
@@ -3584,39 +3589,16 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
             }
 
             final AggregationControlCommand cmd = new AggregationControlCommand(action, router.getInstanceName(), routerControlIp, routerIpInNetwork);
-            final Commands cmds = new Commands(cmd);
-            // After a failed Finish, go on to the other routers: a router that got Start but no Finish keeps queueing, and answering, commands it never applies
-            try {
-                if (_nwHelper.sendCommandsToRouter(router, cmds)) {
-                    started.add(router);
-                } else {
-                    logger.warn("Command aggregation {} failed on router {}", action, router);
-                    result = false;
-                }
-            } catch (ResourceUnavailableException e) {
-                logger.warn("Command aggregation {} failed on router {}", action, router, e);
-                if (sendError == null) {
-                    sendError = e;
-                }
+            if (!sendAggregationCommand(router, new Commands(cmd), action, started, sendErrors)) {
                 result = false;
-                // A Start that timed out may still have reached the agent
-                if (e.getCause() instanceof OperationTimedoutException) {
-                    started.add(router);
-                }
             }
             if (!result && action == Action.Start) {
                 break;
             }
         }
+        ResourceUnavailableException sendError = sendErrors.isEmpty() ? null : sendErrors.get(0);
         if (!result && action == Action.Start) {
-            // The caller sends no Finish after a failed Start. Commands sent to a started router since were answered without being applied.
-            if (!started.isEmpty()) {
-                try {
-                    aggregationExecution(Action.Finish, network, started);
-                } catch (ResourceUnavailableException e) {
-                    logger.warn("Command aggregation Finish after a failed Start failed on the routers of {}", network, e);
-                }
-            }
+            finishRoutersStartedByFailedStart(network, started);
             if (sendError == null) {
                 sendError = new ResourceUnavailableException("Unable to start command aggregation on the routers of " + network, DataCenter.class, network.getDataCenterId());
             }
@@ -3629,6 +3611,46 @@ Configurable, StateListener<VirtualMachine.State, VirtualMachine.Event, VirtualM
             return false;
         }
         return result;
+    }
+
+    /**
+     * Sends the aggregation command to one router. The router is added to {@code started} when it may have got the
+     * command: a Start that timed out may still have reached the agent. A send that throws adds its exception to
+     * {@code sendErrors}.
+     *
+     * @return whether the command was sent and succeeded
+     */
+    private boolean sendAggregationCommand(final DomainRouterVO router, final Commands cmds, final AggregationControlCommand.Action action,
+            final List<DomainRouterVO> started, final List<ResourceUnavailableException> sendErrors) {
+        try {
+            if (_nwHelper.sendCommandsToRouter(router, cmds)) {
+                started.add(router);
+                return true;
+            }
+            logger.warn("Command aggregation {} failed on router {}", action, router);
+        } catch (ResourceUnavailableException e) {
+            logger.warn("Command aggregation {} failed on router {}", action, router, e);
+            sendErrors.add(e);
+            if (e.getCause() instanceof OperationTimedoutException) {
+                started.add(router);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Sends Finish to the routers a failed Start started. The caller sends no Finish after a failed Start, and the
+     * commands sent to a started router since were answered without being applied.
+     */
+    private void finishRoutersStartedByFailedStart(final Network network, final List<DomainRouterVO> started) {
+        if (started.isEmpty()) {
+            return;
+        }
+        try {
+            aggregationExecution(Action.Finish, network, started);
+        } catch (ResourceUnavailableException e) {
+            logger.warn("Command aggregation Finish after a failed Start failed on the routers of {}", network, e);
+        }
     }
 
     @Override
