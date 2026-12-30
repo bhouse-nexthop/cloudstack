@@ -152,12 +152,14 @@ public class KubernetesClusterActionWorkerSecretTest {
         }
     }
 
+    /**
+     * An older script exits successfully without replacing an existing secret.
+     */
     @Test
     public void testStoreCloudStackSecretCountsSecretNotStoredWhenScriptDoesNotReportIt() {
         mockAccount(Account.Type.NORMAL);
         mockControlNode(Mockito.mock(File.class));
         try (MockedStatic<SshHelper> sshHelper = Mockito.mockStatic(SshHelper.class)) {
-            // An older script exits successfully without replacing an existing secret
             mockSecretScript(sshHelper, true, "secret/cloudstack-secret\n");
 
             Assert.assertNull(actionWorker.storeCloudStackSecret(KEYS, true));
@@ -177,6 +179,22 @@ public class KubernetesClusterActionWorkerSecretTest {
             Assert.assertNull(actionWorker.storeCloudStackSecret(KEYS, false));
 
             Assert.assertTrue(command.getValue().matches("rm -f ~/cloud-config-[0-9a-f-]{36}"));
+        }
+    }
+
+    @Test
+    public void testStoreCloudStackSecretRemovesKeysFileWhenCopyFails() {
+        mockAccount(Account.Type.NORMAL);
+        mockControlNode(Mockito.mock(File.class));
+        try (MockedStatic<SshHelper> sshHelper = Mockito.mockStatic(SshHelper.class)) {
+            ArgumentCaptor<String> file = ArgumentCaptor.forClass(String.class);
+            sshHelper.when(() -> SshHelper.scpTo(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.any(), Mockito.isNull(),
+                    Mockito.anyString(), Mockito.any(byte[].class), file.capture(), Mockito.anyString())).thenThrow(new RuntimeException("Connection reset"));
+            ArgumentCaptor<String> command = mockSecretScript(sshHelper, true, "");
+
+            Assert.assertNull(actionWorker.storeCloudStackSecret(KEYS, false));
+
+            Assert.assertEquals(String.format("rm -f ~/%s", file.getValue()), command.getValue());
         }
     }
 

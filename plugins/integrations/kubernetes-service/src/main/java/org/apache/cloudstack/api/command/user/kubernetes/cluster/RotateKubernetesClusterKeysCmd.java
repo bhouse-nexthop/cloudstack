@@ -82,7 +82,7 @@ public class RotateKubernetesClusterKeysCmd extends BaseAsyncCmd {
         return getId();
     }
 
-    // Rotations of one cluster run one at a time, so the key pair recorded is the one in its secret
+    /** Rotations of one cluster run one at a time, so the key pair recorded is the one in its secret. */
     @Override
     public String getSyncObjType() {
         return "kubernetescluster";
