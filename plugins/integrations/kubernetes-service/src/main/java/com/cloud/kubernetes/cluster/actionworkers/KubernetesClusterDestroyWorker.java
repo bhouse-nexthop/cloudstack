@@ -301,6 +301,16 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
         kubernetesClusterDetailsDao.removeDetail(kubernetesCluster.getId(), ApiConstants.PUBLIC_IP_ID);
     }
 
+    /**
+     * Moves the cluster to Destroying. A cluster already in Destroying is having its destroy retried, which takes
+     * that state over and completes it.
+     */
+    private void enterDestroyingState() {
+        if (!transitToOperationState(KubernetesCluster.Event.DestroyRequested, KubernetesCluster.State.Destroying)) {
+            holdOperationState(KubernetesCluster.State.Destroying);
+        }
+    }
+
     public boolean destroy() throws CloudRuntimeException {
         init();
         validateClusterSate();
@@ -347,10 +357,7 @@ public class KubernetesClusterDestroyWorker extends KubernetesClusterResourceMod
         if (logger.isInfoEnabled()) {
             logger.info("Destroying Kubernetes cluster : {}", kubernetesCluster);
         }
-        // a cluster already being destroyed is having its destroy retried, which completes it
-        if (!transitToOperationState(KubernetesCluster.Event.DestroyRequested, KubernetesCluster.State.Destroying)) {
-            holdOperationState(KubernetesCluster.State.Destroying);
-        }
+        enterDestroyingState();
         if (!cleanupNetwork) {
             nodeSshRules = listIsolatedNetworkNodeSshRules();
         }

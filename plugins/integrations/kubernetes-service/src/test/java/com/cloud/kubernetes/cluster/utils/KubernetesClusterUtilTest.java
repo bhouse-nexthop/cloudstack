@@ -126,7 +126,7 @@ public class KubernetesClusterUtilTest {
     }
 
     @Test
-    public void testClusterNodeVersionMatchesRecordsVersion() {
+    public void testClusterNodeVersionMatchesRecordsVersionNotCommandOutput() {
         KubernetesClusterVmMapDao vmMapDao = Mockito.mock(KubernetesClusterVmMapDao.class);
         KubernetesClusterVmMapVO vmMapVO = new KubernetesClusterVmMapVO(1L, 2L, false);
         vmMapVO.setNodeVersion("1.24.0");
@@ -139,7 +139,6 @@ public class KubernetesClusterUtilTest {
             Assert.assertTrue(KubernetesClusterUtil.clusterNodeVersionMatches("1.25.1", "10.1.1.1", 2222, "cloud",
                     new File("id_rsa"), "node-1", System.currentTimeMillis() + 60000, 1, 2L, vmMapDao));
         }
-        // in the same form as for a new node, not the kubectl output
         Assert.assertEquals("1.25.1", vmMapVO.getNodeVersion());
         Mockito.verify(vmMapDao).update(vmMapVO.getId(), vmMapVO);
     }

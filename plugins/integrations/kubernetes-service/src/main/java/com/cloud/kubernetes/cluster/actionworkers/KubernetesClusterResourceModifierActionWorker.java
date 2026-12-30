@@ -32,7 +32,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -605,22 +604,6 @@ public class KubernetesClusterResourceModifierActionWorker extends KubernetesClu
     }
 
     /**
-     * Of the given node SSH rules, the ones the cluster created, for each node that has one. A user's own rule to a
-     * node must not be opened or revoked by CKS. The rules of a node with no marked rule, made before CKS marked its
-     * rules, are all kept: they can't be told from a user's.
-     */
-    protected List<PortForwardingRuleVO> filterClusterSshRules(List<PortForwardingRuleVO> rules) {
-        if (rules.isEmpty()) {
-            return rules;
-        }
-        Set<Long> clusterRuleIds = getClusterRuleIds();
-        Set<Long> markedVmIds = rules.stream().filter(rule -> clusterRuleIds.contains(rule.getId()))
-                .map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
-        return rules.stream().filter(rule -> clusterRuleIds.contains(rule.getId()) || !markedVmIds.contains(rule.getVirtualMachineId()))
-                .collect(Collectors.toList());
-    }
-
-    /**
      * Revokes those of the given SSH port forwarding rules of nodes that still exist (expunging a VM removes its own)
      * and, when firewall is true, the TCP firewall rules from 0.0.0.0/0 on the IP for exactly their ports. A wider
      * firewall rule, such as the one for the nodes created with the cluster, is kept.
@@ -1083,14 +1066,15 @@ public class KubernetesClusterResourceModifierActionWorker extends KubernetesClu
     /**
      * Moves the cluster into its scaling state the first time a scaling step needs it, failing if another operation
      * moved the cluster first. Later steps of the same operation find the cluster already in that state.
+     * <p>
+     * A cluster which was never started has no scaling states: only its stored settings change. Created has no
+     * transition to compare and set, so this only checks that no start has taken the cluster since the request was
+     * accepted, which leaves a narrow window open.
      */
     protected void enterScalingState(KubernetesCluster.Event event) throws CloudRuntimeException {
         if (scalingStateEntered) {
             return;
         }
-        // a cluster which was never started has no scaling states: only its stored settings change. Created has no
-        // transition to compare and set, so this only checks that no start has taken the cluster since the request
-        // was accepted, which leaves a narrow window open.
         if (KubernetesCluster.State.Created.equals(initialState)) {
             KubernetesClusterVO cluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
             if (cluster == null || !KubernetesCluster.State.Created.equals(cluster.getState())) {
@@ -1106,6 +1090,10 @@ public class KubernetesClusterResourceModifierActionWorker extends KubernetesClu
         return scalingStateEntered;
     }
 
+    /**
+     * Enables or disables the cluster autoscaler. On a failure, the scaling state this operation entered is failed,
+     * which moves the cluster to Alert; a cluster never started holds no scaling state.
+     */
     protected boolean autoscaleCluster(boolean enable, Long minSize, Long maxSize) {
         enterScalingState(KubernetesCluster.Event.AutoscaleRequested);
 
@@ -1151,7 +1139,6 @@ public class KubernetesClusterResourceModifierActionWorker extends KubernetesClu
             return true;
         } catch (Exception e) {
             String msg = String.format("Failed to autoscale Kubernetes cluster: %s : %s", kubernetesCluster.getName(), e.getMessage());
-            // fail the scaling state this operation entered; a cluster never started holds none
             if (isScalingStateEntered()) {
                 logTransitStateAndThrow(Level.ERROR, msg, kubernetesCluster.getId(), KubernetesCluster.Event.OperationFailed);
             }
