@@ -192,10 +192,12 @@ public class ClusterDrsEquivalenceTest {
                 service.migrationEquivalenceKey(a), service.migrationEquivalenceKey(b));
     }
 
+    /**
+     * A dynamic offering takes its size from the VM, so two VMs on the same offering can be wildly different and must
+     * not share a candidate host list.
+     */
     @Test
     public void testACustomOfferingIsNeverGrouped() {
-        // a dynamic offering takes its size from the VM, so two VMs on the same offering can be
-        // wildly different and must not share a candidate host list
         VMInstanceVO a = vm(1L, 10L, 20L, 30L, 40L);
         VMInstanceVO b = vm(2L, 10L, 20L, 30L, 40L);
         offeringIsDynamic(1L, 10L);
