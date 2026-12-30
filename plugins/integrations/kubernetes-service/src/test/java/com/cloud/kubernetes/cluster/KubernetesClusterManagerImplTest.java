@@ -911,10 +911,12 @@ public class KubernetesClusterManagerImplTest {
         kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 2L, null, null, null, null, null, null);
     }
 
-    @Test(expected = PermissionDeniedException.class)
+    @Test
     public void testValidateKubernetesClusterStateForScaleAlertControlNodeDown() {
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert, VirtualMachine.State.Stopped);
-        kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, null, null, null, null, null);
+        PermissionDeniedException e = Assert.assertThrows(PermissionDeniedException.class, () ->
+                kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, null, null, null, null, null));
+        Assert.assertTrue(e.getMessage().contains("stop and start the cluster"));
     }
 
     @Test(expected = PermissionDeniedException.class)
@@ -924,12 +926,14 @@ public class KubernetesClusterManagerImplTest {
         kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, null, null, false, 1L, 3L);
     }
 
-    @Test(expected = PermissionDeniedException.class)
+    @Test
     public void testValidateKubernetesClusterStateForScaleAlertExtraVms() {
         // For example a worker VM left by a failed scale-up
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         Mockito.when(cluster.getTotalNodeCount()).thenReturn(1L);
-        kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, null, null, null, null, null);
+        PermissionDeniedException e = Assert.assertThrows(PermissionDeniedException.class, () ->
+                kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, null, null, null, null, null));
+        Assert.assertTrue(e.getMessage().contains("stop and start the cluster"));
     }
 
     @Test(expected = PermissionDeniedException.class)
