@@ -35,12 +35,15 @@ public class KubernetesClusterStopWorker extends KubernetesClusterActionWorker {
         super(kubernetesCluster, clusterManager);
     }
 
+    /**
+     * Stops the cluster's VMs. A cluster that was never started or failed to start may still have VMs to stop; it is
+     * left in its state.
+     */
     public boolean stop() throws CloudRuntimeException {
         init();
         if (logger.isInfoEnabled()) {
             logger.info("Stopping Kubernetes cluster: {}", kubernetesCluster);
         }
-        // a cluster that was never started or failed to start may still have VMs to stop; it is left in its state
         transitToOperationState(KubernetesCluster.Event.StopRequested, KubernetesCluster.State.Created, KubernetesCluster.State.Error);
         List<UserVm> clusterVMs = getKubernetesClusterVMs();
         for (UserVm vm : clusterVMs) {

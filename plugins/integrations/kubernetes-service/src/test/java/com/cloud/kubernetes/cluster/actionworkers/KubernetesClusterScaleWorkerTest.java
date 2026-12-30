@@ -39,15 +39,16 @@ import com.cloud.network.Network;
 import com.cloud.offering.ServiceOffering;
 import com.cloud.service.ServiceOfferingVO;
 import com.cloud.service.dao.ServiceOfferingDao;
+
 import com.cloud.storage.VMTemplateVO;
 import com.cloud.storage.dao.VMTemplateDao;
 import com.cloud.uservm.UserVm;
 import com.cloud.utils.Pair;
-import com.cloud.utils.db.Transaction;
-import com.cloud.utils.db.TransactionCallback;
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.vm.UserVmManager;
 import com.cloud.vm.UserVmService;
+import com.cloud.utils.db.Transaction;
+import com.cloud.utils.db.TransactionCallback;
 import com.cloud.vm.UserVmVO;
 import com.cloud.vm.VMInstanceVO;
 import com.cloud.vm.VirtualMachine;
@@ -110,6 +111,7 @@ public class KubernetesClusterScaleWorkerTest {
     @Mock
     private AccountDao accountDao;
     private KubernetesClusterScaleWorker worker;
+    private MockedStatic<Transaction> transactionMock;
 
     private static final Long defaultOfferingId = 1L;
     private static final Long workerOfferingId = 2L;
@@ -487,7 +489,6 @@ public class KubernetesClusterScaleWorkerTest {
 
         List<KubernetesClusterVmMapVO> toRemove = spyWorker.getWorkerNodesToRemove();
 
-        // The stopped node goes first, then the last running node as before
         Assert.assertEquals(2, toRemove.size());
         Assert.assertTrue(toRemove.contains(vm2));
         Assert.assertTrue(toRemove.contains(vm4));
@@ -506,7 +507,6 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.doReturn(Arrays.asList(running, stopped, etcd)).when(spyWorker).getKubernetesClusterVMMaps();
 
         Assert.assertEquals(1L, spyWorker.getDownNodeCount(Collections.emptySet()));
-        // Newly provisioned VMs aren't left out of the ready nodes
         Assert.assertEquals(0L, spyWorker.getDownNodeCount(Set.of(2L)));
     }
 
@@ -517,7 +517,6 @@ public class KubernetesClusterScaleWorkerTest {
         Assert.assertTrue(KubernetesClusterScaleWorker.isVmDown(VirtualMachine.State.Error));
         Assert.assertTrue(KubernetesClusterScaleWorker.isVmDown(VirtualMachine.State.Destroyed));
         Assert.assertTrue(KubernetesClusterScaleWorker.isVmDown(VirtualMachine.State.Expunging));
-        // The VM may still be running in these
         Assert.assertFalse(KubernetesClusterScaleWorker.isVmDown(VirtualMachine.State.Running));
         Assert.assertFalse(KubernetesClusterScaleWorker.isVmDown(VirtualMachine.State.Migrating));
         Assert.assertFalse(KubernetesClusterScaleWorker.isVmDown(VirtualMachine.State.Unknown));
@@ -728,13 +727,11 @@ public class KubernetesClusterScaleWorkerTest {
 
             Assert.assertTrue(spyWorker.waitForScaledUpNodesReady(cluster, newVms));
 
-            // Nodes whose VMs are down aren't expected to be Ready, the new VMs always are
             ArgumentCaptor<LongSupplier> expected = ArgumentCaptor.forClass(LongSupplier.class);
             util.verify(() -> KubernetesClusterUtil.validateKubernetesClusterReadyNodesCount(Mockito.eq(cluster), Mockito.any(), Mockito.anyInt(),
                     Mockito.eq("cloud"), Mockito.any(), expected.capture(), Mockito.anyLong(), Mockito.anyLong()));
             Assert.assertEquals(5L, expected.getValue().getAsLong());
             Mockito.verify(spyWorker).getDownNodeCount(Set.of(10L, 11L));
-            // Kubernetes node names are lower case
             util.verify(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.eq(cluster), Mockito.any(), Mockito.anyInt(),
                     Mockito.eq("cloud"), Mockito.any(), Mockito.eq("k8s-node-b"), Mockito.anyLong(), Mockito.anyInt()));
         }
@@ -742,8 +739,6 @@ public class KubernetesClusterScaleWorkerTest {
 
     @Test
     public void testWaitForScaledUpNodesReadyCountMetButNewNodeNotReady() {
-        // A node whose VM was just stopped is still reported Ready, and makes up the count before
-        // the new node has joined
         KubernetesClusterScaleWorker spyWorker = spyWorkerForReadyWait(1L);
         KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
         List<UserVm> newVms = Arrays.asList(mockNewVm(10L, "k8s-node-a"), mockNewVm(11L, "k8s-node-b"));
@@ -773,7 +768,6 @@ public class KubernetesClusterScaleWorkerTest {
 
     private MockedStatic<CallContext> callContextMock;
     private MockedStatic<ActionEventUtils> actionEventUtilsMock;
-    private MockedStatic<Transaction> transactionMock;
 
     @After
     public void tearDown() {
@@ -783,9 +777,6 @@ public class KubernetesClusterScaleWorkerTest {
         if (actionEventUtilsMock != null) {
             actionEventUtilsMock.close();
         }
-        if (transactionMock != null) {
-            transactionMock.close();
-        }
     }
 
     private static final long CLUSTER_ID = 10L;
@@ -793,7 +784,8 @@ public class KubernetesClusterScaleWorkerTest {
 
     /**
      * Sets up a worker for {@link KubernetesClusterScaleWorker#removeNodesFromCluster(List)} on a cluster of 3 workers
-     * of 2 cores and 2048 MB each, with control and drain steps and the Kubernetes node deletion stubbed out.
+     * of 2 cores and 2048 MB each, with control and drain steps and the Kubernetes node deletion stubbed out, on a
+     * network with no rules to update.
      */
     private KubernetesClusterScaleWorker setUpNodeRemoval() throws Exception {
         callContextMock = Mockito.mockStatic(CallContext.class);
@@ -824,14 +816,12 @@ public class KubernetesClusterScaleWorkerTest {
         KubernetesClusterScaleWorker spy = Mockito.spy(worker);
         Mockito.doAnswer(invocation -> new java.util.ArrayList<>((List<?>) invocation.getArgument(0)))
                 .when(spy).drainNodesToRemove(Mockito.anyList());
-        // kubectl delete node
         Mockito.doReturn(new Pair<>(true, "")).when(spy).executeSshCommand(Mockito.anyString(), Mockito.anyInt(),
                 Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
         Mockito.lenient().doReturn(true).when(spy).uncordonKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.any());
         Mockito.lenient().doReturn(true).when(spy).stateTransitTo(Mockito.anyLong(), Mockito.any());
         Mockito.lenient().doReturn(KubernetesClusterVO.class.cast(null)).when(spy).updateKubernetesClusterEntry(Mockito.any(), Mockito.any(),
                 Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyBoolean(), Mockito.anyBoolean());
-        // No network rules to update
         Mockito.lenient().when(clusterManager.isDirectAccess(Mockito.any())).thenReturn(true);
         return spy;
     }
@@ -851,6 +841,10 @@ public class KubernetesClusterScaleWorkerTest {
         return vmMap;
     }
 
+    /**
+     * A VM's map entry goes once the VM is expunged, as the expunge still looks it up. The caller updates the
+     * cluster entry once every node is removed.
+     */
     @Test
     public void testRemoveNodesFromClusterRemovesMapEntriesAndExpungesVms() throws Exception {
         KubernetesClusterScaleWorker spy = setUpNodeRemoval();
@@ -863,7 +857,6 @@ public class KubernetesClusterScaleWorkerTest {
         spy.removeNodesFromCluster(Arrays.asList(map1, map2));
 
         org.mockito.InOrder inOrder = Mockito.inOrder(kubernetesClusterVmMapDao, userVmService, userVmManager);
-        // The VM's expunge still finds the map entry, which goes once the VM is done with
         inOrder.verify(userVmService).destroyVm(201L, true);
         inOrder.verify(userVmManager).expunge(vm1);
         inOrder.verify(kubernetesClusterVmMapDao).expunge(101L);
@@ -872,7 +865,6 @@ public class KubernetesClusterScaleWorkerTest {
         inOrder.verify(kubernetesClusterVmMapDao).expunge(102L);
         Mockito.verify(spy, Mockito.never()).stateTransitTo(Mockito.anyLong(), Mockito.any());
         Mockito.verify(spy, Mockito.never()).revokeRemovedNodeVmSshRules(Mockito.any());
-        // The caller updates the cluster entry once every node is removed
         Mockito.verify(spy, Mockito.never()).updateKubernetesClusterEntry(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
                 Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyBoolean(), Mockito.anyBoolean());
         actionEventUtilsMock.verifyNoInteractions();
@@ -906,6 +898,10 @@ public class KubernetesClusterScaleWorkerTest {
                 Mockito.contains("Unable to expunge VM"), Mockito.eq(202L), Mockito.anyString(), Mockito.eq(0L)));
     }
 
+    /**
+     * node-2 has left the Kubernetes cluster, so its VM leaves the map although it is not destroyed. node-3 is still
+     * in the cluster, drained, so it is uncordoned. The cluster entry matches the two map entries removed.
+     */
     @Test
     public void testRemoveNodesFromClusterDestroyFailureRemovesMapEntryAndFails() throws Exception {
         KubernetesClusterScaleWorker spy = setUpNodeRemoval();
@@ -923,7 +919,6 @@ public class KubernetesClusterScaleWorkerTest {
                 () -> spy.removeNodesFromCluster(Arrays.asList(map1, map2, map3)));
 
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("unable to destroy VM"));
-        // node-2 has left the Kubernetes cluster, so its VM has left the map although it is not destroyed
         Mockito.verify(kubernetesClusterVmMapDao).expunge(101L);
         Mockito.verify(kubernetesClusterVmMapDao).expunge(102L);
         Mockito.verify(kubernetesClusterVmMapDao, Mockito.never()).expunge(103L);
@@ -931,11 +926,9 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.verify(spy).revokeRemovedNodeVmSshRules(vm2);
         Mockito.verify(userVmService, Mockito.never()).destroyVm(203L, true);
         Mockito.verify(spy).stateTransitTo(CLUSTER_ID, KubernetesCluster.Event.OperationFailed);
-        // node-3 is still in the cluster, drained, so it is uncordoned
         Mockito.verify(spy).uncordonKubernetesClusterNode("10.0.0.1", 2222, vm3);
         Mockito.verify(spy, Mockito.never()).uncordonKubernetesClusterNode("10.0.0.1", 2222, vm1);
         Mockito.verify(spy, Mockito.never()).uncordonKubernetesClusterNode("10.0.0.1", 2222, vm2);
-        // The cluster entry matches the two map entries removed
         Mockito.verify(spy).updateKubernetesClusterEntry(10L - 4L, 10240L - 4096L, 1L, null, false, 0L, 0L, WORKER, false, false);
     }
 
@@ -959,13 +952,16 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.verify(spy).updateKubernetesClusterEntry(10L - 2L, 10240L - 2048L, 2L, null, false, 0L, 0L, WORKER, false, false);
     }
 
+    /**
+     * A failure that is not a CloudRuntimeException, after every node has been removed: as in a full scale-down,
+     * every VM removed comes off the node count, so the total matches the map.
+     */
     @Test
     public void testRemoveNodesFromClusterLaterFailureMatchesClusterToMap() throws Exception {
         KubernetesClusterScaleWorker spy = setUpNodeRemoval();
         KubernetesClusterVmMapVO controlMap = mockNodeVmMap(101L, 201L, "control-2");
         KubernetesClusterVmMapVO workerMap = mockNodeVmMap(102L, 202L, "node-2");
         Mockito.when(userVmManager.expunge(Mockito.any())).thenReturn(true);
-        // Not a CloudRuntimeException, after every node has been removed
         Network isolatedNetwork = Mockito.mock(Network.class);
         Mockito.when(isolatedNetwork.getVpcId()).thenReturn(null);
         ReflectionTestUtils.setField(spy, "network", isolatedNetwork);
@@ -979,7 +975,6 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.verify(kubernetesClusterVmMapDao).expunge(101L);
         Mockito.verify(kubernetesClusterVmMapDao).expunge(102L);
         Mockito.verify(spy, Mockito.never()).uncordonKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.any());
-        // As a full scale-down does, every VM removed comes off the node count, so the total matches the map
         Mockito.verify(spy).updateKubernetesClusterEntry(10L - 4L, 10240L - 4096L, 1L, null, false, 0L, 0L, WORKER, false, false);
     }
 
@@ -1063,6 +1058,7 @@ public class KubernetesClusterScaleWorkerTest {
         actionEventUtilsMock.verifyNoInteractions();
     }
 
+    /** The cluster's state change is left to the caller. */
     @Test
     public void testRemoveNodesFromClusterUnexpectedDestroyErrorRevokesSshRule() throws Exception {
         KubernetesClusterScaleWorker spy = setUpNodeRemoval();
@@ -1075,7 +1071,6 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.verify(kubernetesClusterVmMapDao).expunge(101L);
         Mockito.verify(userVmManager, Mockito.never()).expunge(vm1);
         Mockito.verify(spy).revokeRemovedNodeVmSshRules(vm1);
-        // Left to the caller, as before
         Mockito.verify(spy, Mockito.never()).stateTransitTo(Mockito.anyLong(), Mockito.any());
     }
 
@@ -1116,13 +1111,13 @@ public class KubernetesClusterScaleWorkerTest {
         worker.rulesService = rulesService;
         UserVmVO vm = Mockito.mock(UserVmVO.class);
         Mockito.when(vm.getId()).thenReturn(201L);
+        com.cloud.network.rules.PortForwardingRuleVO ruleOfPortScaleReachesClusterThrough = mockPfRule(5L, 7L, 5L, 2222, 22);
         List<com.cloud.network.rules.PortForwardingRuleVO> rules = List.of(
                 mockPfRule(1L, 7L, 5L, 8080, 80),
                 mockPfRule(2L, 7L, 6L, 2223, 22),
                 mockPfRule(3L, 8L, 5L, 3022, 22),
                 mockPfRule(4L, 7L, 5L, 2223, 22),
-                // The port the scale reaches the cluster through
-                mockPfRule(5L, 7L, 5L, 2222, 22));
+                ruleOfPortScaleReachesClusterThrough);
         Mockito.when(pfRulesDao.listByVm(201L)).thenReturn(rules);
 
         worker.revokeRemovedNodeVmSshRules(vm);
@@ -1267,7 +1262,7 @@ public class KubernetesClusterScaleWorkerTest {
         return vm;
     }
 
-    // 1 control, 1 etcd, 3 CKS-created workers (ids 3-5) and 2 added nodes (ids 6-7)
+    /** 1 control, 1 etcd, 3 CKS-created workers (ids 3-5) and 2 added nodes (ids 6-7). */
     private KubernetesClusterScaleWorker mockSyncWorker(long storedNodeCount, Long newSize, List<Long> removeNodeIds) {
         KubernetesCluster cluster = Mockito.mock(KubernetesCluster.class);
         Mockito.lenient().when(cluster.getId()).thenReturn(1L);
@@ -1287,7 +1282,10 @@ public class KubernetesClusterScaleWorkerTest {
         return spyWorker;
     }
 
-    // Control: 4 vCPU / 4 GB, etcd: 2 / 2 GB, CKS workers: 2 / 2 GB each, added nodes: 8 / 8 GB each
+    /**
+     * Control: 4 vCPU / 4 GB, etcd: 2 / 2 GB, CKS workers: 2 / 2 GB each, added nodes: 8 / 8 GB each. VM 7 has a
+     * custom offering, sized by the VM's details.
+     */
     private void mockClusterVmOfferings(long lastVmId) {
         for (long vmId = 1; vmId <= lastVmId; vmId++) {
             int cpu = vmId == 1 ? 4 : vmId == 2 ? 2 : vmId <= 5 ? 2 : 8;
@@ -1299,7 +1297,6 @@ public class KubernetesClusterScaleWorkerTest {
             Mockito.when(offering.getCpu()).thenReturn(cpu);
             Mockito.when(offering.getRamSize()).thenReturn(cpu * 1024);
             if (vmId == 7) {
-                // A custom offering, sized by the VM's details
                 ServiceOfferingVO customOffering = Mockito.mock(ServiceOfferingVO.class);
                 Mockito.when(customOffering.isDynamic()).thenReturn(true);
                 Mockito.when(serviceOfferingDao.findByIdIncludingRemoved(100 + vmId)).thenReturn(customOffering);
@@ -1319,6 +1316,13 @@ public class KubernetesClusterScaleWorkerTest {
         transactionMock.when(() -> Transaction.execute(Mockito.any(TransactionCallback.class))).thenAnswer(invocation ->
                 ((TransactionCallback<?>) invocation.getArgument(0)).doInTransaction(null));
         return clusterVO;
+    }
+
+    @After
+    public void closeTransactionMock() {
+        if (transactionMock != null) {
+            transactionMock.close();
+        }
     }
 
     @Test
@@ -1351,7 +1355,7 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.verify(worker.kubernetesClusterDao, Mockito.never()).update(Mockito.anyLong(), Mockito.any());
     }
 
-    // Covers both drift shapes: the stored cores and memory are never read, they are recomputed from the VMs
+    /** Covers both drift shapes: the stored cores and memory are never read, they are recomputed from the VMs. */
     @Test
     public void testValidateAndSyncWorkerNodeCountCorrectsDriftedSize() {
         KubernetesClusterScaleWorker worker = mockSyncWorker(3L, 5L, null);
@@ -1793,9 +1797,28 @@ public class KubernetesClusterScaleWorkerTest {
         Mockito.verify(spyWorker).destroyAndExpungeVm(added);
     }
 
+    /**
+     * Three VMs beyond the counts and two workers: one of them is not a worker, so the original worker would be taken
+     * as added by the scale-up.
+     */
+    @Test
+    public void removeWorkersOfInterruptedScaleUpChangesNothingWhenVmsBeyondCountsOutnumberWorkers() throws Exception {
+        KubernetesClusterScaleWorker spyWorker = mockInterruptedScaleUp(VirtualMachine.State.Running);
+        Mockito.when(kubernetesCluster.getTotalNodeCount()).thenReturn(1L);
+
+        Assert.assertEquals(KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER, spyWorker.removeWorkersOfInterruptedScaleUp());
+
+        Mockito.verify(spyWorker, Mockito.never()).getKubernetesNodes();
+        Mockito.verify(spyWorker, Mockito.never()).destroyAndExpungeVm(Mockito.any());
+        Mockito.verify(kubernetesClusterVmMapDao, Mockito.never()).expunge(Mockito.anyLong());
+        Mockito.verify(spyWorker).reportInterruptedScaleUp(Mockito.contains("more than its 2 workers"));
+    }
+
+    /**
+     * An old cluster whose control node map is not marked is counted by number: nothing is beyond the counts.
+     */
     @Test
     public void removeWorkersOfInterruptedScaleUpDoesNothingWithinCounts() {
-        // an old cluster whose control node map is not marked: counted by number, nothing is beyond the counts
         Mockito.when(kubernetesCluster.getTotalNodeCount()).thenReturn(3L);
         Mockito.when(kubernetesCluster.getId()).thenReturn(1L);
         List<KubernetesClusterVmMapVO> maps = Arrays.asList(mockVmMap(1L, 10L, false, false), mockVmMap(2L, 20L, false, false),

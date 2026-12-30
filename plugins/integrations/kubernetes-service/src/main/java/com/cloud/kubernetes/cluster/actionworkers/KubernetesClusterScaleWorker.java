@@ -32,7 +32,6 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 
 import com.cloud.kubernetes.cluster.KubernetesServiceHelper.KubernetesClusterNodeType;
-import com.cloud.service.ServiceOfferingVO;
 import com.cloud.storage.VMTemplateVO;
 import org.apache.cloudstack.alert.AlertService;
 import org.apache.cloudstack.api.ApiCommandResourceType;
@@ -64,6 +63,7 @@ import com.cloud.network.rules.FirewallRule;
 import com.cloud.network.rules.FirewallRuleVO;
 import com.cloud.network.rules.PortForwardingRuleVO;
 import com.cloud.offering.ServiceOffering;
+import com.cloud.service.ServiceOfferingVO;
 import com.cloud.storage.LaunchPermissionVO;
 import com.cloud.user.User;
 import com.cloud.uservm.UserVm;
@@ -132,8 +132,11 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         this.network = networkDao.findById(kubernetesCluster.getNetworkId());
     }
 
+    /**
+     * Fails the scaling state only if this worker entered it: before this worker moved the cluster, a scaling state
+     * belongs to another operation.
+     */
     private void logTransitStateToFailedIfNeededAndThrow(final Level logLevel, final String message, final Exception e) throws CloudRuntimeException {
-        // only fail the scaling this worker started: before it moved the cluster, a scaling state belongs to another one
         if (isScalingStateEntered()) {
             logTransitStateAndThrow(logLevel, message, kubernetesCluster.getId(), KubernetesCluster.Event.OperationFailed, e);
         } else {
@@ -152,12 +155,8 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
     /**
      * Gives SSH access to each of the given nodes that has no SSH port forwarding rule of the cluster yet, such as the
      * nodes just created by the scale. The rules of the other nodes are left as they are, and a user's own rule to a
-     * node is ignored (see {@link #filterClusterSshRules}). A node created with the cluster or by a scale gets the port
-     * of its place among those nodes when that port is free, else the lowest free port from
-     * {@link #CLUSTER_NODES_DEFAULT_START_SSH_PORT} up. Any other node gets the lowest free port after those places. An
-     * existing node none of whose SSH ports any firewall rule covers gets a firewall rule for them again. A node with
-     * one port open is reachable: its other rules, such as a user's own rule on a node with no marked rule, are left
-     * closed.
+     * node is ignored (see {@link #filterClusterSshRules}). On an isolated network, an existing node that can not be
+     * reached gets a firewall rule for its SSH ports again.
      */
     protected void provisionMissingNodeSshRules(final List<Long> nodeVmIds) throws ManagementServerException {
         IpAddress sshIp = getNodeSshIp();
@@ -166,44 +165,79 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
             return;
         }
         boolean firewall = network.getVpcId() == null;
-        List<PortForwardingRuleVO> sshRules = filterClusterSshRules(portForwardingRulesDao.listByIpAndNotRevoked(sshIp.getId()).stream()
+        List<PortForwardingRuleVO> sshRules = listClusterSshRulesOfNodes(sshIp, nodeVmIds);
+        List<FirewallRuleVO> rules = listRulesFromNodeSshPorts(sshIp);
+        if (firewall) {
+            reopenUnreachableNodeSshPorts(sshIp, sshRules, rules);
+        }
+        provisionSshRulesForNodesWithout(sshIp, nodeVmIds, sshRules, rules, firewall);
+    }
+
+    /**
+     * The SSH port forwarding rules of the cluster on the IP to the given nodes (see {@link #filterClusterSshRules}).
+     */
+    private List<PortForwardingRuleVO> listClusterSshRulesOfNodes(IpAddress sshIp, List<Long> nodeVmIds) {
+        return filterClusterSshRules(portForwardingRulesDao.listByIpAndNotRevoked(sshIp.getId()).stream()
                 .filter(rule -> isNodeSshPortForwardingRule(rule, sshIp) && nodeVmIds.contains(rule.getVirtualMachineId()))
                 .collect(Collectors.toList()));
+    }
+
+    /**
+     * The rules of any purpose on the IP whose ports reach {@link #CLUSTER_NODES_DEFAULT_START_SSH_PORT} or above.
+     */
+    private List<FirewallRuleVO> listRulesFromNodeSshPorts(IpAddress sshIp) {
+        return firewallRulesDao.listByIp(sshIp.getId()).stream()
+                .filter(rule -> rule.getSourcePortStart() != null && rule.getSourcePortEnd() != null
+                        && rule.getSourcePortEnd() >= CLUSTER_NODES_DEFAULT_START_SSH_PORT)
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Adds a firewall rule for the SSH ports of each node none of whose ports a TCP firewall rule in rules covers. A
+     * node with one port open is reachable: its other rules, such as a user's own rule on a node with no marked rule,
+     * are left closed.
+     */
+    private void reopenUnreachableNodeSshPorts(IpAddress sshIp, List<PortForwardingRuleVO> sshRules, List<FirewallRuleVO> rules)
+            throws ManagementServerException {
+        List<FirewallRuleVO> firewallRules = rules.stream()
+                .filter(rule -> rule.getPurpose() == FirewallRule.Purpose.Firewall && rule.getState() != FirewallRule.State.Revoke
+                        && NetUtils.TCP_PROTO.equalsIgnoreCase(rule.getProtocol()))
+                .collect(Collectors.toList());
+        Set<Long> reachableNodes = sshRules.stream().filter(rule -> isPortInRules(firewallRules, rule.getSourcePortStart()))
+                .map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
+        for (PortForwardingRuleVO sshRule : sshRules) {
+            int port = sshRule.getSourcePortStart();
+            if (!reachableNodes.contains(sshRule.getVirtualMachineId())) {
+                logger.warn("SSH port {} of node VM {} of Kubernetes cluster {} is not open on {}, adding a firewall rule for it",
+                        port, sshRule.getVirtualMachineId(), kubernetesCluster.getName(), sshIp.getAddress().addr());
+                try {
+                    provisionNodeSshFirewallRule(sshIp, port, port);
+                } catch (NoSuchFieldException | IllegalAccessException | ResourceUnavailableException | NetworkRuleConflictException | RuntimeException e) {
+                    throw new ManagementServerException(String.format("Failed to provision SSH firewall rule for port %d of %s of Kubernetes cluster %s",
+                            port, sshIp.getAddress().addr(), kubernetesCluster.getName()), e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Gives an SSH port to each of the given nodes that has none of sshRules. A node created with the cluster or by a
+     * scale gets the port of its place among those nodes when that port is free, else the lowest free port from
+     * {@link #CLUSTER_NODES_DEFAULT_START_SSH_PORT} up. Any other node gets the lowest free port after those places.
+     * A port is free when no non-firewall rule in rules uses it and no earlier node of this call got it.
+     */
+    private void provisionSshRulesForNodesWithout(IpAddress sshIp, List<Long> nodeVmIds, List<PortForwardingRuleVO> sshRules,
+            List<FirewallRuleVO> rules, boolean firewall) throws ManagementServerException {
         Set<Long> nodesWithSshRule = sshRules.stream().map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
         List<Long> positionalNodeIds = getKubernetesClusterVMMaps().stream()
                 .filter(map -> !map.isExternalNode() && !map.isEtcdNode())
                 .map(KubernetesClusterVmMapVO::getVmId).collect(Collectors.toList());
         int firstNonPositionalPort = CLUSTER_NODES_DEFAULT_START_SSH_PORT + positionalNodeIds.size();
-        List<FirewallRuleVO> rules = firewallRulesDao.listByIp(sshIp.getId()).stream()
-                .filter(rule -> rule.getSourcePortStart() != null && rule.getSourcePortEnd() != null
-                        && rule.getSourcePortEnd() >= CLUSTER_NODES_DEFAULT_START_SSH_PORT)
-                .collect(Collectors.toList());
         List<FirewallRuleVO> usedPortRules = rules.stream()
                 .filter(rule -> rule.getPurpose() != FirewallRule.Purpose.Firewall).collect(Collectors.toList());
         List<FirewallRuleVO> openPortRules = !firewall ? Collections.emptyList() : rules.stream()
                 .filter(rule -> rule.getPurpose() == FirewallRule.Purpose.Firewall && isOpenTcpFirewallRule(rule))
                 .collect(Collectors.toList());
-        if (firewall) {
-            List<FirewallRuleVO> firewallRules = rules.stream()
-                    .filter(rule -> rule.getPurpose() == FirewallRule.Purpose.Firewall && rule.getState() != FirewallRule.State.Revoke
-                            && NetUtils.TCP_PROTO.equalsIgnoreCase(rule.getProtocol()))
-                    .collect(Collectors.toList());
-            Set<Long> reachableNodes = sshRules.stream().filter(rule -> isPortInRules(firewallRules, rule.getSourcePortStart()))
-                    .map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
-            for (PortForwardingRuleVO sshRule : sshRules) {
-                int port = sshRule.getSourcePortStart();
-                if (!reachableNodes.contains(sshRule.getVirtualMachineId())) {
-                    logger.warn("SSH port {} of node VM {} of Kubernetes cluster {} is not open on {}, adding a firewall rule for it",
-                            port, sshRule.getVirtualMachineId(), kubernetesCluster.getName(), sshIp.getAddress().addr());
-                    try {
-                        provisionNodeSshFirewallRule(sshIp, port, port);
-                    } catch (NoSuchFieldException | IllegalAccessException | ResourceUnavailableException | NetworkRuleConflictException | RuntimeException e) {
-                        throw new ManagementServerException(String.format("Failed to provision SSH firewall rule for port %d of %s of Kubernetes cluster %s",
-                                port, sshIp.getAddress().addr(), kubernetesCluster.getName()), e);
-                    }
-                }
-            }
-        }
         Set<Integer> takenPorts = new HashSet<>();
         for (Long vmId : nodeVmIds) {
             if (nodesWithSshRule.contains(vmId)) {
@@ -218,21 +252,29 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                         sshIp.getAddress().addr(), vmId, kubernetesCluster.getName()));
             }
             takenPorts.add(port);
-            boolean firewallRuleAdded = false;
-            try {
-                if (firewall && !isPortInRules(openPortRules, port)) {
-                    firewallRuleAdded = true;
-                    provisionNodeSshFirewallRule(sshIp, port, port);
-                }
-                provisionPublicIpPortForwardingRule(sshIp, network, owner, vmId, port, DEFAULT_SSH_PORT);
-            } catch (NoSuchFieldException | IllegalAccessException | ResourceUnavailableException | NetworkRuleConflictException | RuntimeException e) {
-                removeNodeSshRules(sshIp, listNodeSshPortForwardingRules(sshIp, vmId), false);
-                if (firewallRuleAdded) {
-                    removeNodeSshFirewallRules(sshIp, port, port);
-                }
-                throw new ManagementServerException(String.format("Failed to provision SSH access on port %d of %s to node VM %d of Kubernetes cluster %s",
-                        port, sshIp.getAddress().addr(), vmId, kubernetesCluster.getName()), e);
+            provisionNodeSshRules(sshIp, vmId, port, firewall && !isPortInRules(openPortRules, port));
+        }
+    }
+
+    /**
+     * Forwards the port on the IP to SSH on the node, after opening the port with a firewall rule when openFirewall is
+     * true. When that fails, the rules added for the node are revoked again.
+     */
+    private void provisionNodeSshRules(IpAddress sshIp, long vmId, int port, boolean openFirewall) throws ManagementServerException {
+        boolean firewallRuleAdded = false;
+        try {
+            if (openFirewall) {
+                firewallRuleAdded = true;
+                provisionNodeSshFirewallRule(sshIp, port, port);
             }
+            provisionPublicIpPortForwardingRule(sshIp, network, owner, vmId, port, DEFAULT_SSH_PORT);
+        } catch (NoSuchFieldException | IllegalAccessException | ResourceUnavailableException | NetworkRuleConflictException | RuntimeException e) {
+            removeNodeSshRules(sshIp, listNodeSshPortForwardingRules(sshIp, vmId), false);
+            if (firewallRuleAdded) {
+                removeNodeSshFirewallRules(sshIp, port, port);
+            }
+            throw new ManagementServerException(String.format("Failed to provision SSH access on port %d of %s to node VM %d of Kubernetes cluster %s",
+                    port, sshIp.getAddress().addr(), vmId, kubernetesCluster.getName()), e);
         }
     }
 
@@ -276,6 +318,14 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         return kubernetesClusterVO;
     }
 
+    /**
+     * Computes the cluster's total cores and memory after a scale.
+     * <p>
+     * For a node type other than {@code DEFAULT}, only the CKS-created nodes of that type are recounted. Nodes added
+     * with addNodesToKubernetesCluster keep their own offering and are never scaled, so their share of the totals
+     * stays as it was counted when they were added. The previous offering is read from the cluster, not its VMs: an
+     * offering scale has already upgraded the VMs when this runs.
+     */
     protected Pair<Long, Long> calculateNewClusterCountAndCapacity(Long newWorkerSize, KubernetesClusterNodeType nodeType, ServiceOffering serviceOffering) {
         long cores;
         long memory;
@@ -285,11 +335,8 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
             cores = serviceOffering.getCpu() * totalClusterSize;
             memory = serviceOffering.getRamSize() * totalClusterSize;
         } else {
-            // Nodes added with addNodesToKubernetesCluster keep their own offering and are never scaled,
-            // so their share of the totals stays as it was counted when they were added
             long addedNodeCount = WORKER == nodeType ? getAddedNodeCount() : 0;
             long nodeCount = Math.max(0, getNodeCountForType(nodeType, kubernetesCluster) - addedNodeCount);
-            // Read from the cluster, not its VMs: an offering scale has already upgraded the VMs at this point
             ServiceOffering previousOffering = nodeCount > 0 ?
                     getServiceOfferingForNodeTypeOnCluster(nodeType, kubernetesCluster) : serviceOffering;
             Pair<Long, Long> previousNodesCapacity = calculateNodesCapacity(previousOffering, nodeCount);
@@ -344,7 +391,7 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
      * already, see {@link #drainNodesToRemove(List)}. A failed attempt is retried after waiting.
      */
     private boolean removeKubernetesClusterNode(final String ipAddress, final int port, final UserVm userVm, final int retries, final int waitDuration) {
-        final String hostName = getNodeName(userVm);
+        final String hostName = getKubernetesNodeName(userVm);
         for (int attempt = 1; attempt <= retries; attempt++) {
             if (attempt > 1 && !sleepBeforeRetry(waitDuration)) {
                 break;
@@ -366,8 +413,11 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
     /**
      * Drains the nodes that are being removed, before any of them is removed. All of them are cordoned first, so
      * that the pods evicted from one are not moved to another one that is going away. If a node can't be drained,
-     * all of them are uncordoned and the scale-down stops with nothing removed: the nodes are still working members
-     * of the cluster, so the cluster goes back to the state it was in, rather than to Alert.
+     * the nodes cordoned here are uncordoned, while a node cordoned by someone else stays cordoned, and the
+     * scale-down stops with nothing removed. The nodes are still working members of the cluster, so the cluster goes
+     * back to the state it was in, Running or Stopped, or Alert for a cluster scaled from Alert, and the scale fails.
+     * A node whose VM is down is neither cordoned nor drained: the VM runs no pods, and draining its NotReady node
+     * would wait for pod deletions that the node can never confirm. Deleting the node object is enough.
      *
      * @return the nodes that were cordoned here, as opposed to the ones that were cordoned already
      */
@@ -376,16 +426,13 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         String failure = null;
         for (UserVmVO vm : vms) {
             if (isVmDown(vm.getState())) {
-                // A down VM runs no pods, and draining its NotReady node would wait for pod deletions that the node
-                // can never confirm. Deleting the node object is enough.
                 continue;
             }
-            // A node cordoned by someone else has to stay cordoned if the scale-down is rolled back
             final boolean cordonedAlready = isNodeCordoned(vm);
             String output;
             try {
                 Pair<Boolean, String> result = executeSshCommand(publicIpAddress, sshPort,
-                        String.format("sudo /opt/bin/kubectl cordon %s", getNodeName(vm)), 10000, 10000, 30000);
+                        String.format("sudo /opt/bin/kubectl cordon %s", getKubernetesNodeName(vm)), 10000, 10000, 30000);
                 if (result.first()) {
                     if (!cordonedAlready) {
                         cordoned.add(vm);
@@ -396,7 +443,7 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
             } catch (Exception e) {
                 output = e.getMessage();
             }
-            failure = String.format("unable to cordon Kubernetes node: %s on VM: %s: %s", getNodeName(vm), vm, output);
+            failure = String.format("unable to cordon Kubernetes node: %s on VM: %s: %s", getKubernetesNodeName(vm), vm, output);
             break;
         }
         if (failure == null) {
@@ -405,12 +452,12 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                     continue;
                 }
                 if (System.currentTimeMillis() > scaleTimeoutTime) {
-                    failure = String.format("scaling action timed out before Kubernetes node: %s on VM: %s was drained", getNodeName(vm), vm);
+                    failure = String.format("scaling action timed out before Kubernetes node: %s on VM: %s was drained", getKubernetesNodeName(vm), vm);
                     break;
                 }
                 Pair<Boolean, String> drained = drainKubernetesClusterNode(publicIpAddress, sshPort, vm, SCALE_DOWN_DRAIN_ATTEMPTS, DRAIN_RETRY_WAIT, scaleTimeoutTime);
                 if (!drained.first()) {
-                    failure = String.format("unable to drain Kubernetes node: %s on VM: %s: %s", getNodeName(vm), vm, drained.second());
+                    failure = String.format("unable to drain Kubernetes node: %s on VM: %s: %s", getKubernetesNodeName(vm), vm, drained.second());
                     break;
                 }
             }
@@ -421,9 +468,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         uncordonNodes(cordoned);
         String message = String.format("Scaling failed for Kubernetes cluster %s, %s. No node was removed", kubernetesCluster, failure);
         logger.error(message);
-        // Nothing has changed, so the cluster goes back to the state it was in: Scaling goes back to Running (and
-        // ScalingStoppedCluster to Stopped) on OperationSucceeded. Scaling a cluster in Alert is not allowed today,
-        // but if it is, such a cluster has to go back to Alert, not to Running.
         stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.State.Alert.equals(originalState) ?
                 KubernetesCluster.Event.OperationFailed : KubernetesCluster.Event.OperationSucceeded);
         throw new CloudRuntimeException(message);
@@ -501,6 +545,14 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         kubernetesCluster = updateKubernetesClusterEntryForNodeType(null, nodeType, serviceOffering, updateNodeOffering, updateClusterOffering);
     }
 
+    /**
+     * Drains the nodes, then removes them one by one from Kubernetes, destroys their VMs and takes the VMs out of the
+     * cluster's VM map. Once the nodes are drained there is no timeout check: stopping part way would leave the
+     * cluster with some of them removed and the node count not updated. If the scale fails part way, the node count
+     * is updated for the VMs taken out of the map, and the nodes still in the cluster that were cordoned here are
+     * uncordoned, as they were drained and would stay unschedulable. A node's SSH port forwarding rules are listed
+     * before its VM is expunged, which removes its port forwarding rules but not its firewall rules.
+     */
     protected void removeNodesFromCluster(List<KubernetesClusterVmMapVO> vmMaps) throws CloudRuntimeException {
         IpAddress sshIp = null;
         try {
@@ -512,18 +564,13 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         }
         List<UserVmVO> vms = vmMaps.stream().map(vmMapVO -> userVmDao.findById(vmMapVO.getVmId())).collect(Collectors.toList());
         List<UserVmVO> cordoned = drainNodesToRemove(vms);
-        // Index of the first VM whose Kubernetes node is still in the cluster
         int firstInCluster = 0;
-        // VMs taken out of the cluster's VM map so far
         List<UserVmVO> removed = new ArrayList<>();
         boolean completed = false;
         try {
             for (int i = 0; i < vmMaps.size(); i++) {
-                // No timeout check here: the nodes are drained, and stopping part way would leave the cluster
-                // with some of them removed and the node count not updated
                 UserVmVO userVM = vms.get(i);
                 KubernetesClusterVmMapVO vmMapVO = vmMaps.get(i);
-                // listed before the VM is expunged, which removes its port forwarding rules but not its firewall rules
                 List<PortForwardingRuleVO> nodeSshRules = sshIp == null ? Collections.emptyList()
                         : listNodeSshPortForwardingRules(sshIp, vmMapVO.getVmId());
                 logger.info("Removing vm {} from cluster {}", userVM, kubernetesCluster);
@@ -536,13 +583,7 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                 try {
                     destroyRemovedNodeVm(userVM);
                 } finally {
-                    // The node has left the Kubernetes cluster, so its VM leaves the cluster's VM map, whatever
-                    // happened to the VM. A map entry kept for it would never match a Kubernetes node again: the
-                    // state scanner would hold the cluster in Alert, which blocks the next scale, and the node count
-                    // and the next scale-down's choice of nodes would be worked out from a VM that is gone. The
-                    // entry is deleted only now as the VM's expunge looks it up (to leave alone the port-forwarding
-                    // rules of a CKS node in an NSX zone).
-                    kubernetesClusterVmMapDao.expunge(vmMapVO.getId());
+                    removeRemovedNodeVmFromMap(vmMapVO);
                     removed.add(userVM);
                 }
                 boolean sshRulesRemoved = true;
@@ -572,12 +613,22 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
             completed = true;
         } finally {
             if (!completed) {
-                // The nodes that are still in the cluster were drained above and would stay unschedulable
                 updateKubernetesClusterEntryForRemovedNodes(removed);
                 List<UserVmVO> inCluster = vms.subList(firstInCluster, vms.size());
                 uncordonNodes(cordoned.stream().filter(inCluster::contains).collect(Collectors.toList()));
             }
         }
+    }
+
+    /**
+     * Takes the VM of a node that has left the Kubernetes cluster out of the cluster's VM map, whatever happened to
+     * the VM. A map entry kept for it would never match a Kubernetes node again: the state scanner would hold the
+     * cluster in Alert, which blocks the next scale, and the node count and the next scale-down's choice of nodes
+     * would be worked out from a VM that is gone. The entry is deleted only after the VM's destroy, as the VM's
+     * expunge looks it up to leave alone the port-forwarding rules of a CKS node in an NSX zone.
+     */
+    private void removeRemovedNodeVmFromMap(final KubernetesClusterVmMapVO vmMapVO) {
+        kubernetesClusterVmMapDao.expunge(vmMapVO.getId());
     }
 
     /**
@@ -589,12 +640,13 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
      * <li>If the destroyed VM can't be expunged, the scale goes on, with a warning event that names the VM and its
      * state. The expunge task retries VMs left Destroyed, Expunging or in Error.</li>
      * </ul>
+     * The VM's SSH rules are revoked whenever the VM is left behind, also when it can't be destroyed or anything
+     * unexpected goes wrong.
      */
     protected void destroyRemovedNodeVm(final UserVmVO userVM) throws CloudRuntimeException {
         CallContext vmContext = CallContext.register(CallContext.current(),
                 ApiCommandResourceType.VirtualMachine);
         vmContext.setEventResourceId(userVM.getId());
-        // Also left behind if it can't be destroyed, or anything unexpected goes wrong
         boolean leftBehind = true;
         try {
             leftBehind = destroyAndExpungeRemovedNodeVm(userVM);
@@ -607,6 +659,9 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
     }
 
     /**
+     * Destroys and expunges the VM. destroyVm can fail after the VM has been destroyed, on the resource count updates
+     * that follow, so a failure is checked against the VM's state.
+     *
      * @return true if the VM is left behind, false if it is expunged
      * @throws CloudRuntimeException if the VM can't be destroyed, once the cluster is moved on OperationFailed
      */
@@ -614,7 +669,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         try {
             userVmService.destroyVm(userVM.getId(), true);
         } catch (ResourceUnavailableException | CloudRuntimeException e) {
-            // destroyVm can fail after the VM has been destroyed, on the resource count updates that follow
             RemovedNodeVm vm = lookUpRemovedNodeVm(userVM, "destroyed");
             if (vm.expunged) {
                 logger.warn("Destroying VM {} of the node removed from Kubernetes cluster {} reported an error, but the VM is expunged",
@@ -670,11 +724,16 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         return new RemovedNodeVm(false, vm.getState());
     }
 
-    /** @return false if the VM turns out to be expunged, true if it is left behind. Doesn't throw. */
+    /**
+     * Warns that the VM could not be expunged, unless it has been expunged meanwhile, for example by the expunge
+     * task. The warning is also recorded as an event for the VM's owner, who has to see why the VM still holds the
+     * cluster's network.
+     *
+     * @return false if the VM turns out to be expunged, true if it is left behind. Doesn't throw.
+     */
     private boolean warnVmNotExpunged(final UserVmVO userVM, final Exception expungeError) {
         RemovedNodeVm vm = lookUpRemovedNodeVm(userVM, "expunged");
         if (vm.expunged) {
-            // Expunged meanwhile, by the expunge task for one
             logger.info("VM {} of the node removed from Kubernetes cluster {} has been expunged", userVM, kubernetesCluster);
             return false;
         }
@@ -689,7 +748,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                 userVM, kubernetesCluster, vm.state);
         logger.warn(message, expungeError);
         try {
-            // Recorded for the VM's owner, who has to see why the VM still holds the network
             ActionEventUtils.onCompletedActionEvent(CallContext.current().getCallingUserId(), userVM.getAccountId(),
                     EventVO.LEVEL_WARN, KubernetesClusterEventTypes.EVENT_KUBERNETES_CLUSTER_SCALE,
                     message, userVM.getId(), ApiCommandResourceType.VirtualMachine.toString(), 0);
@@ -705,7 +763,8 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
      * nodes that remain, where the rule would conflict with the rule of a node added later, and none runs if the
      * scale-down stops. Left alone are: a rule provided by NSX (the VM's expunge leaves the port-forwarding rules of a
      * CKS node alone in an NSX zone); the rule on the port this scale reaches the cluster through, if it is the removed
-     * VM's, as the nodes that remain are still to be reached through it; and the VM's other rules.
+     * VM's, as the nodes that remain are still to be reached through it; and the VM's other rules. The rules are
+     * revoked in a call context of their own, rather than the VM's or the scale's.
      */
     protected void revokeRemovedNodeVmSshRules(final UserVmVO userVM) {
         boolean registered = false;
@@ -714,7 +773,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                     networkModel.isProviderSupportServiceInNetwork(network.getId(), Network.Service.PortForwarding, Network.Provider.Nsx)) {
                 return;
             }
-            // A context of its own rather than the VM's or the scale's
             CallContext.register(CallContext.current(), null);
             registered = true;
             for (PortForwardingRuleVO pfRule : portForwardingRulesDao.listByVm(userVM.getId())) {
@@ -810,6 +868,21 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                 .count();
     }
 
+    /**
+     * Nodes are removed from the end of the list: this puts workers whose VMs are down last, so a
+     * scale-down removes those first. The sort is stable, so the order is otherwise kept.
+     */
+    private void sortDownWorkersLast(List<KubernetesClusterVmMapVO> workerVMsMap) {
+        Set<Long> downVmIds = workerVMsMap.stream().map(KubernetesClusterVmMapVO::getVmId)
+                .filter(this::isVmDown).collect(Collectors.toSet());
+        workerVMsMap.sort(Comparator.comparing(vm -> downVmIds.contains(vm.getVmId())));
+    }
+
+    /**
+     * The CKS-created worker nodes to remove to reach the requested size, the last ones of the cluster. The cluster
+     * size also counts the nodes added with addNodesToKubernetesCluster, which scaling never removes. Workers whose
+     * VMs are down are taken first, see {@link #sortDownWorkersLast}.
+     */
     public List<KubernetesClusterVmMapVO> getWorkerNodesToRemove() {
         List<KubernetesClusterVmMapVO> clusterVMs = getKubernetesClusterVMMaps();
         List<KubernetesClusterVmMapVO> workerVMsMap = new ArrayList<>();
@@ -823,14 +896,9 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         }
         int unflaggedControlNodes = getUnflaggedControlNodes(clusterVMs).size();
         List<KubernetesClusterVmMapVO> removableVMsMap = new ArrayList<>(workerVMsMap.subList(unflaggedControlNodes, workerVMsMap.size()));
-        // Nodes are removed from the end of the list: put workers whose VMs are down last, so a
-        // scale-down removes those first. The sort is stable, so the order is otherwise kept.
-        Set<Long> downVmIds = removableVMsMap.stream().map(KubernetesClusterVmMapVO::getVmId)
-                .filter(this::isVmDown).collect(Collectors.toSet());
-        removableVMsMap.sort(Comparator.comparing(vm -> downVmIds.contains(vm.getVmId())));
+        sortDownWorkersLast(removableVMsMap);
         int desiredWorkerNodes = clusterSize == null ? (int) kubernetesCluster.getNodeCount() : clusterSize.intValue();
         int totalWorkerNodes = removableVMsMap.size();
-        // The cluster size also counts nodes added with addNodesToKubernetesCluster, which scaling never removes
         int toRemoveCount = Math.min(totalWorkerNodes, Math.max(0, totalWorkerNodes + externalNodes - desiredWorkerNodes));
         return new ArrayList<>(removableVMsMap.subList(totalWorkerNodes - toRemoveCount, totalWorkerNodes));
     }
@@ -850,6 +918,9 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
     /**
      * Checks the request against the cluster's VMs and corrects the stored node counts, cores and memory
      * if they no longer match the worker VMs, so the scale works from the real node count.
+     * <p>
+     * A size equal to the stored count is the reported size passed back unchanged (the UI always sends it): the size
+     * is taken as the number of worker VMs, so only the stored count is corrected.
      */
     protected void validateAndSyncWorkerNodeCount() throws CloudRuntimeException {
         if (KubernetesCluster.State.Created.equals(originalState)) {
@@ -860,14 +931,12 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         long controlNodes = clusterVMs.stream().filter(KubernetesClusterVmMapVO::isControlNode).count();
         long etcdNodes = clusterVMs.stream().filter(KubernetesClusterVmMapVO::isEtcdNode).count();
         long workerNodes = clusterVMs.stream().filter(vm -> !vm.isControlNode() && !vm.isEtcdNode()).count();
-        // Clusters created before the control node flag existed have it unset on every VM, so their VMs can not be told apart
-        boolean nodeTypesKnown = controlNodes > 0 || kubernetesCluster.getControlNodeCount() == 0;
+        boolean nodeTypesKnown = KubernetesClusterManagerImpl.areNodeTypesKnown(kubernetesCluster, clusterVMs);
         if (!nodeTypesKnown) {
             workerNodes = storedNodes;
         }
         long externalNodes = clusterVMs.stream().filter(KubernetesClusterVmMapVO::isExternalNode).count();
         if (nodeIds == null && clusterSize != null && clusterSize == storedNodes) {
-            // The reported size was passed back unchanged (the UI always sends it), only correct the stored count
             clusterSize = workerNodes;
             if (clusterSize < 1) {
                 logAndThrow(Level.WARN, String.format("Scaling failed for Kubernetes cluster : %s, it has no worker nodes", kubernetesCluster.getName()));
@@ -896,6 +965,13 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         }
     }
 
+    /**
+     * Writes the node counts, cores and memory counted from the cluster's VMs, when they differ from the stored ones.
+     * <p>
+     * An operation that adds or removes the cluster's VMs first moves the cluster out of the state this request was
+     * accepted in. Holding the row while the state is checked keeps one from starting before the counts are written,
+     * so the VMs of an operation still running never end up in them.
+     */
     private void syncNodeCounts(List<KubernetesClusterVmMapVO> clusterVMs, long controlNodes, long etcdNodes, long workerNodes) {
         if (controlNodes == kubernetesCluster.getControlNodeCount() && etcdNodes == kubernetesCluster.getEtcdNodeCount()
                 && workerNodes == kubernetesCluster.getNodeCount()) {
@@ -904,9 +980,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         logger.warn("Kubernetes cluster {} records {} control, {} etcd and {} worker nodes but has {}, {} and {}, correcting it", kubernetesCluster,
                 kubernetesCluster.getControlNodeCount(), kubernetesCluster.getEtcdNodeCount(), kubernetesCluster.getNodeCount(), controlNodes, etcdNodes, workerNodes);
         Pair<Long, Long> capacity = getClusterVMsCapacity(clusterVMs);
-        // An operation that adds or removes the cluster's VMs first moves the cluster out of the state this request
-        // was accepted in. Holding the row while the state is checked keeps one from starting before the counts are
-        // written, so the VMs of an operation still running never end up in them.
         kubernetesCluster = Transaction.execute((TransactionCallback<KubernetesClusterVO>) status -> {
             KubernetesClusterVO kubernetesClusterVO = kubernetesClusterDao.lockRow(kubernetesCluster.getId(), true);
             if (kubernetesClusterVO == null || kubernetesClusterVO.getState() != originalState) {
@@ -1055,17 +1128,18 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
     /**
      * Finishes a scale-up that ended without completing, for example because the management server running it stopped.
      * A scale-up adds its worker VMs to the cluster before it stores the new size, so the VMs beyond the stored counts
-     * are its newest workers. Once each has had time to settle, a worker with no Kubernetes node is removed, as the
-     * scale-up does on failure, and a worker that is a node is counted in the cluster's size, as it does on success.
-     * Nothing is changed while the nodes cannot be listed.
+     * are its newest workers. They are compared by count, not by type: external nodes are in the node count, and the
+     * maps of old clusters do not all mark their control nodes. Once each has had time to settle, a worker with no
+     * Kubernetes node is removed, as the scale-up does on failure, and a worker that is a node is counted in the
+     * cluster's size, as it does on success.
+     * Nothing is changed while the nodes cannot be listed, or when there are more VMs beyond the counts than workers: some
+     * of them are then not workers, and the newest workers need not be the ones the scale-up added.
      */
     public InterruptedScaleUpCleanup removeWorkersOfInterruptedScaleUp() {
         network = networkDao.findById(kubernetesCluster.getNetworkId());
         owner = accountDao.findById(kubernetesCluster.getAccountId());
         sshKeyFile = getManagementServerSshPublicKeyFile();
         List<KubernetesClusterVmMapVO> vmMaps = getKubernetesClusterVMMaps();
-        // compared by count, not by type: external nodes are in the node count, and the maps of old clusters do not
-        // all mark their control nodes
         int extra = vmMaps.size() - (int) kubernetesCluster.getTotalNodeCount();
         if (extra <= 0) {
             return InterruptedScaleUpCleanup.DONE;
@@ -1074,13 +1148,18 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                 .filter(vm -> !vm.isExternalNode() && !vm.isControlNode() && !vm.isEtcdNode())
                 .sorted(Comparator.comparingLong(KubernetesClusterVmMapVO::getId))
                 .collect(Collectors.toList());
-        List<Pair<KubernetesClusterVmMapVO, UserVmVO>> added = workers.subList(Math.max(0, workers.size() - extra), workers.size()).stream()
-                .map(vmMap -> new Pair<>(vmMap, userVmDao.findById(vmMap.getVmId()))).collect(Collectors.toList());
-        if (added.isEmpty()) {
+        if (workers.isEmpty()) {
             reportInterruptedScaleUp(String.format("Kubernetes cluster %s has %d VMs beyond its node counts, none of them a worker, so none of " +
                     "them was removed", kubernetesCluster.getName(), extra));
             return InterruptedScaleUpCleanup.LEFT_OVER;
         }
+        if (workers.size() < extra) {
+            reportInterruptedScaleUp(String.format("Kubernetes cluster %s has %d VMs beyond its node counts, more than its %d workers, so some of " +
+                    "them are not workers and none of them was removed", kubernetesCluster.getName(), extra, workers.size()));
+            return InterruptedScaleUpCleanup.LEFT_OVER;
+        }
+        List<Pair<KubernetesClusterVmMapVO, UserVmVO>> added = workers.subList(workers.size() - extra, workers.size()).stream()
+                .map(vmMap -> new Pair<>(vmMap, userVmDao.findById(vmMap.getVmId()))).collect(Collectors.toList());
         boolean settling = added.stream().anyMatch(vm -> isSettling(vm.second()));
         Map<String, Boolean> nodes = getKubernetesNodes();
         if (nodes == null) {
@@ -1147,11 +1226,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                 }
             }
             reportInterruptedScaleUp(removed, mapsDropped - removed.size(), adopted, counted, notReady, kept);
-        }
-        if (added.size() < extra) {
-            reportInterruptedScaleUp(String.format("Kubernetes cluster %s still has %d VMs beyond its node counts that are not workers",
-                    kubernetesCluster.getName(), extra - added.size()));
-            return InterruptedScaleUpCleanup.LEFT_OVER;
         }
         return notReady.isEmpty() && kept.isEmpty() ? InterruptedScaleUpCleanup.DONE : InterruptedScaleUpCleanup.LEFT_OVER;
     }
@@ -1220,6 +1294,8 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
     }
 
     /**
+     * An empty list counts as not listed, as a cluster always lists its control nodes.
+     *
      * @return whether each Kubernetes node of the cluster, by name, is Ready, or null when the nodes could not be listed
      */
     protected Map<String, Boolean> getKubernetesNodes() {
@@ -1242,7 +1318,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                     nodes.put(fields[0], fields.length > 1 && "True".equals(fields[1]));
                 }
             }
-            // a cluster always lists its control nodes
             return nodes.isEmpty() ? null : nodes;
         } catch (Exception e) {
             logger.warn("Unable to list the Kubernetes nodes of cluster {}", kubernetesCluster, e);
@@ -1250,13 +1325,16 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         }
     }
 
+    /**
+     * Destroys and expunges a worker VM, then revokes its SSH rules. The rules are listed before the VM is expunged,
+     * which removes its port forwarding rules but not its firewall rules.
+     */
     protected boolean destroyAndExpungeVm(UserVmVO vm) {
         IpAddress sshIp = null;
         List<PortForwardingRuleVO> nodeSshRules = Collections.emptyList();
         try {
             sshIp = getNodeSshIp();
             if (sshIp != null) {
-                // listed before the VM is expunged, which removes its port forwarding rules but not its firewall rules
                 nodeSshRules = listNodeSshPortForwardingRules(sshIp, vm.getId());
             }
         } catch (Exception e) {
@@ -1366,7 +1444,6 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
             try {
                 scaleUpKubernetesClusterSize(newVmRequiredCount);
             } finally {
-                // a failed scale-up would otherwise leave its join token until the TTL
                 deleteJoinToken();
             }
         }
@@ -1388,15 +1465,12 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         return maxSize != null && (!maxSize.equals(kubernetesCluster.getMaxSize()));
     }
 
-    public boolean scaleCluster() throws CloudRuntimeException {
-        init();
-        if (logger.isInfoEnabled()) {
-            logger.info("Scaling Kubernetes cluster {}", kubernetesCluster);
-        }
-        scaleTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterScaleTimeout.value() * 1000;
-        // The request was validated for the state it was accepted in, for example what Alert allows,
-        // and another operation may have started since. That operation may need the template launch
-        // permission, so the refusal must not revoke it.
+    /**
+     * The request was validated for the state it was accepted in, for example what Alert allows,
+     * and another operation may have started since. That operation may need the template launch
+     * permission, so this refusal must not revoke it.
+     */
+    private void failIfStateChangedSinceRequest() throws CloudRuntimeException {
         KubernetesClusterVO currentCluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
         if (currentCluster != null && !currentCluster.getState().equals(originalState)) {
             String msg = String.format("Scaling Kubernetes cluster : %s failed, it went from %s to %s state after the request was accepted, please retry",
@@ -1404,6 +1478,15 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
             logger.warn(msg);
             throw new CloudRuntimeException(msg);
         }
+    }
+
+    public boolean scaleCluster() throws CloudRuntimeException {
+        init();
+        if (logger.isInfoEnabled()) {
+            logger.info("Scaling Kubernetes cluster {}", kubernetesCluster);
+        }
+        scaleTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterScaleTimeout.value() * 1000;
+        failIfStateChangedSinceRequest();
 
         // Only once the cluster is known to still be in the state the request was accepted in, as this may correct its stored counts
         validateAndSyncWorkerNodeCount();
@@ -1465,8 +1548,11 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
         return true;
     }
 
+    /**
+     * Completes the scaling state only if this worker entered it: a cluster this worker did not move, such as one
+     * never started, may now be held by another operation.
+     */
     private void completeScaling() {
-        // a cluster this worker did not move, such as one never started, may now be held by another operation
         if (isScalingStateEntered()) {
             stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationSucceeded);
         }

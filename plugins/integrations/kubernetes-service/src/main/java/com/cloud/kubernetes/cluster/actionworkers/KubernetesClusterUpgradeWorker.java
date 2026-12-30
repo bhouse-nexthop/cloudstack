@@ -62,7 +62,11 @@ import com.cloud.vm.VirtualMachine;
  */
 public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpdateWorker {
 
-    /** Cluster detail holding the id of the Kubernetes version that an upgrade, not finished yet, is upgrading to. */
+    /**
+     * Cluster detail holding the id of the Kubernetes version that an upgrade, not finished yet, is upgrading to.
+     * It is kept until the cluster is Running again, so that a failed upgrade can be told apart from other causes
+     * of Alert.
+     */
     public static final String UPGRADE_VERSION_DETAIL = "upgradeKubernetesVersionId";
     /**
      * Cluster detail holding the Kubernetes version of an upgrade that ran the upgrade script on a node and has not
@@ -193,6 +197,7 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpda
      * copied the new ISO's autoscaler manifest to the control node. Once the nodes in this upgrade
      * have imported the new ISO's images, redeploy the autoscaler from it with the cluster's
      * settings. A failure leaves the previous autoscaler running, so it doesn't fail the upgrade.
+     * It runs while the cluster is still Upgrading, so autoscaling can't be changed meanwhile.
      */
     protected void updateAutoscaler() {
         if (!kubernetesCluster.getAutoscalingEnabled()) {
@@ -233,7 +238,10 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpda
         return commands;
     }
 
-    /** Applies the add-ons and waits for their pods; returns why it failed, or null */
+    /**
+     * Applies the add-ons and waits for their pods; returns why it failed, or null.
+     * Runs before the new version is recorded, so that upgrading to the same version again applies them again.
+     */
     protected String applyAddons() {
         for (Pair<String, String> addon : getAddonApplyCommands()) {
             boolean applied = false;

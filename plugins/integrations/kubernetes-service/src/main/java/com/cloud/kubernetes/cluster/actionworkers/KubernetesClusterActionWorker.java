@@ -183,11 +183,15 @@ public class KubernetesClusterActionWorker {
     public static final String CKS_CONFIG_PATH = "/usr/share/cloudstack-management/cks";
     public static final String KUBE_CONFIG_DATA_DETAIL = "kubeConfigData";
     protected static final long KUBE_CONFIG_REFRESH_TIMEOUT_MS = 2 * 60 * 1000L;
-    // Only clusters created with the cloud controller manager wired up get the kubelet flag, so nodes
-    // added to older clusters are not left tainted waiting for a CCM that may never initialise them.
+    /**
+     * Only clusters created with the cloud controller manager wired up get the kubelet flag, so nodes
+     * added to older clusters are not left tainted waiting for a CCM that may never initialise them.
+     */
     public static final String EXTERNAL_CLOUD_PROVIDER_DETAIL = "externalCloudProvider";
     protected static final String KUBELET_CLOUD_PROVIDER_ARG_KEY = "{{ k8s.kubelet.cloud.provider.arg }}";
-    // Kubelets 1.29+ leave a node without an InternalIP until the CCM sets one unless --node-ip is given
+    /**
+     * Kubelets 1.29+ leave a node without an InternalIP until the CCM sets one unless --node-ip is given.
+     */
     public static final String KUBELET_CLOUD_PROVIDER_ARGS = " --cloud-provider=external$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == \"src\") print \" --node-ip=\" $(i + 1)}')";
 
     protected Logger logger = LogManager.getLogger(getClass());
@@ -195,9 +199,12 @@ public class KubernetesClusterActionWorker {
     protected final static List<KubernetesClusterNodeType> CLUSTER_NODES_TYPES_LIST = Arrays.asList(WORKER, CONTROL, ETCD);
 
     protected StateMachine2<KubernetesCluster.State, KubernetesCluster.Event, KubernetesCluster> _stateMachine = KubernetesCluster.State.getStateMachine();
-    // whether this worker has started its operation with transitToOperationState, and the state the operation moved
-    // the cluster to and has not moved it out of yet
+    /** Whether this worker has started its operation with {@link #transitToOperationState}. */
     private boolean operationStarted = false;
+    /**
+     * The state the operation moved the cluster to and has not moved it out of yet. The operation holds it until
+     * another operation moves the cluster on; null once another operation has.
+     */
     private KubernetesCluster.State ownedState;
     // the state transitToOperationState moved the cluster from
     private KubernetesCluster.State operationStartState;
@@ -429,10 +436,13 @@ public class KubernetesClusterActionWorker {
         }
     }
 
+    /**
+     * Logs the message, detaches the binaries ISO, moves the cluster on with the event and throws. The ISO is
+     * detached before the state changes: once the cluster is in Alert, a retry of the upgrade may attach it again.
+     */
     protected void logTransitStateDetachIsoAndThrow(final Level logLevel, final String message, final KubernetesCluster kubernetesCluster,
                                                     final List<UserVm> clusterVMs, final KubernetesCluster.Event event, final Exception e) throws CloudRuntimeException {
         logMessage(logLevel, message, e);
-        // Detach first: once the cluster is in Alert, a retry of the upgrade may attach the ISO again
         detachIsoKubernetesVMs(clusterVMs);
         stateTransitTo(kubernetesCluster.getId(), event);
         if (e == null) {
@@ -516,9 +526,7 @@ public class KubernetesClusterActionWorker {
                 end++;
             }
             if (!inWriteFiles || !text.equals("content: |")) {
-                // the whole block of any other block scalar is kept, so that a line in it is never taken for a key
-                boolean blockScalar = text.matches("(- )?[^\\s:#]+:\\s+[|>].*");
-                List<String> kept = blockScalar ? lines.subList(i, end) : lines.subList(i, i + 1);
+                List<String> kept = isBlockScalarKey(text) ? lines.subList(i, end) : lines.subList(i, i + 1);
                 result.addAll(kept);
                 i += kept.size();
                 continue;
@@ -537,6 +545,14 @@ public class KubernetesClusterActionWorker {
         return String.join("\n", result);
     }
 
+    /**
+     * Whether the line, without its indent, is a key whose value is a block scalar. Such a block is kept whole, so
+     * that a line in it is never taken for a key.
+     */
+    private static boolean isBlockScalarKey(final String text) {
+        return text.matches("(- )?[^\\s:#]+:\\s+[|>].*");
+    }
+
     private static int indentOf(final String line) {
         int indent = 0;
         while (indent < line.length() && line.charAt(indent) == ' ') {
@@ -545,7 +561,11 @@ public class KubernetesClusterActionWorker {
         return indent;
     }
 
-    /** The value of a literal block scalar with clip chomping, or null if it is empty or holds a jinja delimiter */
+    /**
+     * The value of a literal block scalar with clip chomping, or null if it is empty or holds a jinja delimiter. A
+     * block with carriage returns, which YAML would normalize, or with whitespace-only lines that carry content is
+     * also null, so it is left to cloud-init.
+     */
     private static String getLiteralBlockValue(final List<String> block) {
         int last = block.size() - 1;
         while (last >= 0 && block.get(last).isBlank()) {
@@ -555,7 +575,6 @@ public class KubernetesClusterActionWorker {
             return null;
         }
         int indent = indentOf(block.stream().filter(l -> !l.isBlank()).findFirst().orElse(""));
-        // left to cloud-init: line breaks YAML would normalize, and whitespace-only lines that carry content
         if (block.stream().anyMatch(l -> l.indexOf('\r') >= 0 || (l.isBlank() && l.length() > indent))) {
             return null;
         }
@@ -570,7 +589,10 @@ public class KubernetesClusterActionWorker {
         return content.contains("{{") || content.contains("{%") || content.contains("{#") ? null : content;
     }
 
-    /** Whether the write_files entry around the content key at line contentLine already has an encoding key */
+    /**
+     * Whether the write_files entry around the content key at line contentLine already has an encoding key, either
+     * among the entry's other keys or as its first key, on its "- " line.
+     */
     private static boolean hasEncodingKey(final List<String> lines, final int contentLine, final int blockEnd, final int keyIndent) {
         int j = contentLine - 1;
         for (; j >= 0 && (lines.get(j).isBlank() || indentOf(lines.get(j)) >= keyIndent); j--) {
@@ -578,7 +600,6 @@ public class KubernetesClusterActionWorker {
                 return true;
             }
         }
-        // the entry's first key, on its "- " line
         if (j >= 0 && keyIndent >= 2 && lines.get(j).startsWith("- encoding:", keyIndent - 2)) {
             return true;
         }
@@ -689,6 +710,24 @@ public class KubernetesClusterActionWorker {
             logger.warn(String.format("Unable to retrieve VMs for Kubernetes cluster : %s", kubernetesCluster.getName()));
             return null;
         }
+        for (Long vmId : getControlVmIds(clusterVMs)) {
+            UserVm vm = userVmDao.findById(vmId);
+            if (vm != null) {
+                return vm;
+            }
+        }
+        logger.warn(String.format("Unable to find a control node VM for Kubernetes cluster : %s", kubernetesCluster.getName()));
+        return null;
+    }
+
+    /**
+     * Returns the ids of the cluster's control VMs, lowest first: the VMs flagged as control nodes.
+     * <p>
+     * When no VM is flagged, returns the lowest id among the VMs CKS created that are not etcd nodes. This covers
+     * clusters created before the control node flag existed, and ExternalManaged clusters whose VMs were added
+     * without it. Nodes added with addNodesToKubernetesCluster are never picked.
+     */
+    protected List<Long> getControlVmIds(List<KubernetesClusterVmMapVO> clusterVMs) {
         List<KubernetesClusterVmMapVO> nodeVMs = clusterVMs.stream()
                 .filter(vmMap -> !vmMap.isEtcdNode() && !vmMap.isExternalNode())
                 .sorted(Comparator.comparingLong(KubernetesClusterVmMapVO::getVmId))
@@ -698,18 +737,9 @@ public class KubernetesClusterActionWorker {
                 .map(KubernetesClusterVmMapVO::getVmId)
                 .collect(Collectors.toList());
         if (controlVmIds.isEmpty() && !nodeVMs.isEmpty()) {
-            // No row flagged: clusters created before the control_node column existed, or
-            // ExternalManaged clusters whose VMs were added without isControlNode: keep the old lowest-id pick
-            controlVmIds = List.of(nodeVMs.get(0).getVmId());
+            return List.of(nodeVMs.get(0).getVmId());
         }
-        for (Long vmId : controlVmIds) {
-            UserVm vm = userVmDao.findById(vmId);
-            if (vm != null) {
-                return vm;
-            }
-        }
-        logger.warn(String.format("Unable to find a control node VM for Kubernetes cluster : %s", kubernetesCluster.getName()));
-        return null;
+        return controlVmIds;
     }
 
     protected String getControlVmPrivateIp() {
@@ -965,8 +995,26 @@ public class KubernetesClusterActionWorker {
         if (sshIp == null) {
             throw new CloudRuntimeException(String.format("Unable to find the SSH IP address %s of Kubernetes cluster %s", publicIpAddress, kubernetesCluster.getName()));
         }
+        Map<Long, PortForwardingRuleVO> sshRules = getPreferredNodeSshRules(sshIp);
+        for (UserVm vm : vms) {
+            PortForwardingRuleVO rule = sshRules.get(vm.getId());
+            if (rule == null) {
+                throw new CloudRuntimeException(String.format("No port forwarding rule to port %d of node %s found on %s",
+                        DEFAULT_SSH_PORT, vm.getHostName(), publicIpAddress));
+            }
+            result.put(vm.getId(), new Pair<>(publicIpAddress, rule.getSourcePortStart()));
+        }
+        return result;
+    }
+
+    /**
+     * Each node's port forwarding rule to TCP port 22 on the given IP, by VM id: from port 2222 up, any port for an
+     * etcd node. Of several rules for a node, one the cluster created comes first, as a user's own rule to port 22 of
+     * a node may not be reachable from the management server; then Active, then Add, then Staged rules, then the
+     * lowest port.
+     */
+    protected Map<Long, PortForwardingRuleVO> getPreferredNodeSshRules(IpAddress sshIp) {
         List<FirewallRule.State> stateOrder = List.of(FirewallRule.State.Active, FirewallRule.State.Add, FirewallRule.State.Staged);
-        // A user's own rule to port 22 of a node may not be reachable from the management server
         Set<Long> clusterRuleIds = getClusterRuleIds();
         Comparator<PortForwardingRuleVO> preferred = Comparator
                 .comparing((PortForwardingRuleVO rule) -> !clusterRuleIds.contains(rule.getId()))
@@ -984,15 +1032,7 @@ public class KubernetesClusterActionWorker {
                 sshRules.merge(rule.getVirtualMachineId(), rule, BinaryOperator.minBy(preferred));
             }
         }
-        for (UserVm vm : vms) {
-            PortForwardingRuleVO rule = sshRules.get(vm.getId());
-            if (rule == null) {
-                throw new CloudRuntimeException(String.format("No port forwarding rule to port %d of node %s found on %s",
-                        DEFAULT_SSH_PORT, vm.getHostName(), publicIpAddress));
-            }
-            result.put(vm.getId(), new Pair<>(publicIpAddress, rule.getSourcePortStart()));
-        }
-        return result;
+        return sshRules;
     }
 
     /**
@@ -1233,27 +1273,27 @@ public class KubernetesClusterActionWorker {
      * Drains a Kubernetes node through the cluster's API endpoint, so that it can be removed or upgraded.
      * Each attempt runs "kubectl drain" with the timeout of the cloud.kubernetes.cluster.node.drain.timeout setting,
      * and the SSH call waits a little longer than that. A failed attempt, whether the command fails or the SSH call
-     * does, is retried after waiting, until the attempts are used up or the deadline has passed. No attempt runs
-     * past the deadline. A failed drain leaves the node cordoned: the caller uncordons it if it cordoned it, as only
+     * does, is retried after waiting, until the attempts are used up or the deadline has passed. A retry waits only
+     * if an attempt can still start after the wait. No attempt runs past the deadline, which would evict pods for
+     * nothing. A failed drain leaves the node cordoned: the caller uncordons it if it cordoned it, as only
      * the caller knows whether the node was cordoned before.
      *
-     * @return whether the node was drained, and the output of the last attempt, which explains a failure
+     * @return whether the node was drained, and the end of the output of the last attempt, which explains a
+     * failure: a drain blocked by a PodDisruptionBudget logs every retry of every eviction
      */
     protected Pair<Boolean, String> drainKubernetesClusterNode(final String ipAddress, final int port, final UserVm vm,
                                                               final int attempts, final long retryWait, final long deadline) {
-        final String nodeName = getNodeName(vm);
+        final String nodeName = getKubernetesNodeName(vm);
         Long configuredTimeout = KubernetesClusterService.KubernetesClusterNodeDrainTimeout.value();
         final long drainTimeout = configuredTimeout != null && configuredTimeout >= 1 ? configuredTimeout :
                 Long.parseLong(KubernetesClusterService.KubernetesClusterNodeDrainTimeout.defaultValue());
         String output = "no time was left to drain the node before the operation timed out";
         for (int attempt = 1; attempt <= attempts; attempt++) {
             if (attempt > 1) {
-                // Only wait if there will still be time for an attempt afterwards
                 if (System.currentTimeMillis() + retryWait + (DRAIN_SSH_MARGIN + 1) * 1000 > deadline || !sleepBeforeRetry(retryWait)) {
                     break;
                 }
             }
-            // Don't let an attempt run past the deadline of the operation, which would evict pods for nothing
             final long secondsLeft = (deadline - System.currentTimeMillis()) / 1000 - DRAIN_SSH_MARGIN;
             if (secondsLeft < 1) {
                 break;
@@ -1276,7 +1316,6 @@ public class KubernetesClusterActionWorker {
                         nodeName, vm, kubernetesCluster, attempt, attempts, e);
             }
         }
-        // A drain blocked by a PodDisruptionBudget logs every retry of every eviction; the end is what explains it
         return new Pair<>(false, StringUtils.right(output, MAX_DRAIN_OUTPUT_IN_ERROR));
     }
 
@@ -1287,25 +1326,32 @@ public class KubernetesClusterActionWorker {
     protected boolean isNodeCordoned(final UserVm vm) {
         try {
             Pair<Boolean, String> result = executeSshCommand(publicIpAddress, sshPort,
-                    String.format("sudo /opt/bin/kubectl get node %s -o jsonpath='{.spec.unschedulable}'", getNodeName(vm)), 10000, 10000, 30000);
+                    String.format("sudo /opt/bin/kubectl get node %s -o jsonpath='{.spec.unschedulable}'", getKubernetesNodeName(vm)), 10000, 10000, 30000);
             if (!Boolean.TRUE.equals(result.first()) || result.second() == null) {
                 logger.warn("Unable to find out whether node: {} on VM: {} in Kubernetes cluster: {} is cordoned, taking it as cordoned: {}",
-                        getNodeName(vm), vm, kubernetesCluster, result.second());
+                        getKubernetesNodeName(vm), vm, kubernetesCluster, result.second());
                 return true;
             }
-            // The output also holds anything written to stderr, such as a warning from sudo
-            return result.second().lines().anyMatch(line -> "true".equals(line.trim()));
+            return outputHasLine(result.second(), "true");
         } catch (Exception e) {
-            logger.warn("Unable to find out whether node: {} on VM: {} in Kubernetes cluster: {} is cordoned, taking it as cordoned", getNodeName(vm), vm, kubernetesCluster, e);
+            logger.warn("Unable to find out whether node: {} on VM: {} in Kubernetes cluster: {} is cordoned, taking it as cordoned", getKubernetesNodeName(vm), vm, kubernetesCluster, e);
             return true;
         }
+    }
+
+    /**
+     * Tells whether the output of a command run over SSH has a line that is the given text, ignoring surrounding
+     * whitespace. The output also holds anything written to stderr, such as a warning from sudo.
+     */
+    protected static boolean outputHasLine(final String output, final String line) {
+        return output != null && output.lines().anyMatch(l -> line.equals(l.trim()));
     }
 
     /** Uncordons nodes, only logging a warning for the ones that can't be uncordoned. */
     protected void uncordonNodes(final List<? extends UserVm> vms) {
         for (UserVm vm : vms) {
             if (!uncordonKubernetesClusterNode(publicIpAddress, sshPort, vm)) {
-                logger.warn("Unable to uncordon node: {} on VM: {} in Kubernetes cluster: {}", getNodeName(vm), vm, kubernetesCluster);
+                logger.warn("Unable to uncordon node: {} on VM: {} in Kubernetes cluster: {}", getKubernetesNodeName(vm), vm, kubernetesCluster);
             }
         }
     }
@@ -1349,6 +1395,8 @@ public class KubernetesClusterActionWorker {
      * Moves the cluster on with the given event. Once this worker has started its operation with
      * {@link #transitToOperationState}, it only moves the cluster out of the state that the operation last moved it
      * to: a cluster it never moved, or that has moved on since, may be held by another operation by now.
+     * A cluster that is Running or Stopped again is no longer in Alert because of a failed upgrade, so the detail
+     * recording that upgrade is removed.
      */
     protected boolean stateTransitTo(long kubernetesClusterId, KubernetesCluster.Event e) {
         KubernetesClusterVO kubernetesCluster = kubernetesClusterDao.findById(kubernetesClusterId);
@@ -1365,13 +1413,10 @@ public class KubernetesClusterActionWorker {
         try {
             boolean transitioned = _stateMachine.transitTo(kubernetesCluster, e, null, kubernetesClusterDao);
             if (operationStarted) {
-                // the operation holds the state it moved the cluster to, until another operation moves it on; on a
-                // miss, another operation already has
                 ownedState = transitioned ? kubernetesCluster.getState() : null;
             }
             if (transitioned && (KubernetesCluster.State.Running.equals(kubernetesCluster.getState()) ||
                     KubernetesCluster.State.Stopped.equals(kubernetesCluster.getState()))) {
-                // A cluster that is Running or Stopped again is no longer in Alert because of a failed upgrade
                 kubernetesClusterDetailsDao.removeDetail(kubernetesClusterId, KubernetesClusterUpgradeWorker.UPGRADE_VERSION_DETAIL);
             }
             return transitioned;
@@ -1603,6 +1648,10 @@ public class KubernetesClusterActionWorker {
         return joinEndpointIp;
     }
 
+    /**
+     * Deletes the join token on the control node. Called when an operation that joins nodes ends,
+     * failed or not, as the token would otherwise stay valid until its TTL runs out.
+     */
     protected void deleteJoinToken() {
         if (joinToken == null) {
             return;
@@ -1883,9 +1932,12 @@ public class KubernetesClusterActionWorker {
         return serviceOfferingDao.findById(offeringId);
     }
 
+    /**
+     * A cluster created before 4.21 has no control or worker node template, so it uses the default template, see
+     * {@link #getNodeTypeTemplate(Long)}.
+     */
     protected boolean isDefaultTemplateUsed() {
         if (kubernetesCluster.getControlNodeTemplateId() == null || kubernetesCluster.getWorkerNodeTemplateId() == null) {
-            // created before 4.21, see getNodeTypeTemplate()
             return true;
         }
         if (Arrays.asList(kubernetesCluster.getControlNodeTemplateId(), kubernetesCluster.getWorkerNodeTemplateId(), kubernetesCluster.getEtcdNodeTemplateId()).contains(kubernetesCluster.getTemplateId())) {
@@ -1908,6 +1960,22 @@ public class KubernetesClusterActionWorker {
     protected Set<Long> getClusterRuleIds() {
         return new HashSet<>(firewallRuleDetailsDao.findResourceIdsByNameAndValueIn(KUBERNETES_CLUSTER_RULE_DETAIL,
                 new Object[]{String.valueOf(kubernetesCluster.getId())}));
+    }
+
+    /**
+     * Of the given node SSH rules, the ones the cluster created, for each node that has one. A user's own rule to a
+     * node must not be opened or revoked by CKS. The rules of a node with no marked rule, made before CKS marked its
+     * rules, are all kept: they can't be told from a user's.
+     */
+    protected List<PortForwardingRuleVO> filterClusterSshRules(List<PortForwardingRuleVO> rules) {
+        if (rules.isEmpty()) {
+            return rules;
+        }
+        Set<Long> clusterRuleIds = getClusterRuleIds();
+        Set<Long> markedVmIds = rules.stream().filter(rule -> clusterRuleIds.contains(rule.getId()))
+                .map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
+        return rules.stream().filter(rule -> clusterRuleIds.contains(rule.getId()) || !markedVmIds.contains(rule.getVirtualMachineId()))
+                .collect(Collectors.toList());
     }
 
     protected void provisionPublicIpPortForwardingRule(IpAddress publicIp, Network network, Account account,
@@ -1983,9 +2051,13 @@ public class KubernetesClusterActionWorker {
         return k8sNodeConfig;
     }
 
+    /**
+     * Fills the cluster's registry details into a node's cloud-config, when the cluster has them.
+     * <p>
+     * setup-containerd runs without {@code bash -x}: the trace would write the registry credentials to the cloud-init
+     * output log.
+     */
     protected String updateKubeConfigWithRegistryDetails(String k8sConfig) {
-        /* add the docker private registry to the containerd config on the nodes, if the Kubernetes cluster
-         * is created to use one */
         String registryUsername = null;
         String registryPassword = null;
         String registryUrl = null;
@@ -2011,7 +2083,6 @@ public class KubernetesClusterActionWorker {
         k8sConfig = k8sConfig.replace(registryPullImagesKey, String.valueOf(pullImages));
         if (registryEnabled) {
             // Update runcmd in the cloud-init configuration to run a script that updates the containerd config with provided registry details
-            // No -x: the trace would write the registry credentials to the cloud-init output log.
             String runCmd = "- bash /opt/bin/setup-containerd";
 
             String registryEp = registryUrl.split("://")[1];
@@ -2021,7 +2092,6 @@ public class KubernetesClusterActionWorker {
             final String registryUrlEpKey = "{{registry.url.endpoint}}";
             final String registryAuthKey = "{{registry.token}}";
 
-            // Base64 keeps any character in these values from breaking the cloud-config, the template engine or the shell
             k8sConfig = k8sConfig.replace(registryUrlKey, encodeBase64(registryUrl));
             k8sConfig = k8sConfig.replace(registryUrlEpKey, encodeBase64(registryEp));
             k8sConfig = k8sConfig.replace(registryAuthKey, encodeBase64(registryUsername + ":" + registryPassword));
@@ -2029,6 +2099,9 @@ public class KubernetesClusterActionWorker {
         return k8sConfig;
     }
 
+    /**
+     * Base64 keeps any character in a registry value from breaking the cloud-config, the template engine or the shell.
+     */
     private static String encodeBase64(String value) {
         return Base64.encodeBase64String(value.getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
     }

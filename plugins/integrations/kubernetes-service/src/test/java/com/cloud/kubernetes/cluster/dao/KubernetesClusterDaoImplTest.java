@@ -60,6 +60,9 @@ public class KubernetesClusterDaoImplTest {
         }), Mockito.isNull());
     }
 
+    /**
+     * The cluster object gets back the state it still has, with no change left for a later update.
+     */
     @Test
     public void updateStateFailsWhenClusterLeftCurrentState() {
         KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
@@ -69,7 +72,6 @@ public class KubernetesClusterDaoImplTest {
         UpdateBuilder builder = Mockito.mock(UpdateBuilder.class);
         Assert.assertFalse(updateStateWithRowsUpdated(0, cluster, builder));
 
-        // the cluster object gets back the state it still has, with no change left for a later update
         org.mockito.InOrder inOrder = Mockito.inOrder(builder);
         inOrder.verify(builder).set(cluster, "state", KubernetesCluster.State.Scaling);
         inOrder.verify(builder).set(cluster, "state", KubernetesCluster.State.Running);

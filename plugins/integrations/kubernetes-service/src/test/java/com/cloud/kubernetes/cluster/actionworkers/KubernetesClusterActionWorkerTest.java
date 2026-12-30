@@ -410,12 +410,15 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertTrue(actionWorker.transitToOperationState(KubernetesCluster.Event.UpgradeRequested));
     }
 
+    /**
+     * The compare-and-set misses even where the operation could go on without a transition: the other operation owns
+     * the state now.
+     */
     @Test(expected = CloudRuntimeException.class)
     public void testTransitToOperationStateFailsWhenAnotherOperationMovedClusterFirst() {
         KubernetesClusterVO cluster = mockClusterInState(KubernetesCluster.State.Running);
         Mockito.when(kubernetesClusterDao.updateState(KubernetesCluster.State.Running, KubernetesCluster.Event.StopRequested,
                 KubernetesCluster.State.Stopping, cluster, null)).thenReturn(false);
-        // the compare-and-set misses even where the operation could go on without a transition: the other operation owns the state now
         actionWorker.transitToOperationState(KubernetesCluster.Event.StopRequested, KubernetesCluster.State.Running);
     }
 
@@ -432,6 +435,9 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
     }
 
+    /**
+     * A step that failed and was retried successfully still completes the operation.
+     */
     @Test
     public void testStateTransitToFollowsTheStatesTheOperationMovesTheClusterTo() {
         KubernetesClusterVO cluster = mockClusterInState(KubernetesCluster.State.Running);
@@ -450,7 +456,6 @@ public class KubernetesClusterActionWorkerTest {
 
         actionWorker.transitToOperationState(KubernetesCluster.Event.UpgradeRequested);
         Assert.assertTrue(actionWorker.stateTransitTo(DEFAULT_ID, KubernetesCluster.Event.OperationFailed));
-        // a step that failed and was retried successfully still completes the operation
         Assert.assertTrue(actionWorker.stateTransitTo(DEFAULT_ID, KubernetesCluster.Event.OperationSucceeded));
     }
 
@@ -524,6 +529,7 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.verify(worker, Mockito.times(1)).sleepBeforeRetry(5);
     }
 
+    /** The node is not uncordoned: the caller does that, as only it knows whether it cordoned the node. */
     @Test
     public void testDrainKubernetesClusterNodeUsesEveryAttempt() throws Exception {
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
@@ -538,10 +544,12 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertEquals("pdb", result.second());
         Mockito.verify(worker, Mockito.times(3)).executeSshCommand(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
         Mockito.verify(worker, Mockito.times(2)).sleepBeforeRetry(5);
-        // The caller uncordons the node, as only it knows whether it cordoned it
         Mockito.verify(worker, Mockito.never()).uncordonKubernetesClusterNode(Mockito.anyString(), Mockito.anyInt(), Mockito.any());
     }
 
+    /**
+     * With 90 seconds left there is one attempt, with kubectl's timeout cut to what is left after the SSH margin.
+     */
     @Test
     public void testDrainKubernetesClusterNodeStopsRetryingAtDeadline() throws Exception {
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
@@ -549,7 +557,6 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.doReturn(new Pair<>(false, "timed out"))
                 .when(worker).executeSshCommand(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
 
-        // 90 seconds left: one attempt, with kubectl's timeout cut to what is left after the SSH margin
         Pair<Boolean, String> result = worker.drainKubernetesClusterNode("10.0.0.1", 2222, vm, 3, 60000, System.currentTimeMillis() + 90500);
 
         Assert.assertFalse(result.first());
@@ -729,7 +736,6 @@ public class KubernetesClusterActionWorkerTest {
         Mockito.when(version.getSemanticVersion()).thenReturn("1.33.1");
         Mockito.when(actionWorker.kubernetesCluster.getKubernetesVersionId()).thenReturn(DEFAULT_ID);
         Mockito.when(kubernetesSupportedVersionDao.findById(DEFAULT_ID)).thenReturn(version);
-        // the join token and CA hash are filled in with the version
         actionWorker.joinToken = "abcdef.0123456789abcdef";
         actionWorker.joinCaCertHash = "sha256:" + "ab".repeat(32);
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
@@ -945,6 +951,7 @@ public class KubernetesClusterActionWorkerTest {
                 Mockito.argThat(values -> Arrays.equals(values, new Object[]{String.valueOf(DEFAULT_ID)})))).thenReturn(Arrays.asList(ids));
     }
 
+    /** Node 12 has a user rule and a marked rule; node 10 has only a rule created before CKS marked its rules, which is still used. */
     @Test
     public void testGetClusterNodesSshIpPortsPrefersClusterRuleOverUserRule() {
         actionWorker.publicIpAddress = SSH_IP;
@@ -953,7 +960,6 @@ public class KubernetesClusterActionWorkerTest {
         mockClusterRuleIds(8L);
         Map<Long, Pair<String, Integer>> result = actionWorker.getClusterNodesSshIpPorts(Arrays.asList(mockNode(10L), mockNode(12L)));
         Assert.assertEquals(2225, result.get(12L).second().intValue());
-        // A rule created before CKS marked its rules is still used
         Assert.assertEquals(2222, result.get(10L).second().intValue());
     }
 
@@ -1288,6 +1294,8 @@ public class KubernetesClusterActionWorkerTest {
                     "  - bash /opt/bin/setup-containerd\n"));
             Assert.assertTrue(template, config.contains("url=$(echo 'aHR0cDovL3JlZ2lzdHJ5LmV4YW1wbGU6NTAwMA==' | base64 -d)"));
             Assert.assertTrue(template, config.contains("\"dXNlcjpwYXNz\" >> \"$config_new\""));
+            Assert.assertFalse(template, config.contains("bash -x"));
+            Assert.assertFalse(template, config.contains("set -x"));
         }
     }
 
@@ -1420,9 +1428,8 @@ public class KubernetesClusterActionWorkerTest {
 
     @Test
     public void testCompressWriteFilesContentLeavesEverythingOutsideWriteFiles() {
-        // a runcmd script that writes YAML holds a "content: |" line of its own; another module's content key too
-        String script = "cat > /etc/x.yaml <<EOF\ncontent: |\n" + block(SCRIPT, 2) + "EOF\n";
-        String before = "#cloud-config\nruncmd:\n  - |\n" + block(script, 4) + "other_module:\n  content: |\n" + block(SCRIPT, 4);
+        String runcmdScriptWritingYaml = "cat > /etc/x.yaml <<EOF\ncontent: |\n" + block(SCRIPT, 2) + "EOF\n";
+        String before = "#cloud-config\nruncmd:\n  - |\n" + block(runcmdScriptWritingYaml, 4) + "other_module:\n  content: |\n" + block(SCRIPT, 4);
         String config = before + "write_files:\n  - path: /opt/bin/setup\n    content: |\n" + literalBlock(SCRIPT);
 
         String compressed = KubernetesClusterActionWorker.compressWriteFilesContent(config);
