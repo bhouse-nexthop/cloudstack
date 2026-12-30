@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1005,12 +1006,16 @@ public class RollingMaintenanceManagerImpl extends ManagerBase implements Rollin
 
     @Override
     public void runPostMaintenanceHook(Host host) {
-        if (findHooksDetail(host) == null) {
+        DetailVO detail = findHooksDetail(host);
+        if (detail == null) {
             return;
         }
+        String maintenanceId = detail.getValue();
         waitForHostUp(host);
         boolean locked = withHooksLock(host, getHooksLockTimeout(), () -> {
-            if (findHooksDetail(host) == null) {
+            if (!isSameMaintenance(host, maintenanceId)) {
+                logger.warn("{} is no longer in the maintenance whose pre-maintenance hooks ran, not running hook {}",
+                        host, Stage.PostMaintenance);
                 return;
             }
             HostVO current = hostDao.findById(host.getId());
@@ -1035,6 +1040,17 @@ public class RollingMaintenanceManagerImpl extends ManagerBase implements Rollin
         if (!locked) {
             throw new CloudRuntimeException(String.format("A maintenance hook is still running on %s, try again later", host));
         }
+    }
+
+    /**
+     * The wait for the agent can take minutes and holds no lock, so the host can enter another maintenance meanwhile;
+     * its marker then has a new value, and its PreMaintenance is left for its own PostMaintenance.
+     *
+     * @param maintenanceId marker value read before the wait
+     */
+    private boolean isSameMaintenance(Host host, String maintenanceId) {
+        DetailVO detail = findHooksDetail(host);
+        return detail != null && Objects.equals(detail.getValue(), maintenanceId);
     }
 
     @Override
