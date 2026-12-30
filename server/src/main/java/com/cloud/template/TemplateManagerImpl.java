@@ -1809,8 +1809,7 @@ public class TemplateManagerImpl extends ManagerBase implements TemplateManager,
                 } else {
                     DataStoreRole snapshotRole = snapshotHelper.getDataStoreRole(snapshot);
                     SnapshotInfo snapInfoInRole = _snapshotFactory.getSnapshotWithRoleAndZone(snapshotId, snapshotRole, zoneId);
-                    // A missing Image copy is backed up below; a missing Primary copy is in another zone, so keep the one found in this zone
-                    if (snapInfoInRole != null || DataStoreRole.Image.equals(snapshotRole)) {
+                    if (SnapshotHelper.isSnapshotCopyInRoleUsable(snapInfoInRole, snapshotRole)) {
                         dataStoreRole = snapshotRole;
                         snapInfo = snapInfoInRole;
                     }
