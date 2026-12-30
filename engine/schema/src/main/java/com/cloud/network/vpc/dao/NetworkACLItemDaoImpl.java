@@ -90,9 +90,12 @@ public class NetworkACLItemDaoImpl extends GenericDaoBase<NetworkACLItemVO, Long
         return item;
     }
 
+    /**
+     * Writes the rule and its CIDRs in one transaction, so that a failure on the CIDRs does not leave the rule half
+     * updated.
+     */
     @Override
     public boolean update(Long id, NetworkACLItemVO item) {
-        // the rule and its CIDRs are written together, so that a failure on the CIDRs does not leave the rule half updated
         TransactionLegacy txn = TransactionLegacy.currentTxn();
         txn.start();
 
