@@ -20,6 +20,7 @@ import java.util.List;
 
 import org.apache.cloudstack.api.ApiCommandResourceType;
 import org.apache.cloudstack.context.CallContext;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -75,6 +76,7 @@ public class KubernetesClusterRemoveWorkerDrainTest {
         worker = Mockito.spy(new KubernetesClusterRemoveWorker(kubernetesCluster, clusterManager));
         worker.publicIpAddress = SSH_IP;
         worker.sshPort = KubernetesClusterActionWorker.CLUSTER_NODES_DEFAULT_START_SSH_PORT;
+        worker.firewallRuleDetailsDao = Mockito.mock(FirewallRuleDetailsDao.class);
         vm = Mockito.mock(UserVmVO.class);
         Mockito.when(vm.getHostName()).thenReturn("node-ext");
         Mockito.when(vm.getState()).thenReturn(VirtualMachine.State.Running);
@@ -156,6 +158,7 @@ public class KubernetesClusterRemoveWorkerDrainTest {
         Mockito.when(publicIp.getAddress()).thenReturn(new Ip(SSH_IP));
         Mockito.doNothing().when(worker).init();
         Mockito.doReturn(publicIp).when(worker).getPublicIp(network);
+        Mockito.doReturn(true).when(worker).transitToOperationState(KubernetesCluster.Event.RemoveNodeRequested);
         Mockito.doReturn(true).when(worker).stateTransitTo(Mockito.anyLong(), Mockito.any());
         Mockito.when(userVmDao.findById(10L)).thenReturn(vm);
         Mockito.when(vm.getUuid()).thenReturn("vm-uuid");
@@ -169,13 +172,12 @@ public class KubernetesClusterRemoveWorkerDrainTest {
         worker.portForwardingRulesDao = Mockito.mock(PortForwardingRulesDao.class);
         worker.serviceOfferingDao = Mockito.mock(ServiceOfferingDao.class);
         worker.kubernetesClusterVmMapDao = Mockito.mock(KubernetesClusterVmMapDao.class);
-        Mockito.when(vm.getDisplayName()).thenReturn("node-ext");
         Mockito.when(worker.serviceOfferingDao.findById(Mockito.anyLong(), Mockito.anyLong())).thenReturn(Mockito.mock(ServiceOfferingVO.class));
         Mockito.doNothing().when(worker).drainNodeToRemove(vm);
         Mockito.doReturn(null).when(worker).retrieveScriptFile(Mockito.anyString());
         Mockito.doNothing().when(worker).copyScriptFile(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());
         Mockito.doReturn(null).when(worker).getManagementServerSshPublicKeyFile();
-        Mockito.doReturn(false).when(worker).removeNodePortForwardingRules(10L, network, vm);
+        Mockito.doReturn(false).when(worker).removeNodePortForwardingRules(Mockito.eq(10L), Mockito.eq(network), Mockito.any(), Mockito.eq(vm));
 
         try (MockedStatic<CallContext> callContext = Mockito.mockStatic(CallContext.class);
              MockedStatic<ActionEventUtils> actionEvents = Mockito.mockStatic(ActionEventUtils.class)) {

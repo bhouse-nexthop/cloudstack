@@ -50,6 +50,7 @@ public class KubernetesClusterScaleWorkerJoinTokenTest {
                 new HashMap<>(), 2L, null, false, null, null, clusterManager));
         worker.kubernetesClusterDao = kubernetesClusterDao;
         Mockito.doNothing().when(worker).validateKubernetesClusterScaleSizeParameters();
+        Mockito.doNothing().when(worker).enterScalingState(Mockito.any());
         Mockito.doReturn(new Pair<>("10.1.1.1", 2222)).when(worker).getKubernetesClusterServerIpSshPort(null);
         Mockito.doReturn("10.1.1.1").when(worker).resolveApiPublicIpAddress(Mockito.any());
         Mockito.doReturn(false).when(worker).isDefaultTemplateUsed();

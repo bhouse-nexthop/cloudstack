@@ -55,6 +55,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 
@@ -208,7 +209,6 @@ public class KubernetesClusterUpgradeWorkerTest {
             ReflectionTestUtils.setField(spy, "upgradeTimeoutTime", 0L);
             return true;
         }).when(spy).deployProvider();
-        Mockito.doReturn(new Pair<>("10.0.0.1", 2222)).when(spy).getNodeSshAddress(vm, 0);
         Mockito.doReturn("cloud").when(spy).getControlNodeLoginUser();
         Mockito.doReturn(true).when(spy).uncordonKubernetesClusterNode("10.0.0.1", 2222, vm);
         Mockito.doThrow(new CloudRuntimeException("timed out")).when(spy).logTransitStateDetachIsoAndThrow(Mockito.eq(Level.ERROR),
@@ -218,7 +218,8 @@ public class KubernetesClusterUpgradeWorkerTest {
             ssh.when(() -> SshHelper.sshExecute(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString(), Mockito.any(), Mockito.any(),
                     Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenReturn(new Pair<>(true, ""));
 
-            Assert.assertThrows(CloudRuntimeException.class, spy::upgradeKubernetesClusterNodes);
+            Assert.assertThrows(CloudRuntimeException.class,
+                    () -> spy.upgradeKubernetesClusterNodes(Map.of(vm.getId(), new Pair<>("10.0.0.1", 2222))));
         }
         Mockito.verify(spy).uncordonKubernetesClusterNode("10.0.0.1", 2222, vm);
     }
@@ -549,4 +550,5 @@ public class KubernetesClusterUpgradeWorkerTest {
             Assert.assertNull(worker.applyAddons());
             verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, 2);
         }
+    }
 }

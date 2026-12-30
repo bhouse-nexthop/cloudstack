@@ -158,8 +158,6 @@ public class KubernetesClusterManagerImplTest {
     @Mock
     private IPAddressDao ipAddressDao;
     @Mock
-    private NicDao nicDao;
-    @Mock
     private ProjectManager projectManager;
 
     @Spy

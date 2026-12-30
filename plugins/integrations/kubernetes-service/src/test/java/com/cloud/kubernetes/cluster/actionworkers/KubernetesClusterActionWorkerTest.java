@@ -565,8 +565,9 @@ public class KubernetesClusterActionWorkerTest {
         KubernetesSupportedVersionVO version = Mockito.mock(KubernetesSupportedVersionVO.class);
         Mockito.when(version.getSemanticVersion()).thenReturn("1.33.1");
         Mockito.when(actionWorker.kubernetesCluster.getKubernetesVersionId()).thenReturn(DEFAULT_ID);
-        Mockito.when(actionWorker.kubernetesCluster.getUuid()).thenReturn(UUID.randomUUID().toString());
         Mockito.when(kubernetesSupportedVersionDao.findById(DEFAULT_ID)).thenReturn(version);
+        actionWorker.joinToken = "abcdef.0123456789abcdef";
+        actionWorker.joinCaCertHash = "sha256:" + "ab".repeat(32);
         KubernetesClusterActionWorker worker = Mockito.spy(actionWorker);
         String template = IOUtils.toString(getClass().getResourceAsStream("/conf/k8s-node.yml"), StandardCharsets.UTF_8);
         Mockito.doReturn(template).when(worker).readK8sConfigFile("/conf/k8s-node.yml");
@@ -1057,7 +1058,7 @@ public class KubernetesClusterActionWorkerTest {
             String config = actionWorker.updateKubeConfigWithRegistryDetails(actionWorker.readResourceFile("conf/" + template));
             Assert.assertTrue(template, config.contains("  - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml\n" +
                     "  - bash /opt/bin/setup-containerd\n"));
-            Assert.assertTrue(template, config.contains("url='http://registry.example:5000'"));
+            Assert.assertTrue(template, config.contains("url=$(echo 'aHR0cDovL3JlZ2lzdHJ5LmV4YW1wbGU6NTAwMA==' | base64 -d)"));
             Assert.assertTrue(template, config.contains("\"dXNlcjpwYXNz\" >> \"$config_new\""));
             Assert.assertFalse(template, config.contains("bash -x"));
             Assert.assertFalse(template, config.contains("set -x"));
@@ -1145,7 +1146,7 @@ public class KubernetesClusterActionWorkerTest {
         Assert.assertTrue(config.contains("{% if \"true\" == \"true\" %}"));
         Assert.assertTrue(config.contains("- path: /opt/bin/setup-containerd"));
         Assert.assertTrue(config.contains("- bash /opt/bin/setup-containerd"));
-        Assert.assertTrue(config.contains("url='https://index.docker.io/v1/'"));
+        Assert.assertTrue(config.contains("aHR0cHM6Ly9pbmRleC5kb2NrZXIuaW8vdjEv"));
     }
 
     @Test
@@ -1184,7 +1185,7 @@ public class KubernetesClusterActionWorkerTest {
             Assert.assertFalse(template, config.contains("{{registry."));
             Assert.assertTrue(template, config.contains("url=$(echo '" + encode(REGISTRY_URL) + "' | base64 -d)"));
             Assert.assertTrue(template, config.contains("host=$(echo '" + encode("registry.example.com:5000/p'$(x)&y") + "' | base64 -d)"));
-            Assert.assertTrue(template, config.contains("auth = \\\"" + encode(REGISTRY_USERNAME + ":" + REGISTRY_PASSWORD) + "\\\""));
+            Assert.assertTrue(template, config.contains("\"$auth_table\" \"" + encode(REGISTRY_USERNAME + ":" + REGISTRY_PASSWORD) + "\" >> \"$config_new\""));
         }
     }
 
