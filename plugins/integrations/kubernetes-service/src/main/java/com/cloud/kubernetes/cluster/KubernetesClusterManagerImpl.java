@@ -1479,14 +1479,14 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         if (clusterVmMaps.size() != kubernetesCluster.getTotalNodeCount()) {
             // For example VMs left by a failed scale-up: scaling again would only add to them
             throw new PermissionDeniedException(String.format("Kubernetes cluster %s is in %s state and has %d VMs for %d nodes; " +
-                    "recover the cluster before scaling it", kubernetesCluster.getName(), kubernetesCluster.getState().toString(),
+                    "stop and start the cluster to recover it before scaling it", kubernetesCluster.getName(), kubernetesCluster.getState().toString(),
                     clusterVmMaps.size(), kubernetesCluster.getTotalNodeCount()));
         }
         KubernetesClusterVmMapVO firstControlVmMap = clusterVmMaps.stream().filter(KubernetesClusterVmMapVO::isControlNode).findFirst().orElse(null);
         VMInstanceVO firstControlVm = firstControlVmMap != null ? vmInstanceDao.findById(firstControlVmMap.getVmId()) : null;
         if (firstControlVm == null || !VirtualMachine.State.Running.equals(firstControlVm.getState())) {
             throw new PermissionDeniedException(String.format("Kubernetes cluster %s is in %s state and its first control node VM is not running; " +
-                    "recover the cluster before scaling it", kubernetesCluster.getName(), kubernetesCluster.getState().toString()));
+                    "stop and start the cluster to recover it before scaling it", kubernetesCluster.getName(), kubernetesCluster.getState().toString()));
         }
         boolean controlPlaneVmDown = false;
         boolean workerVmDown = false;
