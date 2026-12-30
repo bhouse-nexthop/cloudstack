@@ -2049,6 +2049,11 @@ public class VolumeServiceImpl implements VolumeService {
      * A volume moved by Ceph between two RBD pools ("rbd migration") keeps its image name and its RBD
      * snapshots. Its snapshots on primary storage then follow it to the new pool, instead of being
      * deleted along with the source volume.
+     *
+     * The refs of the snapshots that rbd migration carried to the new pool move to the new volume now, or destroying
+     * the source volume deletes them; the snapshots and their secondary copies follow once the migration succeeds
+     * (VolumeOrchestrator). The install path of an RBD snapshot is {@code <pool>/<image>/<snapshot>}; a ref without a
+     * snapshot name is of a snapshot that was never taken, and it is removed with the source volume.
      */
     protected void moveRbdSnapshotsWithMigratedVolume(VolumeInfo srcVolume, VolumeInfo destVolume, Answer answer) {
         if (!(answer instanceof CopyCmdAnswer)) {
@@ -2063,8 +2068,6 @@ public class VolumeServiceImpl implements VolumeService {
         if (srcPool == null || destPool == null || srcPool.getPoolType() != StoragePoolType.RBD || destPool.getPoolType() != StoragePoolType.RBD) {
             return;
         }
-        // the refs of the snapshots rbd migration carried to the new pool move to the new volume now, or destroying the source
-        // volume deletes them; the snapshots and their secondary copies follow once the migration succeeds (VolumeOrchestrator)
         Transaction.execute(new TransactionCallbackNoReturn() {
             @Override
             public void doInTransactionWithoutResult(TransactionStatus status) {
@@ -2072,10 +2075,8 @@ public class VolumeServiceImpl implements VolumeService {
                     if (snapshotStore.getDataStoreId() != srcPool.getId()) {
                         continue;
                     }
-                    // the install path of an RBD snapshot is <pool>/<image>/<snapshot>
                     String snapshotName = StringUtils.substringAfterLast(snapshotStore.getInstallPath(), "/");
                     if (StringUtils.isBlank(snapshotName)) {
-                        // a snapshot that was never taken: it is removed with the source volume
                         continue;
                     }
                     snapshotStore.setDataStoreId(destPool.getId());
