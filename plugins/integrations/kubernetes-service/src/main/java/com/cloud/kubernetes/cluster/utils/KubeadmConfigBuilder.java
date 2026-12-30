@@ -219,43 +219,43 @@ public final class KubeadmConfigBuilder {
             String token, String tokenTtl, String certificateKey, boolean haSupported,
             Map<Component, Map<String, String>> componentArgs, boolean auditPolicy, String kubeletConfig) {
         boolean externalEtcd = !etcdEndpoints.isEmpty();
-        boolean v1beta4;
-        try {
-            v1beta4 = KubernetesVersionManagerImpl.compareSemanticVersions(kubernetesVersion, MIN_KUBERNETES_VERSION_V1BETA4) >= 0;
-        } catch (IllegalArgumentException e) {
-            v1beta4 = false;
-        }
+        boolean v1beta4 = isV1beta4(kubernetesVersion);
         String kubeadmApiVersion = v1beta4 ? "kubeadm.k8s.io/v1beta4" : "kubeadm.k8s.io/v1beta3";
+        Map<String, Object> clusterConfiguration = clusterConfiguration(kubeadmApiVersion, kubernetesVersion, controlNodeIp, serverIp, apiServerPort,
+                etcdEndpoints, haSupported, componentArgs, auditPolicy, v1beta4);
+        Map<String, Object> initConfiguration = initConfiguration(kubeadmApiVersion, controlNodeIp, apiServerPort, token, tokenTtl, certificateKey,
+                externalEtcd);
 
-        Map<String, Object> apiServer = new LinkedHashMap<>();
-        apiServer.put("certSANs", controlNodeIp.equals(serverIp) ? List.of(serverIp) : List.of(controlNodeIp, serverIp));
-        Map<String, String> extraArgs = new LinkedHashMap<>();
-        if (auditPolicy) {
-            extraArgs.put("audit-policy-file", AUDIT_POLICY_PATH);
-            extraArgs.put("audit-log-path", AUDIT_LOG_DIR + "/audit.log");
-            extraArgs.putAll(new TreeMap<>(AUDIT_LOG_DEFAULTS));
-            apiServer.put("extraVolumes", List.of(
-                    hostPathMount("audit-policy", AUDIT_POLICY_PATH, true, "File"),
-                    hostPathMount("audit-log", AUDIT_LOG_DIR, false, "DirectoryOrCreate")));
+        StringBuilder config = new StringBuilder();
+        config.append(GSON.toJson(clusterConfiguration)).append("\n---\n").append(GSON.toJson(initConfiguration));
+        if (kubeletConfig != null) {
+            JsonObject kubelet = new JsonObject();
+            kubelet.addProperty("apiVersion", KUBELET_API_VERSION);
+            kubelet.addProperty("kind", "KubeletConfiguration");
+            JsonParser.parseString(kubeletConfig).getAsJsonObject().entrySet().forEach(e -> kubelet.add(e.getKey(), e.getValue()));
+            config.append("\n---\n").append(GSON.toJson(kubelet));
         }
-        Map<String, String> apiServerArgs = componentArgs.get(Component.API_SERVER);
-        if (MapUtils.isNotEmpty(apiServerArgs)) {
-            extraArgs.putAll(new TreeMap<>(apiServerArgs));
-            String admissionPlugins = extraArgs.get("enable-admission-plugins");
-            if (admissionPlugins != null && !List.of(admissionPlugins.split(",")).contains("NodeRestriction")) {
-                extraArgs.put("enable-admission-plugins", admissionPlugins.isEmpty() ? "NodeRestriction" : admissionPlugins + ",NodeRestriction");
-            }
-        }
-        if (!extraArgs.isEmpty()) {
-            apiServer.put("extraArgs", v1beta4 ? toArgList(extraArgs) : extraArgs);
-        }
+        return config.toString();
+    }
 
+    private static boolean isV1beta4(String kubernetesVersion) {
+        try {
+            return KubernetesVersionManagerImpl.compareSemanticVersions(kubernetesVersion, MIN_KUBERNETES_VERSION_V1BETA4) >= 0;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static Map<String, Object> clusterConfiguration(String kubeadmApiVersion, String kubernetesVersion, String controlNodeIp, String serverIp,
+            int apiServerPort, List<String> etcdEndpoints, boolean haSupported, Map<Component, Map<String, String>> componentArgs, boolean auditPolicy,
+            boolean v1beta4) {
+        boolean externalEtcd = !etcdEndpoints.isEmpty();
         Map<String, Object> clusterConfiguration = document(kubeadmApiVersion, "ClusterConfiguration");
         clusterConfiguration.put("kubernetesVersion", kubernetesVersion);
         if (haSupported || externalEtcd) {
             clusterConfiguration.put("controlPlaneEndpoint", String.format("%s:%d", serverIp, apiServerPort));
         }
-        clusterConfiguration.put("apiServer", apiServer);
+        clusterConfiguration.put("apiServer", apiServer(controlNodeIp, serverIp, componentArgs.get(Component.API_SERVER), auditPolicy, v1beta4));
         Map<String, String> controllerManagerArgs = componentArgs.get(Component.CONTROLLER_MANAGER);
         if (MapUtils.isNotEmpty(controllerManagerArgs)) {
             clusterConfiguration.put("controllerManager", Map.of("extraArgs", extraArgs(controllerManagerArgs, v1beta4)));
@@ -270,7 +270,37 @@ public final class KubeadmConfigBuilder {
         } else if (MapUtils.isNotEmpty(etcdArgs)) {
             clusterConfiguration.put("etcd", Map.of("local", Map.of("extraArgs", extraArgs(etcdArgs, v1beta4))));
         }
+        return clusterConfiguration;
+    }
 
+    private static Map<String, Object> apiServer(String controlNodeIp, String serverIp, Map<String, String> apiServerArgs, boolean auditPolicy,
+            boolean v1beta4) {
+        Map<String, Object> apiServer = new LinkedHashMap<>();
+        apiServer.put("certSANs", controlNodeIp.equals(serverIp) ? List.of(serverIp) : List.of(controlNodeIp, serverIp));
+        Map<String, String> extraArgs = new LinkedHashMap<>();
+        if (auditPolicy) {
+            extraArgs.put("audit-policy-file", AUDIT_POLICY_PATH);
+            extraArgs.put("audit-log-path", AUDIT_LOG_DIR + "/audit.log");
+            extraArgs.putAll(new TreeMap<>(AUDIT_LOG_DEFAULTS));
+            apiServer.put("extraVolumes", List.of(
+                    hostPathMount("audit-policy", AUDIT_POLICY_PATH, true, "File"),
+                    hostPathMount("audit-log", AUDIT_LOG_DIR, false, "DirectoryOrCreate")));
+        }
+        if (MapUtils.isNotEmpty(apiServerArgs)) {
+            extraArgs.putAll(new TreeMap<>(apiServerArgs));
+            String admissionPlugins = extraArgs.get("enable-admission-plugins");
+            if (admissionPlugins != null && !List.of(admissionPlugins.split(",")).contains("NodeRestriction")) {
+                extraArgs.put("enable-admission-plugins", admissionPlugins.isEmpty() ? "NodeRestriction" : admissionPlugins + ",NodeRestriction");
+            }
+        }
+        if (!extraArgs.isEmpty()) {
+            apiServer.put("extraArgs", v1beta4 ? toArgList(extraArgs) : extraArgs);
+        }
+        return apiServer;
+    }
+
+    private static Map<String, Object> initConfiguration(String kubeadmApiVersion, String controlNodeIp, int apiServerPort, String token,
+            String tokenTtl, String certificateKey, boolean externalEtcd) {
         Map<String, Object> initConfiguration = document(kubeadmApiVersion, "InitConfiguration");
         Map<String, String> bootstrapToken = new LinkedHashMap<>();
         bootstrapToken.put("token", token);
@@ -284,17 +314,7 @@ public final class KubeadmConfigBuilder {
             initConfiguration.put("localAPIEndpoint", localApiEndpoint);
         }
         initConfiguration.put("certificateKey", certificateKey);
-
-        StringBuilder config = new StringBuilder();
-        config.append(GSON.toJson(clusterConfiguration)).append("\n---\n").append(GSON.toJson(initConfiguration));
-        if (kubeletConfig != null) {
-            JsonObject kubelet = new JsonObject();
-            kubelet.addProperty("apiVersion", KUBELET_API_VERSION);
-            kubelet.addProperty("kind", "KubeletConfiguration");
-            JsonParser.parseString(kubeletConfig).getAsJsonObject().entrySet().forEach(e -> kubelet.add(e.getKey(), e.getValue()));
-            config.append("\n---\n").append(GSON.toJson(kubelet));
-        }
-        return config.toString();
+        return initConfiguration;
     }
 
     /**
