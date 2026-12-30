@@ -49,6 +49,10 @@ public interface KubernetesCluster extends ControlledEntity, com.cloud.utils.fsm
         UpgradeRequested,
         /** Starts a rollout, which ends in Running if the cluster is healthy, and in Alert otherwise. */
         UpdateRequested,
+        /**
+         * Accepted in Alert too: that lets a failed or interrupted rotation be retried, and rescues a cluster whose
+         * certificates already expired.
+         */
         CertificateRotationRequested,
         OperationSucceeded,
         OperationFailed,
@@ -121,7 +125,6 @@ public interface KubernetesCluster extends ControlledEntity, com.cloud.utils.fsm
             s_fsm.addTransition(State.Updating, Event.OperationFailed, State.Alert);
 
             s_fsm.addTransition(State.Running, Event.CertificateRotationRequested, State.RotatingCertificates);
-            // lets a failed or interrupted rotation be retried, and rescues a cluster whose certificates already expired
             s_fsm.addTransition(State.Alert, Event.CertificateRotationRequested, State.RotatingCertificates);
             s_fsm.addTransition(State.RotatingCertificates, Event.OperationSucceeded, State.Running);
             s_fsm.addTransition(State.RotatingCertificates, Event.OperationFailed, State.Alert);

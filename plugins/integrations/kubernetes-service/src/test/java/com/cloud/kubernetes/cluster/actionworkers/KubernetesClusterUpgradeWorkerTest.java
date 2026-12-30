@@ -815,6 +815,9 @@ public class KubernetesClusterUpgradeWorkerTest {
         return worker;
     }
 
+    /**
+     * The kubeconfig must point at the cluster's public endpoint.
+     */
     @Test
     public void theStoredKubeConfigIsReadAgainWithThePublicEndpoint() throws Exception {
         KubernetesClusterUpgradeWorker worker = newWorkerWithRealKubeConfigRefresh();
