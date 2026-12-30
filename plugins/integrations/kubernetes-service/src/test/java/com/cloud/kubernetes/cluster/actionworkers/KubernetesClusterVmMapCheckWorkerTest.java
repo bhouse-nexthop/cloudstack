@@ -51,6 +51,9 @@ public class KubernetesClusterVmMapCheckWorkerTest {
         Assert.assertTrue(KubernetesClusterVmMapCheckWorker.parseNodeNames(null).isEmpty());
     }
 
+    /**
+     * The names that must not match include the nodes of a cluster named prod-node or prod2, and VMs named by hand.
+     */
     @Test
     public void clusterVmHostNamePatternMatchesTheNamesOfTheClusterVmsOnly() {
         Mockito.when(kubernetesCluster.getName()).thenReturn("Prod");
@@ -59,7 +62,6 @@ public class KubernetesClusterVmMapCheckWorkerTest {
                 "Prod-etcd-0-19a8f2c3d4e")) {
             Assert.assertTrue(name, pattern.matcher(name).matches());
         }
-        // e.g. the nodes of a cluster named prod-node or prod2, or a VM named by hand
         for (String name : List.of("prod-node-node-19a8f2c3d4e", "prod2-node-19a8f2c3d4e", "prod-node-x1",
                 "prod-control", "prod-etcd-19a8f2c3d4e", "other-prod-node-1a",
                 "prod-node-1a", "prod-node-02", "prod-master", "prod-control-beef")) {
