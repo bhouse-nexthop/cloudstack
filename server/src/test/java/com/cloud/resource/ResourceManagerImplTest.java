@@ -18,6 +18,7 @@
 package com.cloud.resource;
 
 import com.cloud.agent.AgentManager;
+import com.cloud.alert.AlertManager;
 import com.cloud.agent.api.StartupCommand;
 import com.cloud.agent.api.GetVncPortAnswer;
 import com.cloud.agent.api.GetVncPortCommand;
@@ -135,6 +136,8 @@ public class ResourceManagerImplTest {
     private StoragePoolHostDao storagePoolHostDao;
     @Mock
     private RollingMaintenanceManager rollingMaintenanceManager;
+    @Mock
+    private AlertManager alertManager;
 
     @Spy
     @InjectMocks
@@ -332,6 +335,36 @@ public class ResourceManagerImplTest {
         Assert.assertThrows(CloudRuntimeException.class, () -> resourceManager.maintain(cmd, true));
 
         verify(rollingMaintenanceManager).runPostMaintenanceHook(host);
+    }
+
+    @Test
+    public void testMaintainUndoWaitsForDisconnectedAgent() throws AgentUnavailableException {
+        PrepareForHostMaintenanceCmd cmd = Mockito.mock(PrepareForHostMaintenanceCmd.class);
+        when(cmd.getId()).thenReturn(hostId);
+        when(rollingMaintenanceManager.runPreMaintenanceHooks(host)).thenReturn(true);
+        Mockito.doAnswer(invocation -> {
+            Mockito.lenient().when(host.getStatus()).thenReturn(Status.Disconnected);
+            return false;
+        }).when(resourceManager).maintain(hostId);
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> resourceManager.maintain(cmd, true));
+
+        verify(rollingMaintenanceManager).runPostMaintenanceHook(host);
+        verify(rollingMaintenanceManager, never()).clearMaintenanceHooks(host);
+    }
+
+    @Test
+    public void testMaintainUndoAlertsWhenPostMaintenanceHookFails() throws AgentUnavailableException {
+        PrepareForHostMaintenanceCmd cmd = Mockito.mock(PrepareForHostMaintenanceCmd.class);
+        when(cmd.getId()).thenReturn(hostId);
+        when(rollingMaintenanceManager.runPreMaintenanceHooks(host)).thenReturn(true);
+        Mockito.doReturn(false).when(resourceManager).maintain(hostId);
+        Mockito.doThrow(new CloudRuntimeException("agent not connected")).when(rollingMaintenanceManager).runPostMaintenanceHook(host);
+
+        Assert.assertThrows(CloudRuntimeException.class, () -> resourceManager.maintain(cmd, true));
+
+        verify(alertManager).sendAlert(eq(AlertManager.AlertType.ALERT_TYPE_HOST), anyLong(), any(), anyString(), eq("agent not connected"));
+        verify(rollingMaintenanceManager).clearMaintenanceHooks(host);
     }
 
     @Test
