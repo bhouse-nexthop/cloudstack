@@ -155,7 +155,9 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
      * node is ignored (see {@link #filterClusterSshRules}). A node created with the cluster or by a scale gets the port
      * of its place among those nodes when that port is free, else the lowest free port from
      * {@link #CLUSTER_NODES_DEFAULT_START_SSH_PORT} up. Any other node gets the lowest free port after those places. An
-     * existing node whose SSH port no firewall rule covers at all gets a firewall rule for it again.
+     * existing node none of whose SSH ports any firewall rule covers gets a firewall rule for them again. A node with
+     * one port open is reachable: its other rules, such as a user's own rule on a node with no marked rule, are left
+     * closed.
      */
     protected void provisionMissingNodeSshRules(final List<Long> nodeVmIds) throws ManagementServerException {
         IpAddress sshIp = getNodeSshIp();
@@ -186,9 +188,11 @@ public class KubernetesClusterScaleWorker extends KubernetesClusterResourceModif
                     .filter(rule -> rule.getPurpose() == FirewallRule.Purpose.Firewall && rule.getState() != FirewallRule.State.Revoke
                             && NetUtils.TCP_PROTO.equalsIgnoreCase(rule.getProtocol()))
                     .collect(Collectors.toList());
+            Set<Long> reachableNodes = sshRules.stream().filter(rule -> isPortInRules(firewallRules, rule.getSourcePortStart()))
+                    .map(PortForwardingRuleVO::getVirtualMachineId).collect(Collectors.toSet());
             for (PortForwardingRuleVO sshRule : sshRules) {
                 int port = sshRule.getSourcePortStart();
-                if (!isPortInRules(firewallRules, port)) {
+                if (!reachableNodes.contains(sshRule.getVirtualMachineId())) {
                     logger.warn("SSH port {} of node VM {} of Kubernetes cluster {} is not open on {}, adding a firewall rule for it",
                             port, sshRule.getVirtualMachineId(), kubernetesCluster.getName(), sshIp.getAddress().addr());
                     try {
