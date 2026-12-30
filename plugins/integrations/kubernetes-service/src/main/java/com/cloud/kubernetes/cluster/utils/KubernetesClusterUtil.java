@@ -57,7 +57,7 @@ public class KubernetesClusterUtil {
 
     public static final String CLUSTER_NODE_READY_COMMAND = "sudo /opt/bin/kubectl get nodes | awk '{if ($1 == \"%s\" && $2 == \"Ready\") print $1}'";
     public static final String CLUSTER_NODE_VERSION_COMMAND = "sudo /opt/bin/kubectl get nodes | awk '{if ($1 == \"%s\") print $5}'";
-    // The DNS-1123 subdomain kubeadm requires of a certSANs entry that is not an IP address
+    /** The DNS-1123 subdomain kubeadm requires of a certSANs entry that is not an IP address. */
     private static final Pattern DNS_SUBDOMAIN_PATTERN = Pattern.compile("[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*");
     private static final int DNS_SUBDOMAIN_MAX_LENGTH = 253;
 
@@ -415,8 +415,11 @@ public class KubernetesClusterUtil {
         return normalized;
     }
 
+    /**
+     * Whether the value is a DNS-1123 subdomain whose top-level label is not all digits. No top-level domain is all
+     * digits, so such a name is a mistyped IP address.
+     */
     private static boolean isDnsName(String value) {
-        // No top-level domain is all digits, so such a name is a mistyped IP address
         String lastLabel = value.substring(value.lastIndexOf('.') + 1);
         return value.length() <= DNS_SUBDOMAIN_MAX_LENGTH && DNS_SUBDOMAIN_PATTERN.matcher(value).matches()
                 && !lastLabel.chars().allMatch(Character::isDigit);
