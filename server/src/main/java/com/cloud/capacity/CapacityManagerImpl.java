@@ -657,6 +657,18 @@ public class CapacityManagerImpl extends ManagerBase implements CapacityManager,
         return (long) ((requested / offeringRatio) * clusterRatio);
     }
 
+    /**
+     * The overcommit ratios a VM is charged at by updateCapacityForHost: those its offering sets, as allocate and
+     * release do, or else the given ones it had when it started. Each offering is read once into
+     * {@code offeringRatiosById}.
+     */
+    private Pair<Float, Float> getChargedOvercommitRatios(VMInstanceVO vm, float cpuOvercommitRatio, float ramOvercommitRatio,
+            Map<Long, Pair<Float, Float>> offeringRatiosById) {
+        Pair<Float, Float> offeringRatios = offeringRatiosById.computeIfAbsent(vm.getServiceOfferingId(), this::getOfferingOvercommitRatios);
+        return new Pair<>(offeringRatios.first() != null ? offeringRatios.first() : cpuOvercommitRatio,
+                offeringRatios.second() != null ? offeringRatios.second() : ramOvercommitRatio);
+    }
+
     protected Pair<String, String> getClusterValues(long clusterId) {
         Map<String, String> map = _clusterDetailsDao.findDetails(clusterId,
                 List.of(VmDetailConstants.CPU_OVER_COMMIT_RATIO, VmDetailConstants.MEMORY_OVER_COMMIT_RATIO));
@@ -723,8 +735,6 @@ public class CapacityManagerImpl extends ManagerBase implements CapacityManager,
                 clusterValuesCache.get(host.getClusterId());
         float clusterCpuOvercommitRatio = Float.parseFloat(clusterValues.first());
         float clusterRamOvercommitRatio = Float.parseFloat(clusterValues.second());
-        // A VM whose offering sets a ratio is charged at it, as allocate and release do; one whose
-        // offering sets none keeps the ratio recorded when it started. Each offering is read once.
         Map<Long, Pair<Float, Float>> offeringRatiosById = new HashMap<>();
         for (VMInstanceVO vm : vms) {
             float cpuOvercommitRatio;
@@ -735,9 +745,9 @@ public class CapacityManagerImpl extends ManagerBase implements CapacityManager,
             // if vmDetailCpu or vmDetailRam is not null it means it is running in a overcommitted cluster.
             cpuOvercommitRatio = (vmDetailCpu != null) ? Float.parseFloat(vmDetailCpu) : clusterCpuOvercommitRatio;
             ramOvercommitRatio = (vmDetailRam != null) ? Float.parseFloat(vmDetailRam) : clusterRamOvercommitRatio;
-            Pair<Float, Float> offeringRatios = offeringRatiosById.computeIfAbsent(vm.getServiceOfferingId(), this::getOfferingOvercommitRatios);
-            cpuOvercommitRatio = offeringRatios.first() != null ? offeringRatios.first() : cpuOvercommitRatio;
-            ramOvercommitRatio = offeringRatios.second() != null ? offeringRatios.second() : ramOvercommitRatio;
+            Pair<Float, Float> chargedRatios = getChargedOvercommitRatios(vm, cpuOvercommitRatio, ramOvercommitRatio, offeringRatiosById);
+            cpuOvercommitRatio = chargedRatios.first();
+            ramOvercommitRatio = chargedRatios.second();
             ServiceOffering so = getServiceOffering(vm.getServiceOfferingId());
             if (so == null) {
                 so = _offeringsDao.findByIdIncludingRemoved(vm.getServiceOfferingId());
@@ -783,9 +793,9 @@ public class CapacityManagerImpl extends ManagerBase implements CapacityManager,
                 if (vmDetailRam != null) {
                     ramOvercommitRatio = Float.parseFloat(vmDetailRam);
                 }
-                Pair<Float, Float> offeringRatios = offeringRatiosById.computeIfAbsent(vm.getServiceOfferingId(), this::getOfferingOvercommitRatios);
-                cpuOvercommitRatio = offeringRatios.first() != null ? offeringRatios.first() : cpuOvercommitRatio;
-                ramOvercommitRatio = offeringRatios.second() != null ? offeringRatios.second() : ramOvercommitRatio;
+                Pair<Float, Float> chargedRatios = getChargedOvercommitRatios(vm, cpuOvercommitRatio, ramOvercommitRatio, offeringRatiosById);
+                cpuOvercommitRatio = chargedRatios.first();
+                ramOvercommitRatio = chargedRatios.second();
                 ServiceOffering so = getServiceOffering(vm.getServiceOfferingId());
                 if (so == null) {
                     so = _offeringsDao.findByIdIncludingRemoved(vm.getServiceOfferingId());
