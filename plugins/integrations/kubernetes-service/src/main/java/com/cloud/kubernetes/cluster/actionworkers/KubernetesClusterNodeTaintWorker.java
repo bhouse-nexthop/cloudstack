@@ -79,11 +79,8 @@ public class KubernetesClusterNodeTaintWorker extends KubernetesClusterActionWor
         }
         List<KubernetesClusterVmMapVO> nodeMaps = getKubernetesClusterVMMaps().stream()
                 .filter(m -> !m.isEtcdNode()).collect(Collectors.toList());
-        List<UserVmVO> nodeVms = new ArrayList<>();
-        for (KubernetesClusterVmMapVO map : nodeMaps) {
-            nodeVms.add(userVmDao.findByIdIncludingRemoved(map.getVmId()));
-        }
-        Set<Long> saved = tainted;
+        List<UserVmVO> nodeVms = getNodeVms(nodeMaps);
+        Set<Long> saved = new LinkedHashSet<>(tainted);
         Set<Long> updated = new LinkedHashSet<>(tainted);
         updated.retainAll(nodeMaps.stream().map(KubernetesClusterVmMapVO::getVmId).collect(Collectors.toSet()));
         long now = System.currentTimeMillis();
@@ -95,34 +92,57 @@ public class KubernetesClusterNodeTaintWorker extends KubernetesClusterActionWor
             }
             String nodeName = vm.getHostName().toLowerCase(Locale.ROOT);
             if (taint && DOWN_STATES.contains(vm.getState())) {
-                if (updated.contains(vm.getId()) && CONFIRMED_TAINTED_VMS.containsKey(vm.getId())) {
-                    continue;
-                }
-                if (!isStillInState(vm.getId(), DOWN_STATES, true)) {
-                    continue;
-                }
-                // Recorded before tainting so that a taint whose result is lost is still removed later.
-                boolean newlyRecorded = updated.add(vm.getId());
-                if (newlyRecorded) {
-                    saveTaintedVmIds(updated);
-                    saved = new LinkedHashSet<>(updated);
-                }
-                if (runOnControlNode(nodeMaps, nodeVms, String.format("taint nodes %s %s=nodeshutdown:NoExecute --overwrite", nodeName, OUT_OF_SERVICE_TAINT_KEY))) {
-                    logger.log(newlyRecorded ? Level.INFO : Level.DEBUG, "Applied out-of-service taint to node {} of Kubernetes cluster {}, its VM is {}",
-                            nodeName, kubernetesCluster, vm.getState());
-                    CONFIRMED_TAINTED_VMS.put(vm.getId(), now);
-                }
+                taintDownNode(vm, nodeName, nodeMaps, nodeVms, updated, saved, now);
             } else if (VirtualMachine.State.Running.equals(vm.getState()) && updated.contains(vm.getId())) {
-                CONFIRMED_TAINTED_VMS.remove(vm.getId());
-                if (isStillInState(vm.getId(), EnumSet.of(VirtualMachine.State.Running), false) &&
-                        runOnControlNode(nodeMaps, nodeVms, String.format("taint nodes %s %s:NoExecute-", nodeName, OUT_OF_SERVICE_TAINT_KEY))) {
-                    logger.info("Removed out-of-service taint from node {} of Kubernetes cluster {}", nodeName, kubernetesCluster);
-                    updated.remove(vm.getId());
-                }
+                untaintRunningNode(vm, nodeName, nodeMaps, nodeVms, updated);
             }
         }
         if (!updated.equals(saved)) {
             saveTaintedVmIds(updated);
+        }
+    }
+
+    private List<UserVmVO> getNodeVms(List<KubernetesClusterVmMapVO> nodeMaps) {
+        List<UserVmVO> nodeVms = new ArrayList<>();
+        for (KubernetesClusterVmMapVO map : nodeMaps) {
+            nodeVms.add(userVmDao.findByIdIncludingRemoved(map.getVmId()));
+        }
+        return nodeVms;
+    }
+
+    /**
+     * Taints the node of a VM that is down, unless this management server confirmed its taint within the TTL. The VM
+     * is recorded in {@code updated}, and saved, before the taint, so that a taint whose result is lost is still
+     * removed later; {@code saved} is kept equal to what was saved.
+     */
+    private void taintDownNode(UserVmVO vm, String nodeName, List<KubernetesClusterVmMapVO> nodeMaps, List<UserVmVO> nodeVms,
+            Set<Long> updated, Set<Long> saved, long now) {
+        if (updated.contains(vm.getId()) && CONFIRMED_TAINTED_VMS.containsKey(vm.getId())) {
+            return;
+        }
+        if (!isStillInState(vm.getId(), DOWN_STATES, true)) {
+            return;
+        }
+        boolean newlyRecorded = updated.add(vm.getId());
+        if (newlyRecorded) {
+            saveTaintedVmIds(updated);
+            saved.clear();
+            saved.addAll(updated);
+        }
+        if (runOnControlNode(nodeMaps, nodeVms, String.format("taint nodes %s %s=nodeshutdown:NoExecute --overwrite", nodeName, OUT_OF_SERVICE_TAINT_KEY))) {
+            logger.log(newlyRecorded ? Level.INFO : Level.DEBUG, "Applied out-of-service taint to node {} of Kubernetes cluster {}, its VM is {}",
+                    nodeName, kubernetesCluster, vm.getState());
+            CONFIRMED_TAINTED_VMS.put(vm.getId(), now);
+        }
+    }
+
+    private void untaintRunningNode(UserVmVO vm, String nodeName, List<KubernetesClusterVmMapVO> nodeMaps, List<UserVmVO> nodeVms,
+            Set<Long> updated) {
+        CONFIRMED_TAINTED_VMS.remove(vm.getId());
+        if (isStillInState(vm.getId(), EnumSet.of(VirtualMachine.State.Running), false) &&
+                runOnControlNode(nodeMaps, nodeVms, String.format("taint nodes %s %s:NoExecute-", nodeName, OUT_OF_SERVICE_TAINT_KEY))) {
+            logger.info("Removed out-of-service taint from node {} of Kubernetes cluster {}", nodeName, kubernetesCluster);
+            updated.remove(vm.getId());
         }
     }
 
