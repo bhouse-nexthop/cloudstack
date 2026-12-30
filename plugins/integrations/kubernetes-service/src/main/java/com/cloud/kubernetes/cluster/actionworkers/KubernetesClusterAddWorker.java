@@ -60,7 +60,6 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -85,7 +84,8 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
     /**
      * Adds the nodes to the cluster. The cluster is taken before the ISO is attached, so that an add which is refused
      * leaves nothing behind. A failure before that must not end the operation that holds the cluster; after it, the
-     * cluster is only moved while this operation still holds it, see {@link #stateTransitTo}.
+     * cluster is only moved while this operation still holds it, see {@link #stateTransitTo}. The node user data is
+     * rendered once the join token exists, as the token is part of it.
      */
     public boolean addNodesToCluster(List<Long> nodeIds, boolean mountCksIsoOnVr, boolean manualUpgrade) throws CloudRuntimeException {
         try {
@@ -106,7 +106,6 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
             transitToOperationState(KubernetesCluster.Event.AddNodeRequested);
             createJoinToken(KubernetesClusterService.KubernetesClusterAddNodeTimeout.value());
             String base64UserData = getNodeUserData(getNodeJoinIp(), mountCksIsoOnVr);
-            checkNodeSshPorts(network, publicIp, nodeIds);
             if (Objects.isNull(getFreeNodeSshPort(network, publicIp))) {
                 throw new CloudRuntimeException(String.format("No free port left on public IP %s for SSH to new nodes of Kubernetes cluster %s",
                         publicIp.getAddress().addr(), kubernetesCluster.getName()));
@@ -496,64 +495,6 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
         } catch (Exception e) {
             logger.error(String.format("Failed to reset previous provisioning on node: %s; this may prevent it from joining the cluster", userVm.getName()), e);
         }
-    }
-
-    private int getNodeSshStartPort() {
-        return CLUSTER_NODES_DEFAULT_START_SSH_PORT + (int) kubernetesCluster.getTotalNodeCount() - kubernetesCluster.getEtcdNodeCount().intValue();
-    }
-
-    /**
-     * Checks the SSH ports the new nodes will use before anything is created, and fails naming every rule that would
-     * clash with the node's SSH rules. None is removed: a rule left behind by a failed add-node looks the same as one
-     * the user made for the VM.
-     */
-    protected void checkNodeSshPorts(Network network, IpAddress publicIp, List<Long> nodeIds) {
-        int startPort = getNodeSshStartPort();
-        int endPort = startPort + nodeIds.size() - 1;
-        List<FirewallRuleVO> rules = firewallRulesDao.listByIpAndPurposeAndNotRevoked(publicIp.getId(), null).stream()
-                .filter(rule -> NetUtils.TCP_PROTO.equalsIgnoreCase(rule.getProtocol()) && Objects.nonNull(rule.getSourcePortStart())
-                        && Objects.nonNull(rule.getSourcePortEnd()) && Math.max(startPort, rule.getSourcePortStart()) <= Math.min(endPort, rule.getSourcePortEnd())
-                        && clashesWithNodeSshRules(network, rule))
-                .collect(Collectors.toList());
-        if (rules.isEmpty()) {
-            return;
-        }
-        Set<Long> clusterNodeRuleIds = new HashSet<>();
-        for (FirewallRuleVO rule : rules) {
-            if (rule.getPurpose() != FirewallRule.Purpose.PortForwarding) {
-                continue;
-            }
-            PortForwardingRuleVO pfRule = portForwardingRulesDao.findById(rule.getId());
-            if (Objects.nonNull(pfRule) && Objects.nonNull(kubernetesClusterVmMapDao.findByVmId(pfRule.getVirtualMachineId()))) {
-                clusterNodeRuleIds.add(pfRule.getId());
-            }
-        }
-        List<String> conflicts = rules.stream()
-                .map(rule -> String.format("%s (%s, ports %s-%s%s)", rule.getUuid(), rule.getPurpose(), rule.getSourcePortStart(), rule.getSourcePortEnd(),
-                        clusterNodeRuleIds.contains(rule.getId()) ? ", forwards to a Kubernetes cluster node" : ""))
-                .collect(Collectors.toList());
-        String advice = clusterNodeRuleIds.isEmpty() ? "They may be left over from a failed add-node; if so, remove them and retry"
-                : "Rules that forward to a Kubernetes cluster node are in use and must not be removed; others may be left over from a failed add-node";
-        throw new CloudRuntimeException(String.format("Public IP %s ports %s-%s are needed for SSH to the new nodes of Kubernetes cluster %s, " +
-                "but these network rules use them: %s. %s", publicIp.getAddress().addr(), startPort, endPort, kubernetesCluster.getName(), conflicts, advice));
-    }
-
-    /**
-     * Port-forwarding and load balancing rules both claim the public port. A firewall rule only clashes with the
-     * node's rule when it lists 0.0.0.0/0 among its source CIDRs and has no destination CIDRs, matching the string
-     * comparison in FirewallManagerImpl#detectRulesConflict.
-     */
-    private boolean clashesWithNodeSshRules(Network network, FirewallRuleVO rule) {
-        if (rule.getPurpose() == FirewallRule.Purpose.PortForwarding || rule.getPurpose() == FirewallRule.Purpose.LoadBalancing) {
-            return true;
-        }
-        if (rule.getPurpose() != FirewallRule.Purpose.Firewall || Objects.nonNull(network.getVpcId())) {
-            return false;
-        }
-        firewallRulesDao.loadSourceCidrs(rule);
-        firewallRulesDao.loadDestinationCidrs(rule);
-        return Objects.nonNull(rule.getSourceCidrList()) && rule.getSourceCidrList().contains(NetUtils.ALL_IP4_CIDRS)
-                && CollectionUtils.isEmpty(rule.getDestinationCidrList());
     }
 
     private boolean isSinglePort(FirewallRuleVO rule) {
