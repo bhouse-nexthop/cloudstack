@@ -1597,7 +1597,8 @@ public class KubernetesClusterActionWorker {
      * Applies the ceph-csi manifests that setup-kube-system copied from the ISO, together with the cluster's
      * Ceph configuration. The configuration holds the Ceph key, so it is copied as a file readable only by the
      * login user rather than passed on a command line, and applied server-side so that kubectl does not copy it
-     * into a last-applied annotation. Once the cluster holds the key, it is removed from the database.
+     * into a last-applied annotation. The file is opened as stdin and unlinked before kubectl runs, so the key does not
+     * stay on disk if the session dies. Once the cluster holds the key, it is removed from the database.
      */
     protected void deployCephCsi() {
         File pkFile = getManagementServerSshPublicKeyFile();
@@ -1607,7 +1608,6 @@ public class KubernetesClusterActionWorker {
         try {
             SshHelper.scpTo(publicIpAddress, sshPort, getControlNodeLoginUser(), pkFile, null, "~/",
                     getCephCsiConfig().getBytes(StandardCharsets.UTF_8), cephCsiConfigFilename, "0600");
-            // The file is opened as stdin and unlinked before kubectl runs, so the key does not stay on disk if the session dies
             String command = String.format("{ rm -f ~/%1$s; sudo /opt/bin/kubectl apply --server-side -f - -f /opt/ceph-csi/; } < ~/%1$s",
                     cephCsiConfigFilename);
             Pair<Boolean, String> result = SshHelper.sshExecute(publicIpAddress, sshPort, getControlNodeLoginUser(),
