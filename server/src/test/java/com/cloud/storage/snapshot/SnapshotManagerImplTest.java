@@ -929,9 +929,11 @@ public class SnapshotManagerImplTest {
         }
     }
 
+    /**
+     * The command has no interval type, so passing the system template check ends at the interval check.
+     */
     @Test
     public void testCreatePolicyAllowsCksNodeVolumeFromSystemTemplate() {
-        // The command has no interval type, so passing the system template check ends at the interval check.
         InvalidParameterValueException e = createPolicyForSystemTemplateVolumeOfVmType(UserVmManager.CKS_NODE);
         Assert.assertTrue(e.getMessage(), e.getMessage().startsWith("Unsupported interval type"));
     }
