@@ -155,8 +155,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpda
         begin();
         String error;
         try {
-            // Kept until the cluster is Running again (see stateTransitTo), so that a failed upgrade can be told apart
-            // from other causes of Alert
             kubernetesClusterDetailsDao.addDetail(kubernetesCluster.getId(), UPGRADE_VERSION_DETAIL, String.valueOf(upgradeVersion.getId()), false);
             upgradeTimeoutTime = System.currentTimeMillis() + KubernetesClusterService.KubernetesClusterUpgradeTimeout.value() * 1000;
             retrieveScriptFiles();
@@ -164,7 +162,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpda
             releaseNodesThatAreBack();
             error = upgradeNodes();
             if (error == null) {
-                // Before the version is recorded, so that upgrading to it again applies them again
                 error = applyAddons();
             }
             if (error == null) {
@@ -174,7 +171,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterRollingUpda
                     error = "unable to record the Kubernetes version of the cluster";
                 } else {
                     kubernetesClusterDetailsDao.removeDetail(kubernetesCluster.getId(), UPGRADE_UNFINISHED_DETAIL);
-                    // While the cluster is still Updating, so autoscaling can't be changed meanwhile
                     updateAutoscaler();
                     refreshKubeConfigDataAfterUpgrade();
                 }
