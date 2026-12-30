@@ -2194,6 +2194,16 @@ public class UserVmManagerImpl extends ManagerBase implements UserVmManager, Vir
         return upgradeRunningVirtualMachine(vmId, newServiceOfferingId, customParameters);
     }
 
+    /**
+     * The change in a VM's charge from the current offering to the new one. The charge is scaled by each offering's
+     * overcommit ratio, so this is the change in that charge rather than in the requested size.
+     */
+    private long getChargeDiff(ServiceOffering newServiceOffering, ServiceOffering currentServiceOffering, long clusterId,
+            long newRequested, long currentRequested, boolean forCpu) {
+        return _capacityMgr.scaleRequestForOffering(newServiceOffering.getId(), clusterId, newRequested, forCpu)
+                - _capacityMgr.scaleRequestForOffering(currentServiceOffering.getId(), clusterId, currentRequested, forCpu);
+    }
+
     private boolean upgradeRunningVirtualMachine(Long vmId, Long newServiceOfferingId, Map<String, String> customParameters) throws ResourceUnavailableException,
     ConcurrentOperationException, ManagementServerException, VirtualMachineMigrationException {
 
@@ -2304,11 +2314,10 @@ public class UserVmManagerImpl extends ManagerBase implements UserVmManager, Vir
                 throw new CloudRuntimeException(String.format("Unable to scale %s due to insufficient resources.", vmInstance));
             }
 
-            // the charge is scaled by each offering's overcommit ratio, so ask for the change in that charge
-            long chargedCpuDiff = _capacityMgr.scaleRequestForOffering(newServiceOffering.getId(), host.getClusterId(), (long) newCpu * newSpeed, true)
-                    - _capacityMgr.scaleRequestForOffering(currentServiceOffering.getId(), host.getClusterId(), (long) currentCpu * currentSpeed, true);
-            long chargedMemoryDiff = _capacityMgr.scaleRequestForOffering(newServiceOffering.getId(), host.getClusterId(), ByteScaleUtils.mebibytesToBytes(newMemory), false)
-                    - _capacityMgr.scaleRequestForOffering(currentServiceOffering.getId(), host.getClusterId(), ByteScaleUtils.mebibytesToBytes(currentMemory), false);
+            long chargedCpuDiff = getChargeDiff(newServiceOffering, currentServiceOffering, host.getClusterId(),
+                    (long) newCpu * newSpeed, (long) currentCpu * currentSpeed, true);
+            long chargedMemoryDiff = getChargeDiff(newServiceOffering, currentServiceOffering, host.getClusterId(),
+                    ByteScaleUtils.mebibytesToBytes(newMemory), ByteScaleUtils.mebibytesToBytes(currentMemory), false);
 
             while (retry-- != 0) { // It's != so that it can match -1.
                 try {

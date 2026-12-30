@@ -82,8 +82,6 @@ public class VirtualMachineManagerOverCommitTest {
         Mockito.when(clusterDetailsDao.findDetail(CLUSTER_ID, key)).thenReturn(detail);
     }
 
-    // --- putting it together ---
-
     @Test
     public void testAnExemptOfferingOverridesItsClusterOnTheProfile() {
         clusterSays(CPU, "4.0");
@@ -102,8 +100,6 @@ public class VirtualMachineManagerOverCommitTest {
         Mockito.verify(vmInstanceDetailsDao).addDetail(VM_ID, MEMORY, "1.0", true);
         Mockito.verify(vmInstanceDetailsDao).addDetail(VM_ID, RECLAIM, "true", false);
     }
-
-    // --- what the offering asks for ---
 
     @Test
     public void testOfferingWithNoDetailInheritsTheCluster() {
@@ -129,17 +125,21 @@ public class VirtualMachineManagerOverCommitTest {
         assertNull(overCommit.offeringOverCommitRatio(profile(), CPU, 10.0f));
     }
 
+    /**
+     * A ratio below 1 would reserve more than the VM asked for. That is a different feature, and this is how a mistyped
+     * "1" would otherwise land.
+     */
     @Test
     public void testUndercommitIsRejected() {
-        // below 1 would reserve more than the VM asked for. That is a different feature, and this
-        // is how a mistyped "1" would otherwise land
         offeringSays(CPU, "0.1");
         assertNull(overCommit.offeringOverCommitRatio(profile(), CPU, 10.0f));
     }
 
+    /**
+     * Float.parseFloat accepts these, and either would make the VM's charge zero.
+     */
     @Test
     public void testNonFiniteOfferingRatioInheritsTheCluster() {
-        // Float.parseFloat accepts these, and either would make the VM's charge zero
         offeringSays(CPU, "NaN");
         assertNull(overCommit.offeringOverCommitRatio(profile(), CPU, 10.0f));
         offeringSays(CPU, "Infinity");
@@ -158,20 +158,22 @@ public class VirtualMachineManagerOverCommitTest {
         assertEquals(10.0f, overCommit.resolveOverCommitRatio(OFFERING_ID, CPU, 10.0f), 1e-6);
     }
 
+    /**
+     * The value is absolute ("this offering is oversubscribed 20 times"), so it does not have to sit below whatever the
+     * cluster happens to be set to.
+     */
     @Test
     public void testAnOfferingMayBeMoreOvercommittedThanItsCluster() {
-        // the value is absolute - "this offering is oversubscribed 20 times" - so it does not have
-        // to sit below whatever the cluster happens to be set to
         offeringSays(CPU, "20");
         assertEquals(20.0f, overCommit.offeringOverCommitRatio(profile(), CPU, 10.0f), 1e-6);
     }
 
-    // --- what gets recorded on the VM ---
-
+    /**
+     * With a ratio of 1 in a cluster overcommitted 10 times, the VM would be charged a tenth of what it actually holds
+     * without the detail.
+     */
     @Test
     public void testAnExemptOfferingRecordsItsRatioSoCapacityCanScaleIt() {
-        // ratio 1 in a cluster overcommitted 10 times: without the detail the VM would be charged
-        // a tenth of what it actually holds
         vmDetailIs(MEMORY, null);
 
         overCommit.persistOverCommitRatio(VM_ID, MEMORY, 1.0f, 10.0f);
@@ -216,8 +218,6 @@ public class VirtualMachineManagerOverCommitTest {
         Mockito.verify(vmInstanceDetailsDao).addDetail(VM_ID, CPU, "10.0", true);
     }
 
-    // --- memory reclaim ---
-
     @Test
     public void testReclaimIsDisabledOnlyWhenTheOfferingAsksForIt() {
         vmDetailIs(RECLAIM, null);
@@ -227,11 +227,12 @@ public class VirtualMachineManagerOverCommitTest {
         Mockito.verify(vmInstanceDetailsDao).addDetail(VM_ID, RECLAIM, "true", false);
     }
 
+    /**
+     * This is the default everywhere: no offering override, and clusters ship with a ratio of 1. Reading that as "pin
+     * every VM's memory" would change behaviour for installations that opted into nothing at all.
+     */
     @Test
     public void testReclaimIsUntouchedWhenTheOfferingSaysNothing() {
-        // the default everywhere: no offering override, and clusters ship with a ratio of 1.
-        // reading that as "pin every VM's memory" would change behaviour for installations that
-        // opted into nothing at all
         vmDetailIs(RECLAIM, null);
 
         overCommit.persistMemoryReclaimFlag(VM_ID, null);

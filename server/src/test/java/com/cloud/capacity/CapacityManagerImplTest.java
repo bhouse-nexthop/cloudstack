@@ -204,10 +204,12 @@ public class CapacityManagerImplTest {
         assertEquals(4000L, scale(4000L, 10.0f, 10.0f));
     }
 
+    /**
+     * With a ratio of 1 in a cluster overcommitted 10 times, the VM holds its whole request, so it must occupy ten
+     * times the units of an equally sized neighbour running at the cluster ratio.
+     */
     @Test
     public void testScaleToClusterUnitsUnovercommittedVmInAnOvercommittedClusterIsChargedItsFullShare() {
-        // ratio 1 in a cluster overcommitted 10 times: the VM holds its whole request, so it must
-        // occupy ten times the units of an equally sized neighbour running at the cluster ratio
         assertEquals(40000L, scale(4000L, 1.0f, 10.0f));
     }
 
@@ -216,10 +218,12 @@ public class CapacityManagerImplTest {
         assertEquals(2000L, scale(4000L, 20.0f, 10.0f));
     }
 
+    /**
+     * The same VM is charged by the cluster of the host it is on, so releasing the host it left after a migration
+     * undoes exactly what was charged there.
+     */
     @Test
     public void testScaleToClusterUnitsChargeFollowsTheClusterOfTheHost() {
-        // the same VM is charged by the cluster of the host it is on, so releasing the host it
-        // left after a migration undoes exactly what was charged there
         assertEquals(8000L, scale(4000L, 1.0f, 2.0f));
         assertEquals(16000L, scale(4000L, 1.0f, 4.0f));
     }

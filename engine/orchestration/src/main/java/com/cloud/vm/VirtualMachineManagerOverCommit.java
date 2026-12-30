@@ -72,6 +72,10 @@ public class VirtualMachineManagerOverCommit {
         return offeringOverCommitRatio(vmProfile.getServiceOfferingId(), key, clusterRatio);
     }
 
+    /**
+     * The ratio the service offering sets for the key, or null if it sets none. An unusable value is ignored. It is
+     * refused when the offering is created, so it is only reachable by writing the detail directly.
+     */
     protected Float offeringOverCommitRatio(long serviceOfferingId, String key, float clusterRatio) {
         String offeringRatio = serviceOfferingDetailsDao.getDetail(serviceOfferingId, key);
         if (offeringRatio == null) {
@@ -79,7 +83,6 @@ public class VirtualMachineManagerOverCommit {
         }
         Float ratio = CapacityManager.parseOfferingOverCommitRatio(offeringRatio);
         if (ratio == null) {
-            // rejected when the offering is created; only reachable by writing the detail directly
             logger.warn("Ignoring {} of [{}] on service offering {}: it must be a finite number of at least 1.",
                     key, offeringRatio, serviceOfferingId);
             return null;
