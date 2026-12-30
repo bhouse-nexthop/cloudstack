@@ -464,6 +464,69 @@ public class AncientDataMotionStrategy implements DataMotionStrategy {
         return ((CopyCmdAnswer) answer).getNewData().getPath();
     }
 
+    /**
+     * Copies the volume from one pool to the other without secondary storage. A volume whose snapshots must be kept
+     * is always copied this way, even when the zone has a cache store.
+     */
+    private Answer copyVolumeBetweenPoolsDirectly(DataObject srcData, DataObject destData, int copyVolumeWait,
+            boolean encryptionRequired, boolean keepPrimarySnapshots) {
+        logger.debug("Secondary storage is bypassed, copy volume between pools directly");
+        CopyCommand cmd = new CopyCommand(srcData.getTO(), destData.getTO(), copyVolumeWait, VirtualMachineManager.ExecuteInSequence.value());
+        cmd.getOptions().put(CopyCommand.VOLUME_MIGRATION, Boolean.TRUE.toString());
+        if (isKvmVolumeBetweenRbdPools(srcData, destData)) {
+            setConsumeSourceDeadline(cmd);
+        }
+        if (keepPrimarySnapshots) {
+            cmd.getOptions().put(CopyCommand.KEEP_PRIMARY_SNAPSHOTS, Boolean.TRUE.toString());
+        }
+        EndPoint ep = selector.select(srcData, destData, encryptionRequired);
+        Answer answer = null;
+        if (ep == null) {
+            String errMsg = String.format(NO_REMOTE_ENDPOINT_WITH_ENCRYPTION, encryptionRequired);
+            logger.error(errMsg);
+            answer = new Answer(cmd, false, errMsg);
+        } else {
+            answer = ep.sendMessage(cmd);
+            if (answer != null && answer.getResult()) {
+                setClvmLockHostIdIfApplicable(destData, ep);
+            }
+        }
+        if (keepPrimarySnapshots) {
+            answer = failCopyWithoutSnapshots(srcData, destData, cmd, answer);
+        }
+        return answer;
+    }
+
+    /**
+     * Sets the time by which the agent must have started to consume the source. The agent may move the image with rbd
+     * migration, which consumes the source, so it must give up before this server does, counting the time the command
+     * waits for the agent; the last fifth of the wait is for the commit.
+     */
+    private void setConsumeSourceDeadline(CopyCommand cmd) {
+        int wait = agentManager.getTimeout(cmd);
+        if (wait > 0) {
+            cmd.setWait(wait);
+            cmd.getOptions().put(CopyCommand.CONSUME_SOURCE_BEFORE, String.valueOf(System.currentTimeMillis() + wait * 800L));
+        }
+    }
+
+    /**
+     * Fails a successful copy that had to keep the volume's snapshots but went to a new image. An agent that does not
+     * know the option copied the volume to a new image without its snapshots, so the copy fails before the source
+     * volume, and the snapshots with it, are removed. The copy is left in place rather than removed: deleting an image
+     * on a guess risks the only copy of the volume.
+     */
+    private Answer failCopyWithoutSnapshots(DataObject srcData, DataObject destData, CopyCommand cmd, Answer answer) {
+        String newPath = newPath(answer);
+        if (answer == null || !answer.getResult() || Objects.equals(((VolumeInfo) srcData).getPath(), newPath)) {
+            return answer;
+        }
+        String errMsg = String.format("%s was copied without its snapshots by an agent that cannot keep them; the copy %s on %s is not used "
+                + "and has to be removed by hand", srcData, newPath, destData.getDataStore().getName());
+        logger.error(errMsg);
+        return new Answer(cmd, false, errMsg);
+    }
+
     protected Answer copyVolumeBetweenPools(DataObject srcData, DataObject destData) {
         String value = configDao.getValue(Config.CopyVolumeWait.key());
         int _copyvolumewait = NumbersUtil.parseInt(value, Integer.parseInt(Config.CopyVolumeWait.getDefaultValue()));
@@ -480,46 +543,8 @@ public class AncientDataMotionStrategy implements DataMotionStrategy {
             return new Answer(null, false, errMsg);
         }
 
-        // a volume whose snapshots must be kept is always copied directly, even when the zone has a cache store
         if (bypassSecondaryStorage && (cacheStore == null || keepPrimarySnapshots)) {
-            logger.debug("Secondary storage is bypassed, copy volume between pools directly");
-            CopyCommand cmd = new CopyCommand(srcData.getTO(), destData.getTO(), _copyvolumewait, VirtualMachineManager.ExecuteInSequence.value());
-            cmd.getOptions().put(CopyCommand.VOLUME_MIGRATION, Boolean.TRUE.toString());
-            if (isKvmVolumeBetweenRbdPools(srcData, destData)) {
-                // the agent may move the image with rbd migration, which consumes the source: it must give up before this
-                // server does, counting the time the command waits for the agent; the last fifth of the wait is for the commit
-                int wait = agentManager.getTimeout(cmd);
-                if (wait > 0) {
-                    cmd.setWait(wait);
-                    cmd.getOptions().put(CopyCommand.CONSUME_SOURCE_BEFORE, String.valueOf(System.currentTimeMillis() + wait * 800L));
-                }
-            }
-            if (keepPrimarySnapshots) {
-                cmd.getOptions().put(CopyCommand.KEEP_PRIMARY_SNAPSHOTS, Boolean.TRUE.toString());
-            }
-            EndPoint ep = selector.select(srcData, destData, encryptionRequired);
-            Answer answer = null;
-            if (ep == null) {
-                String errMsg = String.format(NO_REMOTE_ENDPOINT_WITH_ENCRYPTION, encryptionRequired);
-                logger.error(errMsg);
-                answer = new Answer(cmd, false, errMsg);
-            } else {
-                answer = ep.sendMessage(cmd);
-                if (answer != null && answer.getResult()) {
-                    setClvmLockHostIdIfApplicable(destData, ep);
-                }
-            }
-            String newPath = newPath(answer);
-            if (keepPrimarySnapshots && answer != null && answer.getResult() && !Objects.equals(((VolumeInfo) srcData).getPath(), newPath)) {
-                // an agent that does not know the option copied the volume to a new image without its snapshots;
-                // fail before the source volume, and the snapshots with it, are removed
-                // the copy is left in place rather than removed: deleting an image on a guess risks the only copy of the volume
-                String errMsg = String.format("%s was copied without its snapshots by an agent that cannot keep them; the copy %s on %s is not used "
-                        + "and has to be removed by hand", srcData, newPath, destData.getDataStore().getName());
-                logger.error(errMsg);
-                answer = new Answer(cmd, false, errMsg);
-            }
-            return answer;
+            return copyVolumeBetweenPoolsDirectly(srcData, destData, _copyvolumewait, encryptionRequired, keepPrimarySnapshots);
         }
 
         if (cacheStore == null) {

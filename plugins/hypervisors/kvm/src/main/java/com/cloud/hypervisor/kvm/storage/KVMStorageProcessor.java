@@ -3663,6 +3663,11 @@ public class KVMStorageProcessor implements StorageProcessor {
      * execute, commit", keeping its name and snapshots. The image is flattened so that it does not
      * depend on a template in the source pool, and its data goes to the data pool of the
      * destination when it has one. Any failure is rolled back with "rbd migration abort".
+     *
+     * Without --data-pool the target would keep the data pool of the source image, so the destination pool is given
+     * when it has no data pool. A prepare killed by the timeout may already have taken effect, so it is aborted too.
+     * Commit is not held to the deadline once started: after commit has begun removing the source, abort cannot bring
+     * it back.
      */
     protected KVMPhysicalDisk migrateRbdImage(KVMPhysicalDisk disk, KVMStoragePool destPool, int timeout, long deadline) {
         KVMStoragePool srcPool = disk.getPool();
@@ -3671,12 +3676,10 @@ public class KVMStorageProcessor implements StorageProcessor {
         Map<String, String> destDetails = destPool.getDetails();
         String dataPool = destDetails == null ? null : destDetails.get(KVMPhysicalDisk.RBD_DEFAULT_DATA_POOL);
 
-        // without --data-pool the target keeps the data pool of the source image
         String targetDataPool = StringUtils.isNotBlank(dataPool) ? dataPool : destPool.getSourceDir();
 
         logger.info("Migrating RBD image {} to {} with its snapshots", source, target);
         String error = runRbdMigrationBefore(deadline, srcPool, "prepare", "--flatten", "--data-pool", targetDataPool, source, target);
-        // a prepare killed by the timeout may already have taken effect
         boolean mayBePrepared = error == null || Script.ERR_TIMEOUT.equals(error);
         if (error == null) {
             error = runRbdMigrationBefore(deadline, srcPool, "execute", target, "--no-progress");
@@ -3685,7 +3688,6 @@ public class KVMStorageProcessor implements StorageProcessor {
             error = "timed out";
         }
         if (error == null) {
-            // not held to the deadline once started: after commit has begun removing the source, abort cannot bring it back
             error = runRbdMigration(srcPool, timeout, "commit", target, "--no-progress");
         }
         if (error != null) {

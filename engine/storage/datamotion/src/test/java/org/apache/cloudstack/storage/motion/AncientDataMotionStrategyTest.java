@@ -663,11 +663,13 @@ public class AncientDataMotionStrategyTest {
         Assert.assertNull(cmd.getValue().getOptions().get(CopyCommand.KEEP_PRIMARY_SNAPSHOTS));
     }
 
+    /**
+     * The two pools are in different clusters, so the volume cannot be copied between them directly.
+     */
     @Test
     public void copyVolumeBetweenPoolsRefusesAStagedCopyOfAVolumeWithPrimaryOnlySnapshots() {
         VolumeObject srcVolume = volumeWithPrimaryOnlySnapshot(10L);
         VolumeObject destVolume = rbdVolume(11L);
-        // pools of two different clusters cannot be copied between directly
         DataStore srcStore = Mockito.mock(DataStore.class);
         when(srcStore.getScope()).thenReturn(new ClusterScope(1L, 1L, 1L));
         Mockito.doReturn(srcStore).when(srcVolume).getDataStore();

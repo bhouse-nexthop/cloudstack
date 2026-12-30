@@ -1153,6 +1153,9 @@ public class KVMStorageProcessorTest {
         return volume;
     }
 
+    /**
+     * The destination pool is in another Ceph cluster, so the image cannot be moved with rbd migration.
+     */
     @Test
     public void copyVolumeFromPrimaryToPrimaryFailsWhenPrimaryOnlySnapshotsCannotBeKept() {
         VolumeObjectTO srcVol = rbdVolumeOnPool("src-pool");
@@ -1166,7 +1169,6 @@ public class KVMStorageProcessorTest {
         Mockito.when(cmd.getOptions()).thenReturn(options);
         KVMStoragePool srcPool = mockRbdPool("vm-images");
         KVMStoragePool destPool = mockRbdPool("vm-images-ec");
-        // another Ceph cluster, so the image cannot be moved with rbd migration
         Mockito.when(destPool.getSourceHost()).thenReturn("10.0.0.2");
         Mockito.when(destPool.getDefaultFormat()).thenReturn(PhysicalDiskFormat.RAW);
         Mockito.when(storagePoolManager.getPhysicalDisk(StoragePoolType.RBD, "src-pool", RBD_IMAGE_NAME))
@@ -1235,6 +1237,9 @@ public class KVMStorageProcessorTest {
         Mockito.verify(storageProcessorSpy).runRbdMigration(Mockito.eq(srcPool), Mockito.anyInt(), Mockito.eq("abort"), Mockito.eq("vm-images-ec/" + RBD_IMAGE_NAME), Mockito.eq("--no-progress"));
     }
 
+    /**
+     * The execute ends after the deadline.
+     */
     @Test
     public void migrateRbdImageAbortsInsteadOfCommittingAfterTheDeadline() {
         KVMStoragePool srcPool = mockRbdPool("vm-images");
@@ -1242,7 +1247,6 @@ public class KVMStorageProcessorTest {
         KVMPhysicalDisk disk = new KVMPhysicalDisk("vm-images/" + RBD_IMAGE_NAME, RBD_IMAGE_NAME, srcPool);
         long deadline = System.currentTimeMillis() + 60000;
         Mockito.doReturn(null).when(storageProcessorSpy).runRbdMigration(Mockito.eq(srcPool), Mockito.anyInt(), Mockito.any(String[].class));
-        // an execute that ends after the deadline
         Mockito.doAnswer(invocation -> {
             Mockito.doReturn(deadline + 1).when(storageProcessorSpy).currentTimeMillis();
             return null;
