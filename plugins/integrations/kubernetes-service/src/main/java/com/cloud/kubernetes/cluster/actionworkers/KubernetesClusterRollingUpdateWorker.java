@@ -317,7 +317,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         return kubernetesCluster;
     }
 
-    // pure decisions
 
     /** The worker batch size: at most maxunavailable, and leaving a worker node running, but at least 1 */
     public static int clampMaxUnavailable(final int requested, final int workers) {
@@ -399,22 +398,22 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         return members;
     }
 
-    // the rollout
 
     /**
      * Moves the cluster to Updating, which only one operation can do at a time, so that the caller can then change
      * the settings of the node types without another operation working from them
+     *
+     * A node that can not be reached fails the rollout before it changes anything. A cancel left by a rollout that did
+     * not end is cleared; one asked for from now on is for this rollout.
      */
     public void begin() {
         if (begun) {
             return;
         }
         init();
-        // a node that can not be reached fails the rollout before it changes anything
         resolveNodeSshAddresses();
         transitToOperationState(KubernetesCluster.Event.UpdateRequested);
         begun = true;
-        // a cancel left by a rollout that did not end; one asked for from now on is for this rollout
         try {
             kubernetesClusterDetailsDao.removeDetail(kubernetesCluster.getId(), KubernetesClusterManagerImpl.ROLLOUT_CANCEL_DETAIL);
         } catch (RuntimeException e) {
@@ -430,6 +429,9 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     /**
      * Runs the rollout. Throws if it does not complete, after {@link #release} has put back in service what it could.
      * Node types that can not lose a node are left out and reported, without failing the rollout.
+     *
+     * The cluster is read again for the settings to roll out, which the caller stored after begin(). Nodes that a
+     * rollout that stopped restarted, but did not get to uncordon, are not restarted again.
      */
     public boolean rollout() {
         begin();
@@ -438,9 +440,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         // cluster migrations alone leave the nodes as they are, even those left down
         boolean rollsNodes = migrations.isEmpty() || hasNodeMigrations();
         try {
-            // the settings to roll out, which the caller stored after begin()
             kubernetesCluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
-            // nodes a rollout that stopped restarted, but did not get to uncordon, are not restarted again
             releaseNodesThatAreBack();
             List<KubernetesClusterMigration> settled = new ArrayList<>();
             for (KubernetesClusterMigration migration : migrations) {
@@ -517,6 +517,8 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     /**
      * Works through the node types in order; returns why it stopped, or null once no node is left but those of the
      * types added to skipped
+     *
+     * A node type that can never lose a node is reported rather than retried, and the other types are left to roll.
      */
     protected String rollNodes(final List<String> skipped) {
         finishReplacements();
@@ -550,7 +552,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
                 }
             }
             if (!canRestartOneAtATime(type, members, isEtcdOnOwnNodes()) && nodes.stream().anyMatch(this::isRestartNeeded)) {
-                // the others are left to roll; this one can never be, so it is reported rather than retried
                 String reason = String.format("the %d %s node(s) were not restarted, as a cluster with %d of them can not keep running without one",
                         nodes.size(), type.name().toLowerCase(), members);
                 logger.warn("Not restarting the {} nodes of Kubernetes cluster {}: {}", type.name().toLowerCase(), kubernetesCluster, reason);
@@ -656,14 +657,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
      */
     protected void rollBatch(final List<Node> batch) {
         final KubernetesClusterNodeType type = batch.get(0).type;
-        // the VMs may have changed while the batches before ran
-        for (Node node : batch) {
-            UserVmVO vm = userVmDao.findById(node.vm.getId());
-            if (vm == null) {
-                throw new CloudRuntimeException(String.format("the VM of node %s is gone", getNodeName(node.vm)));
-            }
-            node.vm = vm;
-        }
+        refreshBatchVms(batch);
         final long deadline = System.currentTimeMillis() + getNodeTimeout() * 1000;
         final Set<Long> batchVmIds = batch.stream().map(node -> node.vm.getId()).collect(Collectors.toSet());
         try {
@@ -796,6 +790,17 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         }
     }
 
+    /** Reads the VMs of the batch again, as they may have changed while the batches before ran */
+    private void refreshBatchVms(final List<Node> batch) {
+        for (Node node : batch) {
+            UserVmVO vm = userVmDao.findById(node.vm.getId());
+            if (vm == null) {
+                throw new CloudRuntimeException(String.format("the VM of node %s is gone", getNodeName(node.vm)));
+            }
+            node.vm = vm;
+        }
+    }
+
     /**
      * Whether the VM of a node is to be restarted: any but a running, Ready node, in a rollout of migrations, that is
      * pending only migrations applied to the running node
@@ -881,6 +886,26 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
      */
     protected long checkRecreatable(final Node node) {
         final String name = getNodeName(node.vm);
+        List<VolumeVO> roots = checkVmRestorable(node, name);
+        final VMTemplateVO template = checkRecreateTemplateAndIso(node, name);
+        final long oldSizeGb = roots.isEmpty() ? 0 : toGb(roots.get(0).getSize());
+        final DiskOfferingVO diskOffering = roots.isEmpty() ? null : diskOfferingDao.findById(roots.get(0).getDiskOfferingId());
+        if (diskOffering != null && diskOffering.getDiskSizeStrictness()) {
+            if (toGb(template.getSize()) > oldSizeGb || KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, node.type) > oldSizeGb) {
+                throw new CloudRuntimeException(String.format("the template or the root disk size of its type is larger than the root disk of node %s, whose disk offering has a strictly fixed size", name));
+            }
+            return oldSizeGb;
+        }
+        return Math.max(oldSizeGb, Math.max(KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, node.type), toGb(template.getSize())));
+    }
+
+    /**
+     * Refuses a VM that restoreVirtualMachine would refuse, or whose user data can not take a new join token. The
+     * restore needs the template the VM has, so that must not have been deleted.
+     *
+     * @return the root disks of the VM
+     */
+    private List<VolumeVO> checkVmRestorable(final Node node, final String name) {
         if (!vmSnapshotDao.findByVm(node.vm.getId()).isEmpty()) {
             throw new CloudRuntimeException(String.format("the VM of node %s has VM snapshots, which have to be removed for it to be recreated", name));
         }
@@ -897,15 +922,24 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             throw new CloudRuntimeException(String.format("the user data of the VM of node %s has no kubeadm join to give a new join token", name));
         }
         if (templateDao.findById(node.vm.getTemplateId()) == null) {
-            // restoreVirtualMachine needs the template the VM has
             throw new CloudRuntimeException(String.format("the template of the VM of node %s was deleted, so it can not be recreated", name));
         }
+        return roots;
+    }
+
+    /**
+     * Refuses a template to recreate the node from that is not ready in the zone, or that the caller can not use, as
+     * the restore checks the access of the caller, who may not be the one who set the template. The binaries ISO
+     * must be ready too.
+     *
+     * @return the template to recreate the node from
+     */
+    private VMTemplateVO checkRecreateTemplateAndIso(final Node node, final String name) {
         final VMTemplateVO template = templateDao.findById(getRecreateTemplateId(node));
         if (template == null || !isReadyInZone(template)) {
             throw new CloudRuntimeException(String.format("the template to recreate node %s from is not active and ready in the zone", name));
         }
         if (!isSystemTemplate(template)) {
-            // the restore checks the access of the caller, who may not be the one who set the template
             accountManager.checkAccess(CallContext.current().getCallingAccount(), null, false, template);
         }
         final KubernetesSupportedVersion version = kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId());
@@ -914,15 +948,7 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             throw new CloudRuntimeException(String.format("the binaries ISO of the Kubernetes version of cluster %s is not active and ready in the zone",
                     kubernetesCluster.getName()));
         }
-        final long oldSizeGb = roots.isEmpty() ? 0 : toGb(roots.get(0).getSize());
-        final DiskOfferingVO diskOffering = roots.isEmpty() ? null : diskOfferingDao.findById(roots.get(0).getDiskOfferingId());
-        if (diskOffering != null && diskOffering.getDiskSizeStrictness()) {
-            if (toGb(template.getSize()) > oldSizeGb || KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, node.type) > oldSizeGb) {
-                throw new CloudRuntimeException(String.format("the template or the root disk size of its type is larger than the root disk of node %s, whose disk offering has a strictly fixed size", name));
-            }
-            return oldSizeGb;
-        }
-        return Math.max(oldSizeGb, Math.max(KubernetesClusterUtil.getNodeRootDiskSize(kubernetesCluster, node.type), toGb(template.getSize())));
+        return template;
     }
 
     // replacement
@@ -1571,6 +1597,8 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     /**
      * Records the boot ID of a Kubernetes node on it, unless it is cordoned by someone else, and cordons it. A node
      * that carries the annotation already keeps it: its rollout did not finish, and the boot ID is from before it.
+     * The annotation is recorded before the cordon, so that any cordon of ours can be told apart from someone else's.
+     * A stopped VM whose node was deleted is left as it is: it registers again once started, with any boot ID.
      */
     protected void annotateAndCordon(final Node node, final NodeStatus status) {
         if (!node.isKubernetesNode()) {
@@ -1582,7 +1610,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             if (VirtualMachine.State.Running.equals(node.vm.getState())) {
                 throw new CloudRuntimeException(String.format("node %s is not in the Kubernetes cluster", name));
             }
-            // a stopped VM whose node was deleted: it registers again once started, with any boot ID
             return;
         }
         if (status.annotation != null) {
@@ -1594,7 +1621,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             }
             node.bootIdBefore = status.bootId;
             if (!status.unschedulable) {
-                // recorded before the cordon, so that any cordon of ours can be told apart from someone else's
                 if (runKubectl(String.format(ANNOTATE_COMMAND, name, status.bootId)) == null) {
                     throw new CloudRuntimeException(String.format("unable to annotate node %s", name));
                 }
@@ -1621,6 +1647,10 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         return DRAIN_ATTEMPTS;
     }
 
+    /**
+     * Stops the VM of the node. A VM that is still running after a failed stop never went down, so it is not counted
+     * as stopped.
+     */
     protected void stopVm(final Node node) {
         node.stopped = true;
         if (!VirtualMachine.State.Running.equals(node.vm.getState())) {
@@ -1637,7 +1667,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         }
         UserVmVO vm = userVmDao.findById(node.vm.getId());
         if (vm == null || !VirtualMachine.State.Stopped.equals(vm.getState())) {
-            // a VM that is still running never went down
             node.stopped = vm == null || !VirtualMachine.State.Running.equals(vm.getState());
             throw new CloudRuntimeException(String.format("unable to stop the VM of node %s", name));
         }
@@ -1645,8 +1674,9 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     }
 
     /**
-     * Gives the stopped VM the template, service offering, root disk size and affinity groups of its node type, as needed,
-     * and applies the node migrations of the rollout to it
+     * Gives the stopped VM the template, service offering, root disk size and affinity groups of its node type, as
+     * needed, and applies the node migrations of the rollout to it. The explicit dedication group CKS gives the nodes of
+     * a dedicated domain or account stays.
      */
     protected void applySettings(final Node node) {
         final String name = getNodeName(node.vm);
@@ -1676,7 +1706,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             Set<Long> wanted = manager.getNodeTypeWantedAffinityGroupIds(kubernetesCluster.getId(), node.type);
             Set<Long> groupIds = wanted == null ? null : new LinkedHashSet<>(wanted);
             if (groupIds != null && !groupIds.equals(manager.getVmAffinityGroupIds(node.vm.getId(), false))) {
-                // the explicit dedication group CKS gives the nodes of a dedicated domain or account stays
                 groupIds.addAll(manager.getVmAffinityGroupIds(node.vm.getId(), true));
                 affinityGroupVMMapDao.updateMap(node.vm.getId(), new ArrayList<>(groupIds));
             }
@@ -1701,13 +1730,19 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
      * Reinstalls the stopped VM of a worker node from the template of its type, keeping its name, addresses and
      * Kubernetes node. Its user data then joins it to the cluster again, with the binaries ISO attached, as for a new
      * node. The old root disk is destroyed, not expunged.
+     *
+     * Only a stopped VM is recreated, as the restore would restart a running VM, without the drain, and the checks
+     * are run again, as a snapshot may have started while the node was drained. The VM records the boot ID it had, for
+     * a later rollout to tell when the node is back, even if it does not carry the annotation. Its user data gets a
+     * fresh join token, as the one the VM joined with may be gone. As for new nodes, the caller is only let use the
+     * system VM template while the node is deployed from it, as the restore checks the access of the caller. A VM
+     * restored already by a rollout that stopped before the VM started is not restored again: its new root disk is
+     * created when it starts.
      */
     protected void recreateVm(final Node node) throws Exception {
         if (!VirtualMachine.State.Stopped.equals(node.vm.getState())) {
-            // the restore would restart a running VM, without the drain
             throw new CloudRuntimeException(String.format("the VM of node %s is %s, not stopped, so it can not be recreated", getNodeName(node.vm), node.vm.getState()));
         }
-        // a snapshot may have started while the node was drained
         final long sizeGb = checkRecreatable(node);
         final long templateId = getRecreateTemplateId(node);
         final VMTemplateVO template = templateDao.findById(templateId);
@@ -1717,40 +1752,43 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             details.put(VmDetailConstants.ROOT_DISK_SIZE, String.valueOf(sizeGb));
         }
         logger.info("Recreating the VM of node {} of Kubernetes cluster {} from template {}", getNodeName(node.vm), kubernetesCluster, template);
-        // the boot ID before, for a later rollout to tell when the node is back, even if it does not carry the annotation
         vmInstanceDetailsDao.addDetail(node.vm.getId(), RECREATE_DETAIL, node.bootIdNow, false);
         // it joins again with the kubelet configuration of the cluster, so it has the node settings kubeadm holds
         final VMInstanceDetailVO settingsBefore = vmInstanceDetailsDao.findDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL);
         vmInstanceDetailsDao.removeDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL);
-        // the token the VM joined with may be gone, as it expires
         final String oldUserData = node.vm.getUserData();
         setUserData(node, getJoinUserData(node.vm, getRecreateJoinIp(node.vm), recreateJoin.first(), recreateJoin.second()));
-        // as for new nodes, the system VM template is only let use while the node is deployed from it; the restore
-        // checks the access of the caller
         final long callerId = CallContext.current().getCallingAccountId();
         final boolean grant = isSystemTemplate(template) && !template.isPublicTemplate()
                 && template.getAccountId() != callerId && launchPermissionDao.findByTemplateAndAccount(templateId, callerId) == null;
         List<VolumeVO> roots = volumeDao.findByInstanceAndType(node.vm.getId(), Volume.Type.ROOT);
         if (node.vm.getTemplateId() == templateId && !roots.isEmpty() && Volume.State.Allocated.equals(roots.get(0).getState())) {
-            // restored already by a rollout that stopped before the VM started: its new root disk is created when it starts
             logger.info("The VM of node {} of Kubernetes cluster {} was recreated from template {} already", getNodeName(node.vm), kubernetesCluster, template);
         } else {
-            try {
-                restoreVm(node, templateId, grant, callerId, details);
-            } catch (Exception e) {
-                List<VolumeVO> after = volumeDao.findByInstanceAndType(node.vm.getId(), Volume.Type.ROOT);
-                if (after.size() == 1 && !roots.isEmpty() && after.get(0).getId() == roots.get(0).getId()) {
-                    // refused before the root disk was replaced: the VM is put back as it was
-                    setUserData(node, oldUserData);
-                    vmInstanceDetailsDao.removeDetail(node.vm.getId(), RECREATE_DETAIL);
-                    if (settingsBefore != null) {
-                        vmInstanceDetailsDao.addDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL, settingsBefore.getValue(), false);
-                    }
-                }
-                throw e;
-            }
+            restoreVmOrPutItBack(node, templateId, grant, callerId, details, roots, oldUserData, settingsBefore);
         }
         attachBinariesIso(node, version);
+    }
+
+    /**
+     * Restores the VM from the template, or puts it back as it was, node settings included, if the restore was refused
+     * before the root disk was replaced.
+     */
+    private void restoreVmOrPutItBack(final Node node, final long templateId, final boolean grant, final long callerId, final Map<String, String> details,
+            final List<VolumeVO> roots, final String oldUserData, final VMInstanceDetailVO settingsBefore) throws Exception {
+        try {
+            restoreVm(node, templateId, grant, callerId, details);
+        } catch (Exception e) {
+            List<VolumeVO> after = volumeDao.findByInstanceAndType(node.vm.getId(), Volume.Type.ROOT);
+            if (after.size() == 1 && !roots.isEmpty() && after.get(0).getId() == roots.get(0).getId()) {
+                setUserData(node, oldUserData);
+                vmInstanceDetailsDao.removeDetail(node.vm.getId(), RECREATE_DETAIL);
+                if (settingsBefore != null) {
+                    vmInstanceDetailsDao.addDetail(node.vm.getId(), KubernetesNodeSettings.NODE_DETAIL, settingsBefore.getValue(), false);
+                }
+            }
+            throw e;
+        }
     }
 
     protected void restoreVm(final Node node, final long templateId, final boolean grant, final long callerId, final Map<String, String> details) throws Exception {
@@ -2056,8 +2094,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         return null;
     }
 
-    // release
-
     /**
      * Puts back in service what a rollout leaves behind, however it ends; running it again changes nothing more.
      * It uncordons the annotated nodes that are Ready with a new boot ID, and leaves the others cordoned, counts the
@@ -2083,6 +2119,11 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
                 ? KubernetesCluster.Event.OperationSucceeded : KubernetesCluster.Event.OperationFailed);
     }
 
+    /**
+     * Once the cluster was released already, nothing more is done, as its details may be those of a rollout that
+     * started since. The error is recorded and the cancel cleared before the cluster leaves Updating, after which
+     * another rollout may start and be asked to cancel.
+     */
     protected void release(final String error, final boolean recordError) {
         Map<String, NodeStatus> statuses = null;
         try {
@@ -2098,7 +2139,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         String unhealthy = statuses == null ? "its nodes can not be reached" : getUnhealthyReason(Set.of(), statuses);
         KubernetesClusterVO cluster = kubernetesClusterDao.findById(kubernetesCluster.getId());
         if (cluster == null || !KubernetesCluster.State.Updating.equals(cluster.getState())) {
-            // released already: the details may be those of a rollout that started since
             return;
         }
         try {
@@ -2106,7 +2146,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         } catch (Exception e) {
             logger.warn("Unable to update the service offering of Kubernetes cluster {} from its nodes", kubernetesCluster, e);
         }
-        // before the cluster leaves Updating, after which another rollout may start and be asked to cancel
         if (!recordError) {
             logger.debug("Kept the last rollout error of Kubernetes cluster {}", kubernetesCluster);
         } else if (error == null) {
@@ -2125,6 +2164,9 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
     /**
      * Uncordons the annotated nodes that are done with, see {@link #isDone}, and removes their annotation; returns the
      * status of the nodes after that
+     *
+     * A VM recreated by a rollout that stopped before its node was back has its recreation finished once the node
+     * reports another boot ID: it has joined again since, even if it is down now.
      */
     protected Map<String, NodeStatus> releaseNodesThatAreBack() {
         resolveKubectlAddress(Set.of());
@@ -2135,8 +2177,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
             NodeStatus status = vm == null ? null : statuses.get(getNodeName(vm));
             VMInstanceDetailVO recreating = vm == null ? null : vmInstanceDetailsDao.findDetail(vm.getId(), RECREATE_DETAIL);
             if (recreating != null && status != null && status.bootId != null && !status.bootId.equals(recreating.getValue())) {
-                // recreated by a rollout that stopped before the node was back; it has joined again since, as it has
-                // another boot ID, even if it is down now
                 finishRecreate(vm);
             }
             if (status == null || status.annotation == null || !isDone(vm, status)) {
@@ -2156,7 +2196,6 @@ public class KubernetesClusterRollingUpdateWorker extends KubernetesClusterResou
         return isBack(status, status.annotation);
     }
 
-    // access to the nodes
 
     /**
      * Resolves the SSH address of the nodes the rollout runs commands on: the control nodes, and the etcd nodes but

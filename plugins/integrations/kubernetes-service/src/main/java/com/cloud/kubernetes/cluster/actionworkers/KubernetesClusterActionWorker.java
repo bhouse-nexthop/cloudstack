@@ -206,7 +206,7 @@ public class KubernetesClusterActionWorker {
      * another operation moves the cluster on; null once another operation has.
      */
     private KubernetesCluster.State ownedState;
-    // the state transitToOperationState moved the cluster from
+    /** The state transitToOperationState moved the cluster from. */
     private KubernetesCluster.State operationStartState;
 
     @Inject

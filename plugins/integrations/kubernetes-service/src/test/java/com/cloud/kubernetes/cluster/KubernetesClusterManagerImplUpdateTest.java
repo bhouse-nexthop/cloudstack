@@ -252,8 +252,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         return worker;
     }
 
-    // rollout=false
-
+    /**
+     * Going from gen 1 to gen 2 settings, the other node types keep the offering of the cluster.
+     */
     @Test
     public void updateWithoutRolloutOnlyStoresTheSettings() {
         cluster.setState(KubernetesCluster.State.Stopped);
@@ -266,7 +267,6 @@ public class KubernetesClusterManagerImplUpdateTest {
                 Map.of(WORKER.name(), List.of(8L, 8L, 9L)))));
 
         Assert.assertEquals(Long.valueOf(7L), cluster.getWorkerNodeServiceOfferingId());
-        // gen 1 to gen 2: the other node types keep the offering of the cluster
         Assert.assertEquals(Long.valueOf(CLUSTER_OFFERING), cluster.getControlNodeServiceOfferingId());
         Assert.assertNull(cluster.getEtcdNodeServiceOfferingId());
         Assert.assertEquals(Long.valueOf(40L), cluster.getControlNodeRootDiskSize());
@@ -356,6 +356,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertEquals(Long.valueOf(7L), cluster.getWorkerNodeServiceOfferingId());
     }
 
+    /**
+     * The last error, of a rollout that did node work, stays.
+     */
     @Test
     public void rolloutReleasesTheClusterIfTheSettingsCanNotBeStored() {
         KubernetesClusterRollingUpdateWorker worker = mockWorker();
@@ -363,7 +366,6 @@ public class KubernetesClusterManagerImplUpdateTest {
 
         Assert.assertThrows(CloudRuntimeException.class, () -> manager.updateKubernetesCluster(cmd(true, null, null, null, null)));
 
-        // the last error, of a rollout that did node work, stays
         Mockito.verify(worker).abort();
         Mockito.verify(worker, Mockito.never()).release(Mockito.any());
         Mockito.verify(worker, Mockito.never()).rollout();
@@ -378,8 +380,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(worker).rollout();
     }
 
-    // the offering of the cluster
-
+    /**
+     * A scale takes the offering of the cluster as the one the nodes should run.
+     */
     @Test
     public void updateWithoutRolloutKeepsTheClusterOfferingWhileTheNodesRunAnother() {
         cluster.setControlNodeCount(1);
@@ -390,12 +393,14 @@ public class KubernetesClusterManagerImplUpdateTest {
 
         Assert.assertTrue(manager.updateKubernetesCluster(cmd(false, null, Map.of(CONTROL.name(), 7L, WORKER.name(), 7L), null, null)));
 
-        // a scale takes the offering of the cluster as the one the nodes should run
         Assert.assertEquals(Long.valueOf(CLUSTER_OFFERING), cluster.getServiceOfferingId());
         Assert.assertEquals(Long.valueOf(7L), cluster.getControlNodeServiceOfferingId());
         Assert.assertEquals(Long.valueOf(7L), cluster.getWorkerNodeServiceOfferingId());
     }
 
+    /**
+     * The control nodes keep the offering of the cluster.
+     */
     @Test
     public void updateWithoutRolloutSetsTheClusterOfferingOnceAllNodeTypesShareTheOneTheNodesRun() {
         cluster.setControlNodeCount(1);
@@ -405,7 +410,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         mockOffering(7L);
 
         Assert.assertTrue(manager.updateKubernetesCluster(cmd(false, null, Map.of(WORKER.name(), 7L), null, null)));
-        // the control nodes keep the offering of the cluster
         Assert.assertEquals(Long.valueOf(CLUSTER_OFFERING), cluster.getServiceOfferingId());
 
         Assert.assertTrue(manager.updateKubernetesCluster(cmd(false, null, Map.of(CONTROL.name(), 7L), null, null)));
@@ -495,8 +499,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(kubernetesClusterDao).update(CLUSTER_ID, update);
     }
 
-    // gen 1 to gen 2
-
+    /**
+     * The workers share group 20, the explicit dedication group left out; the control nodes share none.
+     */
     @Test
     public void convertCopiesTheClusterOfferingAndCommonAffinityGroupsButNotTemplates() {
         cluster.setEtcdNodeCount(3L);
@@ -524,13 +529,13 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertEquals(Long.valueOf(CLUSTER_OFFERING), cluster.getEtcdNodeServiceOfferingId());
         Assert.assertNull(cluster.getControlNodeTemplateId());
         Assert.assertNull(cluster.getWorkerNodeTemplateId());
-        // the workers share group 20, the explicit dedication group left out; the control nodes share none
         Mockito.verify(kubernetesClusterAffinityGroupMapDao).persist(Mockito.argThat(map -> WORKER.name().equals(map.getNodeType()) && map.getAffinityGroupId() == 20L));
         Mockito.verify(kubernetesClusterAffinityGroupMapDao, Mockito.times(1)).persist(Mockito.any());
     }
 
-    // validation
-
+    /**
+     * A rollout only grows disks; a smaller size is stored for new nodes only.
+     */
     @Test
     public void validationRefusesBadParameters() {
         addVm(10L, WORKER, CLUSTER_OFFERING, 20L);
@@ -543,14 +548,12 @@ public class KubernetesClusterManagerImplUpdateTest {
                 cmd(true, 3, null, null, null),
                 cmd(false, null, null, Map.of(ETCD.name(), 30L), null),
                 cmd(false, null, null, Map.of(WORKER.name(), 0L), null),
-                // a rollout only grows disks
                 cmd(true, null, null, Map.of(WORKER.name(), 10L), null));
         for (UpdateKubernetesClusterCmd cmd : refused) {
             Assert.assertThrows(InvalidParameterValueException.class, () -> manager.validateKubernetesClusterUpdateParameters(cmd, cluster));
         }
         manager.validateKubernetesClusterUpdateParameters(cmd(true, 2, null, Map.of(WORKER.name(), 30L), null), cluster);
         manager.validateKubernetesClusterUpdateParameters(cmd(true, 1, null, null, null), cluster);
-        // stored for new nodes only
         manager.validateKubernetesClusterUpdateParameters(cmd(false, null, null, Map.of(WORKER.name(), 10L), null), cluster);
     }
 
@@ -587,6 +590,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(worker, Mockito.never()).rollout();
     }
 
+    /**
+     * With two control nodes and external etcd, one control node serves the API while the other restarts.
+     */
     @Test
     public void rolloutRefusesSettingsOfTwoEtcdNodes() {
         cluster.setEtcdNodeCount(2L);
@@ -600,7 +606,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         InvalidParameterValueException e = Assert.assertThrows(InvalidParameterValueException.class,
                 () -> manager.updateKubernetesCluster(cmd(true, null, Map.of(ETCD.name(), 7L), null, null)));
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("The 2 etcd node(s)"));
-        // two control nodes with external etcd: one serves the API while the other restarts
         Assert.assertTrue(manager.updateKubernetesCluster(cmd(true, null, Map.of(CONTROL.name(), 7L), null, null)));
         Mockito.verify(worker).rollout();
     }
@@ -625,6 +630,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(worker).rollout();
     }
 
+    /**
+     * A node that differed from the settings before the call is skipped and reported by the rollout.
+     */
     @Test
     public void rolloutLeavesAnUnrollableNodeThatDifferedAlreadyOrIsStoppedToTheRollout() {
         VMInstanceVO control = addVm(10L, CONTROL, 9L, null);
@@ -632,7 +640,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         mockOffering(7L);
         KubernetesClusterRollingUpdateWorker worker = mockWorker();
 
-        // it differed from the settings before the call: the rollout skips and reports it
         Assert.assertTrue(manager.updateKubernetesCluster(cmd(true, null, Map.of(CONTROL.name(), 7L), null, null)));
 
         Mockito.when(control.getServiceOfferingId()).thenReturn(7L);
@@ -642,6 +649,10 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(worker, Mockito.times(2)).rollout();
     }
 
+    /**
+     * The control node has the offering already, with the template size of its disk, so there is nothing to restart it
+     * for.
+     */
     @Test
     public void rolloutAcceptsSettingsThatRestartNoUnrollableNode() {
         addVm(10L, CONTROL, CLUSTER_OFFERING, null);
@@ -650,7 +661,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         mockOffering(CLUSTER_OFFERING);
         KubernetesClusterRollingUpdateWorker worker = mockWorker();
 
-        // the offering the control node has already, with the template size of its disk: nothing to restart it for
         Assert.assertTrue(manager.updateKubernetesCluster(cmd(true, null, Map.of(CONTROL.name(), CLUSTER_OFFERING, WORKER.name(), 7L), null, null)));
         Mockito.verify(worker).rollout();
     }
@@ -678,8 +688,6 @@ public class KubernetesClusterManagerImplUpdateTest {
                 () -> manager.validateKubernetesClusterUpdateParameters(cmd(true, null, null, Map.of(WORKER.name(), 30L), null), cluster));
     }
 
-    // cancel
-
     @Test
     public void cancelMarksTheRolloutInProgress() {
         cluster.setState(KubernetesCluster.State.Updating);
@@ -698,8 +706,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertThrows(InvalidParameterValueException.class, () -> manager.updateKubernetesCluster(cmd));
         Mockito.verify(kubernetesClusterDetailsDao, Mockito.never()).addDetail(Mockito.anyLong(), Mockito.anyString(), Mockito.anyString(), Mockito.anyBoolean());
     }
-
-    // the Updating state
 
     @Test
     public void noOtherOperationCanStartWhileUpdating() {
@@ -739,8 +745,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(manager).updateKubernetesClusterCapacity(CLUSTER_ID);
     }
 
-    // out of date nodes and capacity
-
+    /**
+     * With no groups recorded for the type, the nodes keep theirs.
+     */
     @Test
     public void nodeOutOfDateReason() {
         cluster.setWorkerNodeServiceOfferingId(7L);
@@ -757,7 +764,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertEquals("its service offering differs", manager.getNodeOutOfDateReason(cluster, vmMaps.get(1), oldOffering));
         Assert.assertEquals("its root disk is smaller than 30 GB", manager.getNodeOutOfDateReason(cluster, vmMaps.get(2), smallDisk));
         Assert.assertNull(manager.getNodeOutOfDateReason(cluster, vmMaps.get(3), largeDisk));
-        // with no groups recorded for the type, the nodes keep theirs
         Assert.assertNull(manager.getNodeOutOfDateReason(cluster, vmMaps.get(4), otherGroups));
         Assert.assertEquals(Map.of(CONTROL, 0, WORKER, 2), manager.countOutOfDateNodes(cluster, Set.of()));
 
@@ -767,6 +773,9 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertEquals("its affinity groups differ", manager.getNodeOutOfDateReason(cluster, vmMaps.get(0), upToDate));
     }
 
+    /**
+     * With only a dedication group recorded, the nodes keep their groups.
+     */
     @Test
     public void explicitDedicationGroupOfTheTypeIsNotADifference() {
         VMInstanceVO vm = addVm(10L, WORKER, CLUSTER_OFFERING, null);
@@ -775,7 +784,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.when(affinityGroupDao.findById(30L)).thenReturn(dedication);
         Mockito.when(kubernetesClusterAffinityGroupMapDao.listAffinityGroupIdsByClusterIdAndNodeType(CLUSTER_ID, WORKER.name())).thenReturn(List.of(30L));
 
-        // only a dedication group recorded: the nodes keep their groups
         Assert.assertNull(manager.getNodeTypeWantedAffinityGroupIds(CLUSTER_ID, WORKER));
         Assert.assertNull(manager.getNodeOutOfDateReason(cluster, vmMaps.get(0), vm));
     }
@@ -816,8 +824,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         Mockito.verify(kubernetesClusterDao).update(CLUSTER_ID, update);
     }
 
-    // templates
-
     private void mockClusterTemplateAndIso() {
         mockTemplate(4L);
         KubernetesSupportedVersionVO version = Mockito.mock(KubernetesSupportedVersionVO.class);
@@ -842,6 +848,13 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertEquals("its template differs", manager.getNodeOutOfDateReason(cluster, vmMaps.get(0), worker));
     }
 
+    /**
+     * The system VM template CKS deploys new nodes from is accepted without being marked for CKS, and without access
+     * checks: CKS gives the owner access to it, while a control node type still has the cluster's own template. It is
+     * refused if the same request takes the cluster's own template from the control node type. A template the cluster
+     * uses already is accepted as it is; another system VM template is not. A direct download template is not in the
+     * zone, but has to be bypassed, as restore checks.
+     */
     @Test
     public void templateValidationRefusesTemplatesTheNodesCanNotRunFrom() {
         mockClusterTemplateAndIso();
@@ -865,8 +878,6 @@ public class KubernetesClusterManagerImplUpdateTest {
         Assert.assertThrows(InvalidParameterValueException.class,
                 () -> manager.validateKubernetesClusterUpdateParameters(templateCmd(false, Map.of(ETCD.name(), 4L)), cluster));
 
-        // the system VM template CKS deploys new nodes from is accepted without being marked for CKS, and without access checks:
-        // CKS gives the owner access to it, while a control node type still has the cluster's own template
         Mockito.when(notForCks.getTemplateType()).thenReturn(Storage.TemplateType.SYSTEM);
         Mockito.doReturn(notForCks).when(manager).getKubernetesServiceTemplate(Mockito.any(), Mockito.any(), Mockito.isNull(),
                 Mockito.eq(KubernetesServiceHelper.KubernetesClusterNodeType.DEFAULT), Mockito.any());
@@ -875,22 +886,18 @@ public class KubernetesClusterManagerImplUpdateTest {
         cluster.setControlNodeTemplateId(4L);
         manager.validateKubernetesClusterUpdateParameters(templateCmd(true, Map.of(WORKER.name(), 46L)), cluster);
         Mockito.verify(accountManager, Mockito.never()).checkAccess(Mockito.any(Account.class), Mockito.isNull(), Mockito.eq(false), Mockito.eq(notForCks));
-        // not if the same request takes the cluster's own template from the control node type
         cluster.setControlNodeTemplateId(4L);
         Assert.assertThrows(InvalidParameterValueException.class, () -> manager.validateKubernetesClusterUpdateParameters(
                 templateCmd(false, Map.of(WORKER.name(), 46L, CONTROL.name(), 46L)), cluster));
-        // a template the cluster uses already is accepted as it is
         VMTemplateVO inUse = mockTemplate(48L);
         Mockito.when(inUse.isForCks()).thenReturn(false);
         Mockito.when(inUse.getTemplateType()).thenReturn(Storage.TemplateType.ROUTING);
         cluster.setWorkerNodeTemplateId(48L);
         manager.validateKubernetesClusterUpdateParameters(templateCmd(true, Map.of(WORKER.name(), 48L)), cluster);
-        // another system VM template is not
         VMTemplateVO otherSystem = mockTemplate(47L);
         Mockito.when(otherSystem.getTemplateType()).thenReturn(Storage.TemplateType.SYSTEM);
         Assert.assertThrows(InvalidParameterValueException.class,
                 () -> manager.validateKubernetesClusterUpdateParameters(templateCmd(true, Map.of(WORKER.name(), 47L)), cluster));
-        // a direct download template is not in the zone, but has to be bypassed, as restore checks
         Mockito.when(inactive.getState()).thenReturn(VirtualMachineTemplate.State.Active);
         Mockito.when(inactive.isDirectDownload()).thenReturn(true);
         Mockito.when(templateDataStoreDao.findByTemplateZoneReady(Mockito.eq(42L), Mockito.any())).thenReturn(null);
@@ -913,6 +920,10 @@ public class KubernetesClusterManagerImplUpdateTest {
                 () -> manager.validateKubernetesClusterUpdateParameters(templateCmd(false, Map.of(WORKER.name(), 40L)), cluster));
     }
 
+    /**
+     * A cluster with no nodes yet gets the template its nodes are created from. Control nodes are not compared with the
+     * template of their type.
+     */
     @Test
     public void controlAndEtcdNodesTakeANewTemplateTheyAreReplacedFor() {
         mockClusterTemplateAndIso();
