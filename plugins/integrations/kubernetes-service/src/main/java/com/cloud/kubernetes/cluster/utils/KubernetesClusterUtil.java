@@ -107,7 +107,7 @@ public class KubernetesClusterUtil {
     private static final Pattern JOIN_TOKEN = Pattern.compile("--token\\s+([a-z0-9]{6}\\.[a-z0-9]{16})(?!\\S)");
     private static final Pattern JOIN_ENDPOINT = Pattern.compile("kubeadm join ([0-9.]+):[0-9]+(?!\\S)");
     private static final Pattern JOIN_CA_CERT_HASH = Pattern.compile("--discovery-token-ca-cert-hash\\s+(sha256:[0-9a-f]{64})(?!\\S)");
-    // The DNS-1123 subdomain kubeadm requires of a certSANs entry that is not an IP address
+    /** The DNS-1123 subdomain kubeadm requires of a certSANs entry that is not an IP address. */
     private static final Pattern DNS_SUBDOMAIN_PATTERN = Pattern.compile("[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*");
     private static final int DNS_SUBDOMAIN_MAX_LENGTH = 253;
 
@@ -590,8 +590,11 @@ public class KubernetesClusterUtil {
         return normalized;
     }
 
+    /**
+     * Whether the value is a DNS-1123 subdomain whose top-level label is not all digits. No top-level domain is all
+     * digits, so such a name is a mistyped IP address.
+     */
     private static boolean isDnsName(String value) {
-        // No top-level domain is all digits, so such a name is a mistyped IP address
         String lastLabel = value.substring(value.lastIndexOf('.') + 1);
         return value.length() <= DNS_SUBDOMAIN_MAX_LENGTH && DNS_SUBDOMAIN_PATTERN.matcher(value).matches()
                 && !lastLabel.chars().allMatch(Character::isDigit);
