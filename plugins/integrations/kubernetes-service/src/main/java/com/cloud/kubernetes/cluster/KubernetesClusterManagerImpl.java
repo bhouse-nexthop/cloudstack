@@ -290,8 +290,10 @@ import com.cloud.vm.dao.VMInstanceDao;
 public class KubernetesClusterManagerImpl extends ManagerBase implements KubernetesClusterService {
 
     private static final String DEFAULT_NETWORK_OFFERING_FOR_KUBERNETES_SERVICE_NAME = "DefaultNetworkOfferingforKubernetesService";
-    // Called with the keys of the project's Kubernetes service account by the CloudStack Kubernetes provider
-    // (cloud controller manager), the cluster autoscaler and the volume and snapshot operations of the CSI driver
+    /**
+     * Called with the keys of the project's Kubernetes service account by the CloudStack Kubernetes provider
+     * (cloud controller manager), the cluster autoscaler and the volume and snapshot operations of the CSI driver.
+     */
     protected static final List<Class<?>> PROJECT_KUBERNETES_ACCOUNT_ROLE_ALLOWED_APIS = Collections.unmodifiableList(Arrays.asList(
             QueryAsyncJobResultCmd.class,
             ListCapabilitiesCmd.class,
@@ -722,6 +724,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
+    /**
+     * Checks that the registry details are all set or all unset, and that the URL parses. The URL is parsed as a URI,
+     * which refuses characters such as double quotes, backslashes and whitespace that would break the containerd
+     * config.
+     */
     protected void validateDockerRegistryParams(final String dockerRegistryUserName,
                                                 final String dockerRegistryPassword,
                                                 final String dockerRegistryUrl) {
@@ -741,7 +748,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
 
         try {
-            // URI refuses characters such as double quotes, backslashes and whitespace, which would break the containerd config
             new URI(dockerRegistryUrl).toURL();
         } catch (URISyntaxException | MalformedURLException | IllegalArgumentException e) {
             throw new InvalidParameterValueException("Invalid docker registry url specified");
@@ -1397,7 +1403,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             throw new InvalidParameterValueException(
                     String.format("Maximum cluster size can not exceed %d. Please contact your administrator", maxClusterSize));
         }
-        if (clusterSize > workerNodeCount) { // Upscale
+        if (clusterSize > workerNodeCount) {
             VMTemplateVO template = templateDao.findById(kubernetesCluster.getTemplateId());
             if (template == null) {
                 throw new InvalidParameterValueException(String.format("Invalid Template associated with Kubernetes cluster : %s",  kubernetesCluster.getName()));
@@ -1416,11 +1422,18 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             return kubernetesCluster.getNodeCount();
         }
         List<KubernetesClusterVmMapVO> clusterVMs = kubernetesClusterVmMapDao.listByClusterId(kubernetesCluster.getId());
-        // Clusters created before the control node flag existed have it unset on every VM, so their VMs can not be told apart
-        if (kubernetesCluster.getControlNodeCount() > 0 && clusterVMs.stream().noneMatch(KubernetesClusterVmMapVO::isControlNode)) {
+        if (!areNodeTypesKnown(kubernetesCluster, clusterVMs)) {
             return kubernetesCluster.getNodeCount();
         }
         return clusterVMs.stream().filter(vm -> !vm.isControlNode() && !vm.isEtcdNode()).count();
+    }
+
+    /**
+     * Whether the cluster's VMs show which of them are control nodes. Clusters created before the control node flag
+     * existed have it unset on every VM, so their VMs can not be told apart.
+     */
+    public static boolean areNodeTypesKnown(final KubernetesCluster kubernetesCluster, final List<KubernetesClusterVmMapVO> clusterVMs) {
+        return kubernetesCluster.getControlNodeCount() == 0 || clusterVMs.stream().anyMatch(KubernetesClusterVmMapVO::isControlNode);
     }
 
     protected void validateKubernetesClusterSizeNotBelowAddedNodes(final KubernetesClusterVO kubernetesCluster, final String parameter, final long size) {
@@ -1434,7 +1447,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
 
     protected void validateKubernetesClusterScaleNodeIds(final KubernetesClusterVO kubernetesCluster, final List<Long> nodeIds) {
         List<KubernetesClusterVmMapVO> nodes = kubernetesClusterVmMapDao.listByClusterIdAndVmIdsIn(kubernetesCluster.getId(), nodeIds);
-        // Do all the nodes exist ?
         if (nodes == null || nodes.size() != nodeIds.size()) {
             throw new InvalidParameterValueException("Invalid node ids");
         }
@@ -1444,7 +1456,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         if (nodes.stream().anyMatch(x -> x.isControlNode() || x.isEtcdNode())) {
             throw new InvalidParameterValueException("nodeids can only include worker nodes, control and etcd nodes can not be removed by scaling");
         }
-        // Ensure there's always a node
         if (nodes.size() >= getWorkerNodeCount(kubernetesCluster)) {
             throw new InvalidParameterValueException("Can not remove all nodes from a cluster");
         }
@@ -1455,10 +1466,17 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      * specific nodes removed, which is often what is needed to get it healthy again. A service
      * offering or autoscaling change acts on every node and is refused until the cluster is
      * recovered. Passing the offerings and the autoscaling setting the cluster already has is
-     * allowed, so a client that always sends them with a new size still works. The first control
-     * node VM, which scaling reaches over SSH, must be running, no control or etcd VM may be down,
-     * some worker VM must be down (see KubernetesClusterScaleWorker.isVmDown), and only worker nodes
-     * can be removed.
+     * allowed, so a client that always sends them with a new size still works. In Alert:
+     * <ul>
+     * <li>the cluster must have one VM per node; VMs left by a failed scale-up would only be added to;</li>
+     * <li>the first control node VM, which scaling reaches over SSH, must be running;</li>
+     * <li>no control or etcd VM may be down, as etcd may have lost quorum and new nodes may not join;</li>
+     * <li>some worker VM must be down (see KubernetesClusterScaleWorker.isVmDown). Scaling works around
+     * those; with none down, the cluster is in Alert for another reason, such as a failed start or
+     * upgrade, or a VM on a disconnected host, which scaling won't fix. External nodes don't count,
+     * as scaling leaves them alone (see removeVirtualMachinesFromKubernetesCluster);</li>
+     * <li>only worker nodes can be removed.</li>
+     * </ul>
      */
     protected void validateKubernetesClusterStateForScale(final KubernetesClusterVO kubernetesCluster, final Long clusterSize, final List<Long> nodeIds,
                                                           final Long serviceOfferingId, final Map<String, Long> serviceOfferingNodeTypeMap,
@@ -1471,22 +1489,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         if (!KubernetesCluster.State.Alert.equals(kubernetesCluster.getState())) {
             return;
         }
-        boolean offeringChange = serviceOfferingId != null && !serviceOfferingId.equals(kubernetesCluster.getServiceOfferingId());
-        if (MapUtils.isNotEmpty(serviceOfferingNodeTypeMap)) {
-            for (Map.Entry<String, Long> entry : serviceOfferingNodeTypeMap.entrySet()) {
-                Long existingOfferingId = getExistingServiceOfferingIdForNodeType(entry.getKey(), kubernetesCluster);
-                if (existingOfferingId == null) {
-                    existingOfferingId = kubernetesCluster.getServiceOfferingId();
-                }
-                if (entry.getValue() != null && !entry.getValue().equals(existingOfferingId)) {
-                    offeringChange = true;
-                }
-            }
-        }
-        // As KubernetesClusterScaleWorker.isAutoscalingChanged()
-        boolean autoscalingChange = isAutoscalingEnabled != null && (isAutoscalingEnabled != kubernetesCluster.getAutoscalingEnabled() ||
-                (minSize != null && !minSize.equals(kubernetesCluster.getMinSize())) || (maxSize != null && !maxSize.equals(kubernetesCluster.getMaxSize())));
-        if (offeringChange || autoscalingChange) {
+        if (isServiceOfferingChange(kubernetesCluster, serviceOfferingId, serviceOfferingNodeTypeMap) ||
+                isAutoscalingChange(kubernetesCluster, isAutoscalingEnabled, minSize, maxSize)) {
             throw new PermissionDeniedException(String.format("Kubernetes cluster %s is in %s state; only its size can be changed or nodes removed. " +
                     "Recover the cluster before changing its service offering or autoscaling", kubernetesCluster.getName(), kubernetesCluster.getState().toString()));
         }
@@ -1497,7 +1501,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
         List<KubernetesClusterVmMapVO> clusterVmMaps = kubernetesClusterVmMapDao.listByClusterId(kubernetesCluster.getId());
         if (clusterVmMaps.size() != kubernetesCluster.getTotalNodeCount()) {
-            // For example VMs left by a failed scale-up: scaling again would only add to them
             throw new PermissionDeniedException(String.format("Kubernetes cluster %s is in %s state and has %d VMs for %d nodes; " +
                     "stop and start the cluster to recover it before scaling it", kubernetesCluster.getName(), kubernetesCluster.getState().toString(),
                     clusterVmMaps.size(), kubernetesCluster.getTotalNodeCount()));
@@ -1518,19 +1521,14 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             if (vmMap.isControlNode() || vmMap.isEtcdNode()) {
                 controlPlaneVmDown = true;
             } else if (!vmMap.isExternalNode()) {
-                // External nodes are left alone by scaling (see removeVirtualMachinesFromKubernetesCluster)
                 workerVmDown = true;
             }
         }
         if (controlPlaneVmDown) {
-            // With a control or etcd node down, etcd may have lost quorum and new nodes may not join
             throw new PermissionDeniedException(String.format("Kubernetes cluster %s is in %s state and a control or etcd node VM is down; " +
                     "recover the control plane before scaling the cluster", kubernetesCluster.getName(), kubernetesCluster.getState().toString()));
         }
         if (!workerVmDown) {
-            // Scaling in Alert works around worker VMs that are down (stopped, in error, ...). With none
-            // down, the cluster is in Alert for another reason, such as a failed start or upgrade, or a
-            // VM on a disconnected host, which scaling won't fix.
             throw new PermissionDeniedException(String.format("Kubernetes cluster %s is in %s state but none of its worker VMs is stopped or in error, so it is in %s " +
                     "for another reason, such as a failed start or upgrade, or a VM on a disconnected host; investigate and recover the cluster before scaling it",
                     kubernetesCluster.getName(), kubernetesCluster.getState().toString(), kubernetesCluster.getState().toString()));
@@ -1541,6 +1539,34 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
+    private boolean isServiceOfferingChange(final KubernetesClusterVO kubernetesCluster, final Long serviceOfferingId,
+                                            final Map<String, Long> serviceOfferingNodeTypeMap) {
+        if (serviceOfferingId != null && !serviceOfferingId.equals(kubernetesCluster.getServiceOfferingId())) {
+            return true;
+        }
+        if (MapUtils.isEmpty(serviceOfferingNodeTypeMap)) {
+            return false;
+        }
+        for (Map.Entry<String, Long> entry : serviceOfferingNodeTypeMap.entrySet()) {
+            Long existingOfferingId = getExistingServiceOfferingIdForNodeType(entry.getKey(), kubernetesCluster);
+            if (existingOfferingId == null) {
+                existingOfferingId = kubernetesCluster.getServiceOfferingId();
+            }
+            if (entry.getValue() != null && !entry.getValue().equals(existingOfferingId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The same test as KubernetesClusterScaleWorker.isAutoscalingChanged().
+     */
+    private boolean isAutoscalingChange(final KubernetesClusterVO kubernetesCluster, final Boolean isAutoscalingEnabled,
+                                        final Long minSize, final Long maxSize) {
+        return isAutoscalingEnabled != null && (isAutoscalingEnabled != kubernetesCluster.getAutoscalingEnabled() ||
+                (minSize != null && !minSize.equals(kubernetesCluster.getMinSize())) || (maxSize != null && !maxSize.equals(kubernetesCluster.getMaxSize())));
+    }
     private KubernetesClusterVO validateKubernetesClusterScaleParameters(ScaleKubernetesClusterCmd cmd) {
         final Long kubernetesClusterId = cmd.getId();
         final Long clusterSize = cmd.getClusterSize();
@@ -1624,11 +1650,21 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
 
         validateKubernetesClusterScaleSize(kubernetesCluster, clusterSize, maxClusterSize, zone);
 
-        // A size equal to the recorded one is not a size change, even if the recorded size is out of date
         ensureResourceLimitsForScale(kubernetesCluster, serviceOfferingNodeTypeMap,
-                clusterSize != null && clusterSize == kubernetesCluster.getNodeCount() && !KubernetesCluster.State.Created.equals(kubernetesCluster.getState()) ? null : clusterSize,
-                kubernetesCluster.getAccountId());
+                getClusterSizeChange(kubernetesCluster, clusterSize), kubernetesCluster.getAccountId());
         return kubernetesCluster;
+    }
+
+    /**
+     * The requested size to check the resource limits for, or null when the size does not change. A size equal to the
+     * recorded one is not a size change, even if the recorded size is out of date.
+     */
+    private Long getClusterSizeChange(final KubernetesClusterVO kubernetesCluster, final Long clusterSize) {
+        if (clusterSize != null && clusterSize == kubernetesCluster.getNodeCount()
+                && !KubernetesCluster.State.Created.equals(kubernetesCluster.getState())) {
+            return null;
+        }
+        return clusterSize;
     }
 
     protected void ensureResourceLimitsForScale(final KubernetesClusterVO cluster,
@@ -1743,12 +1779,13 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      * each node is changed as soon as that node has been upgraded. So, a cluster that is still at an older version
      * but has nodes at the target version is one whose upgrade to that version stopped part way. Nodes that are
      * upgraded manually are left out, as they may be at any version.
+     * A version with the same semantic version as the cluster's is not an upgrade. A version with the same semantic
+     * version as the one that failed, for example one registered with a fixed ISO, retries that upgrade.
      */
     protected boolean isRetryOfFailedUpgrade(KubernetesCluster kubernetesCluster, KubernetesSupportedVersion upgradeVersion) {
         if (Objects.equals(upgradeVersion.getId(), kubernetesCluster.getKubernetesVersionId())) {
             return false;
         }
-        // Another version with the same semantic version as the cluster's is not an upgrade either
         KubernetesSupportedVersionVO clusterVersion = kubernetesSupportedVersionDao.findById(kubernetesCluster.getKubernetesVersionId());
         if (clusterVersion == null || KubernetesClusterUtil.isSameNodeVersion(clusterVersion.getSemanticVersion(), upgradeVersion.getSemanticVersion())) {
             return false;
@@ -1758,7 +1795,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             if (String.valueOf(upgradeVersion.getId()).equals(upgradeDetail.getValue())) {
                 return true;
             }
-            // Another version with the same semantic version, for example one registered with a fixed ISO
             KubernetesSupportedVersionVO failedVersion = NumberUtils.isDigits(upgradeDetail.getValue()) ?
                     kubernetesSupportedVersionDao.findByIdIncludingRemoved(Long.parseLong(upgradeDetail.getValue())) : null;
             return failedVersion != null && KubernetesClusterUtil.isSameNodeVersion(failedVersion.getSemanticVersion(), upgradeVersion.getSemanticVersion());
@@ -1847,6 +1883,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
+    /**
+     * Moves the cluster on with the event. As in KubernetesClusterActionWorker.stateTransitTo, a cluster that is
+     * Running or Stopped again is no longer in Alert because of a failed upgrade, so the detail recording that
+     * upgrade is removed.
+     */
     protected boolean stateTransitTo(long kubernetesClusterId, KubernetesCluster.Event e) {
         KubernetesClusterVO kubernetesCluster = kubernetesClusterDao.findById(kubernetesClusterId);
         try {
@@ -2597,6 +2638,21 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         return worker.issueKubeConfig(clusterKubeConfig, CallContext.current().getCallingUser(), caller, clusterAdmin, validityHours * 3600L);
     }
 
+    /**
+     * Offering changes are refused in Alert, so there the map is empty. With no offerings the worker
+     * only changes the size, and doesn't apply the cluster offering to node types whose VMs use another one.
+     */
+    private Map<String, ServiceOffering> getScaleNodeTypeToServiceOfferingMap(ScaleKubernetesClusterCmd cmd, KubernetesClusterVO kubernetesCluster) {
+        if (KubernetesCluster.State.Alert.equals(kubernetesCluster.getState())) {
+            return new HashMap<>();
+        }
+        return createNodeTypeToServiceOfferingMap(cmd.getServiceOfferingNodeTypeMap(), cmd.getServiceOfferingId());
+    }
+
+    /**
+     * The worker gets the cluster in the state the request was validated in, not a fresh read the
+     * status scanner may have changed since.
+     */
     @Override
     @ActionEvent(eventType = KubernetesClusterEventTypes.EVENT_KUBERNETES_CLUSTER_SCALE,
             eventDescription = "scaling Kubernetes cluster", async = true)
@@ -2604,12 +2660,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         if (!KubernetesServiceEnabled.value()) {
             logAndThrow(Level.ERROR, "Kubernetes Service plugin is disabled");
         }
-        // Use the state the request was validated in, not a fresh read the status scanner may have changed
         KubernetesClusterVO kubernetesCluster = validateKubernetesClusterScaleParameters(cmd);
-        // Offering changes are refused in Alert. With no offerings, the worker only changes the size,
-        // and doesn't apply the cluster offering to node types whose VMs use another one.
-        Map<String, ServiceOffering> nodeToOfferingMap = KubernetesCluster.State.Alert.equals(kubernetesCluster.getState()) ? new HashMap<>() :
-                createNodeTypeToServiceOfferingMap(cmd.getServiceOfferingNodeTypeMap(), cmd.getServiceOfferingId());
+        Map<String, ServiceOffering> nodeToOfferingMap = getScaleNodeTypeToServiceOfferingMap(cmd, kubernetesCluster);
 
         String[] keys = getServiceUserKeys(kubernetesCluster);
         KubernetesClusterScaleWorker scaleWorker =
@@ -3152,20 +3204,13 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                             startWorker = ComponentContext.inject(startWorker);
                             startWorker.reconcileAlertCluster();
                         } else if (isClusterVMsInDesiredState(kubernetesCluster, VirtualMachine.State.Stopped)) {
-                            // move the cluster as listed, so that an operation started on it since then, which may
-                            // also allow a stop, is left alone
-                            if (_stateMachine.transitTo(kubernetesCluster, KubernetesCluster.Event.StopRequested, null, kubernetesClusterDao)) {
-                                _stateMachine.transitTo(kubernetesCluster, KubernetesCluster.Event.OperationSucceeded, null, kubernetesClusterDao);
-                            }
+                            markAlertClusterStopped(kubernetesCluster);
                         }
                     } catch (Exception e) {
                         logger.warn("Failed to run Kubernetes cluster Alert state scanner on Kubernetes cluster: {} status scanner", kubernetesCluster, e);
                     }
                 }
 
-
-                // move clusters left in an operation's state by a management server that stopped to a state the
-                // reconciliation above can work from
                 try {
                     recoverOrphanedOperationStates();
                 } catch (Exception e) {
@@ -3209,22 +3254,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
      */
     protected void recoverOrphanedOperationStates() {
         List<KubernetesClusterVO> clusters = kubernetesClusterDao.findManagedKubernetesClustersInStates(OPERATION_STATES);
-        if (clusters.isEmpty()) {
-            return;
-        }
-        // A management server of an older version does not record the cluster of its start, stop, scale and upgrade
-        // jobs, but their parameters name it by its UUID. A cluster that such a job may be acting on is left alone.
-        List<String> untaggedJobsCmdInfo = new ArrayList<>();
-        for (AsyncJobVO job : asyncJobDao.findInstancePendingAsyncJobs(ApiCommandResourceType.KubernetesCluster.toString(), null)) {
-            if (job.getInstanceId() == null) {
-                untaggedJobsCmdInfo.add(StringUtils.defaultString(job.getCmdInfo()));
-            }
-        }
         for (KubernetesClusterVO cluster : clusters) {
-            if (untaggedJobsCmdInfo.stream().anyMatch(cmdInfo -> cmdInfo.isEmpty() || cmdInfo.contains(cluster.getUuid()))) {
-                logger.debug("Not recovering Kubernetes cluster {} from state {} while a job of an older management server may be acting on it", cluster, cluster.getState());
-                continue;
-            }
             try {
                 recoverOrphanedOperationState(cluster.getId());
             } catch (Exception e) {
@@ -3234,46 +3264,101 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     /**
+     * Moves a cluster in Alert whose VMs are all stopped to Stopped. The cluster is moved as it was listed, so that an
+     * operation started on it since then, which may also allow a stop, is left alone.
+     */
+    private void markAlertClusterStopped(KubernetesClusterVO cluster) throws NoTransitionException {
+        if (_stateMachine.transitTo(cluster, KubernetesCluster.Event.StopRequested, null, kubernetesClusterDao)) {
+            _stateMachine.transitTo(cluster, KubernetesCluster.Event.OperationSucceeded, null, kubernetesClusterDao);
+        }
+    }
+
+    /**
+     * Whether a job in progress may be acting on the cluster: one that records the cluster, or one that does not record
+     * its cluster and either names the cluster or has no parameters. A management server of an older version does not
+     * record the cluster of its start, stop, scale and upgrade jobs, but their parameters name it by its UUID. The jobs
+     * are read each time, so that a job submitted since the clusters were listed is seen too.
+     */
+    private boolean hasPendingJob(KubernetesClusterVO cluster) {
+        String instanceType = ApiCommandResourceType.KubernetesCluster.toString();
+        if (asyncJobDao.findInstancePendingAsyncJob(instanceType, cluster.getId()) != null) {
+            return true;
+        }
+        for (AsyncJobVO job : asyncJobDao.findInstancePendingAsyncJobs(instanceType, null)) {
+            String cmdInfo = StringUtils.defaultString(job.getCmdInfo());
+            if (job.getInstanceId() == null && (cmdInfo.isEmpty() || cmdInfo.contains(cluster.getUuid()))) {
+                logger.debug("Not recovering Kubernetes cluster {} from state {} while a job of an older management server may be acting on it",
+                        cluster, cluster.getState());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The cluster is read before its jobs. An operation that ends between the two reads moves the cluster to another
      * state, so the compare-and-set of the state as read misses. For it to hit a live operation instead, one operation
      * would have to end and another start and reach the same state between the two reads and the update right after.
      */
     protected void recoverOrphanedOperationState(long clusterId) throws NoTransitionException {
         KubernetesClusterVO cluster = kubernetesClusterDao.findById(clusterId);
-        if (cluster == null || !OPERATION_STATES.contains(cluster.getState())) {
-            return;
-        }
-        if (asyncJobDao.findInstancePendingAsyncJob(ApiCommandResourceType.KubernetesCluster.toString(), clusterId) != null) {
+        if (cluster == null || !OPERATION_STATES.contains(cluster.getState()) || hasPendingJob(cluster)) {
             return;
         }
         final KubernetesCluster.State state = cluster.getState();
         KubernetesClusterScaleWorker.InterruptedScaleUpCleanup cleanup = KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.DONE;
-        // a scale-up removes the workers it added when it fails, but a management server that stopped did not
         if (KubernetesCluster.State.Scaling.equals(state)) {
-            // read the cluster again before changing its VMs: an operation that ended between the reads above has
-            // moved it on, and none can start in Scaling, so a cluster still in Scaling with no job is orphaned
-            KubernetesClusterVO current = kubernetesClusterDao.findById(clusterId);
-            if (current == null || !state.equals(current.getState())
-                    || asyncJobDao.findInstancePendingAsyncJob(ApiCommandResourceType.KubernetesCluster.toString(), clusterId) != null) {
+            KubernetesClusterVO current = findStillOrphanedCluster(clusterId, state);
+            if (current == null) {
                 return;
             }
-            try {
-                cleanup = createScaleWorker(current).removeWorkersOfInterruptedScaleUp();
-            } catch (Exception e) {
-                logger.warn("Unable to remove the workers of an interrupted scale-up of Kubernetes cluster {}", cluster, e);
-                cleanup = KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER;
-            }
+            cleanup = removeWorkersOfInterruptedScaleUp(current);
             if (cleanup == KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.WAIT) {
                 return;
             }
         }
         if (_stateMachine.transitTo(cluster, KubernetesCluster.Event.OperationFailed, null, kubernetesClusterDao)) {
             logger.warn("Kubernetes cluster {} was in state {} with no operation in progress, as its operation ended without moving it on, for example because the management server running it stopped; marked the operation as failed", cluster, state);
-            // where a failed scaling returns the cluster to Running, workers left over still need attention
-            if (cleanup == KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER
-                    && KubernetesCluster.State.Running.equals(_stateMachine.getNextState(state, KubernetesCluster.Event.OperationFailed))) {
-                _stateMachine.transitTo(cluster, KubernetesCluster.Event.FaultsDetected, null, kubernetesClusterDao);
+            if (cleanup == KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER) {
+                markLeftOverWorkersAsFault(cluster, state);
             }
+        }
+    }
+
+    /**
+     * Reads the cluster again, before its VMs are changed. An operation that ended since the cluster was read has
+     * moved it on, and none can start in Scaling, so a cluster still in that state with no job is orphaned.
+     *
+     * @return the cluster, or null when it is no longer orphaned in the given state
+     */
+    private KubernetesClusterVO findStillOrphanedCluster(long clusterId, KubernetesCluster.State state) {
+        KubernetesClusterVO current = kubernetesClusterDao.findById(clusterId);
+        if (current == null || !state.equals(current.getState()) || hasPendingJob(current)) {
+            return null;
+        }
+        return current;
+    }
+
+    /**
+     * Removes the workers that an interrupted scale-up added. A scale-up removes them itself when it fails, but not
+     * when the management server running it stopped.
+     */
+    private KubernetesClusterScaleWorker.InterruptedScaleUpCleanup removeWorkersOfInterruptedScaleUp(KubernetesClusterVO cluster) {
+        try {
+            return createScaleWorker(cluster).removeWorkersOfInterruptedScaleUp();
+        } catch (Exception e) {
+            logger.warn("Unable to remove the workers of an interrupted scale-up of Kubernetes cluster {}", cluster, e);
+            return KubernetesClusterScaleWorker.InterruptedScaleUpCleanup.LEFT_OVER;
+        }
+    }
+
+    /**
+     * Moves the cluster to Alert when its failed operation returned it to Running but left workers behind, as they
+     * still need attention.
+     */
+    private void markLeftOverWorkersAsFault(KubernetesClusterVO cluster, KubernetesCluster.State failedState) throws NoTransitionException {
+        if (KubernetesCluster.State.Running.equals(_stateMachine.getNextState(failedState, KubernetesCluster.Event.OperationFailed))) {
+            _stateMachine.transitTo(cluster, KubernetesCluster.Event.FaultsDetected, null, kubernetesClusterDao);
         }
     }
 

@@ -139,13 +139,17 @@ public class CloudInitUserDataProvider extends AdapterBase implements UserDataPr
         return mapUserDataHeaderToFormatType(header, defaultFormatType);
     }
 
+    /**
+     * Returns the MIME content type of a user data part. A cloud-config or shell script part that starts with the
+     * jinja header is typed {@code text/jinja2}: cloud-init renders jinja only for such parts, then handles the
+     * result by its own header.
+     */
     private String getContentType(String userData, FormatType formatType) throws MessagingException {
         if (formatType == FormatType.MIME) {
             NoIdMimeMessage msg = new NoIdMimeMessage(session, new ByteArrayInputStream(userData.getBytes()));
             return msg.getContentType();
         }
         if (JINJA_TEMPLATE_FORMAT_TYPES.contains(formatType) && isJinjaTemplate(userData)) {
-            // cloud-init renders jinja only for text/jinja2 parts, then handles the result by its own header
             return JINJA_TEMPLATE_CONTENT_TYPE;
         }
         if (!formatContentTypeMap.containsKey(formatType)) {

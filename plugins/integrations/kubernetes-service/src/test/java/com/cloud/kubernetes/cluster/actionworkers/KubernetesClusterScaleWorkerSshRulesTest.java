@@ -354,9 +354,9 @@ public class KubernetesClusterScaleWorkerSshRulesTest {
         verifyNoSshRuleProvisionedFor(2L);
     }
 
+    /** A cluster made before CKS marked its rules: the node's own rule and the user's look the same. */
     @Test
     public void provisionMissingNodeSshRulesOpensNoFirewallForUsersOwnRuleOnNodeWithoutMarkedRule() throws Exception {
-        // A cluster made before CKS marked its rules: the node's own rule and the user's look the same
         vmMap(1L, false);
         vmMap(2L, false);
         sshRule(101L, 1L, 2222);

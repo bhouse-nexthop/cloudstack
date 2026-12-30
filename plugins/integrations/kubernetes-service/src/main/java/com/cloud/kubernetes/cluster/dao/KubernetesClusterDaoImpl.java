@@ -130,7 +130,9 @@ public class KubernetesClusterDaoImpl extends GenericDaoBase<KubernetesClusterVO
 
     /**
      * Moves the cluster to the next state only if it is still in the given current state, so that of two operations
-     * started on the same cluster at once only one gets past its first transition.
+     * started on the same cluster at once only one gets past its first transition. On a miss, the cluster object gets
+     * back the state the caller read, as the builder set the next state on it too, and no change is left on it for a
+     * later update to write.
      */
     @Override
     public boolean updateState(KubernetesCluster.State currentState, KubernetesCluster.Event event, KubernetesCluster.State nextState,
@@ -144,8 +146,6 @@ public class KubernetesClusterDaoImpl extends GenericDaoBase<KubernetesClusterVO
         builder.set(ccVo, "state", nextState);
         int rows = update(builder, sc, null);
         if (rows == 0) {
-            // the builder set the next state on the cluster object too: put back the state the caller read, which
-            // the database no longer has either, without leaving it as a change for a later update to write
             builder.set(ccVo, "state", currentState);
             builder.clear();
             if (!logger.isDebugEnabled()) {

@@ -259,6 +259,9 @@ public class KubernetesClusterAddWorkerResultTest {
         }
     }
 
+    /**
+     * The add-node timeout is never set here, so it is 0 and long past. The wait still gets MIN_READY_WAIT_MS.
+     */
     @Test
     public void testWaitForReadyNodesGivesANodeAMinimumWindowAfterTheTimeout() {
         KubernetesClusterAddWorker worker = spyForReadyWait();
@@ -269,7 +272,6 @@ public class KubernetesClusterAddWorkerResultTest {
 
             Assert.assertTrue(worker.waitForReadyNodes());
 
-            // the add-node timeout (never set here, so 0) is long past: the wait still gets MIN_READY_WAIT_MS
             util.verify(() -> KubernetesClusterUtil.isKubernetesClusterNodeReady(Mockito.any(), Mockito.anyString(), Mockito.anyInt(),
                     Mockito.anyString(), Mockito.any(), Mockito.eq("node-a"),
                     Mockito.longThat(t -> t >= start + KubernetesClusterAddWorker.MIN_READY_WAIT_MS), Mockito.anyInt()));

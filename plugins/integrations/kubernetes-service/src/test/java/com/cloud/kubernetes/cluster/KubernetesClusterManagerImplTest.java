@@ -832,6 +832,9 @@ public class KubernetesClusterManagerImplTest {
         Assert.assertEquals(CPU.CPUArch.amd64.getType(), cksClusterPreferredArch);
     }
 
+    /**
+     * A cluster with a control node VM in the given state and a stopped worker VM, the usual reason for Alert.
+     */
     private KubernetesClusterVO mockClusterForScaleState(KubernetesCluster.State state, VirtualMachine.State controlVmState) {
         KubernetesClusterVO cluster = Mockito.mock(KubernetesClusterVO.class);
         Mockito.when(cluster.getState()).thenReturn(state);
@@ -850,7 +853,6 @@ public class KubernetesClusterManagerImplTest {
         VMInstanceVO controlVm = Mockito.mock(VMInstanceVO.class);
         Mockito.lenient().when(controlVm.getState()).thenReturn(controlVmState);
         Mockito.lenient().when(vmInstanceDao.findById(100L)).thenReturn(controlVm);
-        // The usual reason for Alert: a worker VM is stopped
         VMInstanceVO workerVm = Mockito.mock(VMInstanceVO.class);
         Mockito.lenient().when(workerVm.getState()).thenReturn(VirtualMachine.State.Stopped);
         Mockito.lenient().when(vmInstanceDao.findById(10L)).thenReturn(workerVm);
@@ -875,7 +877,6 @@ public class KubernetesClusterManagerImplTest {
 
     @Test
     public void testValidateKubernetesClusterStateForScaleAlertSizeWithCurrentSettings() {
-        // The offerings and autoscaling setting the cluster already has may be sent along with the new size
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, 1L, Map.of(WORKER.name(), 2L), false, null, null);
     }
@@ -906,7 +907,6 @@ public class KubernetesClusterManagerImplTest {
 
     @Test(expected = InvalidParameterValueException.class)
     public void testValidateKubernetesClusterStateForScaleAlertSameSize() {
-        // Would do nothing, then move the cluster from Alert to Running
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 2L, null, null, null, null, null, null);
     }
@@ -921,14 +921,12 @@ public class KubernetesClusterManagerImplTest {
 
     @Test(expected = PermissionDeniedException.class)
     public void testValidateKubernetesClusterStateForScaleAlertAutoscalingSizeChange() {
-        // Autoscaling stays disabled, but minsize/maxsize differ: the worker treats it as an autoscaling change
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         kubernetesClusterManager.validateKubernetesClusterStateForScale(cluster, 3L, null, null, null, false, 1L, 3L);
     }
 
     @Test
     public void testValidateKubernetesClusterStateForScaleAlertExtraVms() {
-        // For example a worker VM left by a failed scale-up
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         Mockito.when(cluster.getTotalNodeCount()).thenReturn(1L);
         PermissionDeniedException e = Assert.assertThrows(PermissionDeniedException.class, () ->
@@ -938,7 +936,6 @@ public class KubernetesClusterManagerImplTest {
 
     @Test(expected = PermissionDeniedException.class)
     public void testValidateKubernetesClusterStateForScaleAlertAllVmsRunning() {
-        // In Alert for another reason, such as a failed upgrade
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         VMInstanceVO workerVm = Mockito.mock(VMInstanceVO.class);
         Mockito.when(workerVm.getState()).thenReturn(VirtualMachine.State.Running);
@@ -948,7 +945,6 @@ public class KubernetesClusterManagerImplTest {
 
     @Test(expected = PermissionDeniedException.class)
     public void testValidateKubernetesClusterStateForScaleAlertNoVmDown() {
-        // A VM on a disconnected host may still be running: the worker can't work around it
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         VMInstanceVO workerVm = Mockito.mock(VMInstanceVO.class);
         Mockito.when(workerVm.getState()).thenReturn(VirtualMachine.State.Unknown);
@@ -958,7 +954,6 @@ public class KubernetesClusterManagerImplTest {
 
     @Test(expected = PermissionDeniedException.class)
     public void testValidateKubernetesClusterStateForScaleAlertEtcdVmDown() {
-        // etcd may have lost quorum, so new nodes can't join
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         Mockito.when(cluster.getTotalNodeCount()).thenReturn(3L);
         KubernetesClusterVmMapVO etcdVmMap = Mockito.mock(KubernetesClusterVmMapVO.class);
@@ -975,7 +970,6 @@ public class KubernetesClusterManagerImplTest {
 
     @Test(expected = PermissionDeniedException.class)
     public void testValidateKubernetesClusterStateForScaleAlertOnlyExternalNodeDown() {
-        // Scaling never acts on external nodes, so it can't work around one that is down
         KubernetesClusterVO cluster = mockClusterForScaleState(KubernetesCluster.State.Alert);
         KubernetesClusterVmMapVO workerVmMap = kubernetesClusterVmMapDao.listByClusterId(1L).get(1);
         Mockito.when(workerVmMap.isExternalNode()).thenReturn(true);
@@ -1087,6 +1081,31 @@ public class KubernetesClusterManagerImplTest {
 
         kubernetesClusterManager.recoverOrphanedOperationState(1L);
 
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateLeavesClusterNamedByJobOfOlderManagementServerSubmittedSinceTheScan() throws Exception {
+        mockClusterInState(1L, KubernetesCluster.State.Upgrading);
+        AsyncJobVO job = mockPendingJob(null);
+        Mockito.when(job.getCmdInfo()).thenReturn("{\"id\":\"uuid-1\"}");
+        Mockito.when(asyncJobDao.findInstancePendingAsyncJobs(CLUSTER_TYPE, null)).thenReturn(List.of(job));
+
+        kubernetesClusterManager.recoverOrphanedOperationState(1L);
+
+        Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void recoverOrphanedOperationStateLeavesScaleNamedByJobOfOlderManagementServerBeforeTheCleanup() throws Exception {
+        mockClusterInState(1L, KubernetesCluster.State.Scaling);
+        AsyncJobVO job = mockPendingJob(null);
+        Mockito.when(job.getCmdInfo()).thenReturn("{\"id\":\"uuid-1\"}");
+        Mockito.when(asyncJobDao.findInstancePendingAsyncJobs(CLUSTER_TYPE, null)).thenReturn(List.of(), List.of(job));
+
+        kubernetesClusterManager.recoverOrphanedOperationState(1L);
+
+        Mockito.verify(kubernetesClusterManager, Mockito.never()).createScaleWorker(Mockito.any());
         Mockito.verify(kubernetesClusterDao, Mockito.never()).updateState(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
     }
 
@@ -1232,6 +1251,10 @@ public class KubernetesClusterManagerImplTest {
         Mockito.verifyNoInteractions(kubernetesClusterVmMapDao);
     }
 
+    /**
+     * No node has to be at the failed version, for example when the first control node failed: the detail alone
+     * tells a retry.
+     */
     @Test
     public void testIsRetryOfFailedUpgradeUsesRecordedUpgradeVersion() {
         KubernetesCluster cluster = Mockito.mock(KubernetesCluster.class);
@@ -1246,7 +1269,6 @@ public class KubernetesClusterManagerImplTest {
         KubernetesSupportedVersion otherVersion = Mockito.mock(KubernetesSupportedVersion.class);
         Mockito.when(otherVersion.getId()).thenReturn(12L);
         Mockito.when(otherVersion.getSemanticVersion()).thenReturn("1.29.3");
-        // No node has to be at the version, for example when the first control node failed
         KubernetesSupportedVersionVO failedVersion = Mockito.mock(KubernetesSupportedVersionVO.class);
         Mockito.when(failedVersion.getSemanticVersion()).thenReturn("1.29.2");
         Mockito.when(kubernetesSupportedVersionDao.findByIdIncludingRemoved(11L)).thenReturn(failedVersion);
@@ -1259,9 +1281,11 @@ public class KubernetesClusterManagerImplTest {
         Mockito.verifyNoInteractions(kubernetesClusterVmMapDao);
     }
 
+    /**
+     * Another version row with the cluster's own semantic version, with every node recorded at it, is not a retry.
+     */
     @Test
     public void testIsRetryOfFailedUpgradeToSameSemanticVersion() {
-        // Another version row with the cluster's own semantic version, with every node recorded at it
         KubernetesCluster cluster = mockClusterForUpgradeRetry("1.29.2", "1.29.2");
         mockClusterVersion("1.29.2");
         Assert.assertFalse(kubernetesClusterManager.isRetryOfFailedUpgrade(cluster, mockUpgradeVersion(11L)));

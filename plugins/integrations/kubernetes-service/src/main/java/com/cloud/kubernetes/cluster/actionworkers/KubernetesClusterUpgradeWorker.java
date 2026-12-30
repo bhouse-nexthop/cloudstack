@@ -46,7 +46,11 @@ import com.cloud.utils.ssh.SshHelper;
 
 public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorker {
 
-    /** Cluster detail holding the id of the Kubernetes version that an upgrade, not finished yet, is upgrading to. */
+    /**
+     * Cluster detail holding the id of the Kubernetes version that an upgrade, not finished yet, is upgrading to.
+     * It is kept until the cluster is Running or Stopped again (see KubernetesClusterManagerImpl's state listener), so
+     * that a failed upgrade can be told apart from other causes of Alert.
+     */
     public static final String UPGRADE_VERSION_DETAIL = "upgradeKubernetesVersionId";
     /** Prints the STATUS of a node, such as Ready, NotReady or Ready,SchedulingDisabled. */
     protected static final String NODE_STATUS_COMMAND = "sudo /opt/bin/kubectl get nodes | awk '{if ($1 == \"%s\") print $2}'";
@@ -138,14 +142,20 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
                 10000, 10000, 10 * 60 * 1000);
     }
 
+    /**
+     * Upgrades the nodes one at a time: drain, upgrade, uncordon, then wait for the node to be Ready at the new
+     * version before the next one is drained. A node that an earlier, failed, upgrade already upgraded is skipped.
+     * If the drain fails, or the upgrade times out before the node's upgrade starts, the node is uncordoned only if
+     * it was schedulable before, so that a node cordoned by someone else stays cordoned. A node whose upgrade fails
+     * stays cordoned. Once a node is upgraded it is always uncordoned, also when the upgrade then times out: CKS
+     * can't tell its own cordon, left by an earlier attempt, from someone else's.
+     */
     protected void upgradeKubernetesClusterNodes(Map<Long, Pair<String, Integer>> nodeSshIpPorts) {
         for (int i = 0; i < clusterVMs.size(); ++i) {
             UserVm vm = clusterVMs.get(i);
-            String hostName = getNodeName(vm);
+            String hostName = getKubernetesNodeName(vm);
             Pair<Boolean, String> result;
             if (isNodeUpgraded(vm, hostName)) {
-                // A previous, failed, upgrade to this version got this far. On the first control node this also
-                // means that kubeadm upgrade apply has run, so the other nodes only need kubeadm upgrade node.
                 logger.info("Skipping node {} on VM {} in Kubernetes cluster {}, it is already at Kubernetes version {}", hostName, vm, kubernetesCluster, upgradeVersion);
                 continue;
             }
@@ -155,7 +165,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
             if (System.currentTimeMillis() > upgradeTimeoutTime) {
                 logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, upgrade action timed out on Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
             }
-            // A node cordoned by someone else stays cordoned if the upgrade stops before upgrading it
             final List<UserVm> toUncordon = isNodeCordoned(vm) ? List.of() : List.of(vm);
             Pair<Boolean, String> drained = drainKubernetesClusterNode(publicIpAddress, sshPort, vm,
                     KubernetesClusterService.KubernetesClusterUpgradeRetries.value() + 1, DRAIN_RETRY_WAIT, upgradeTimeoutTime);
@@ -165,7 +174,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
                         kubernetesCluster.getName(), hostName, vm.getDisplayName(), drained.second()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
             }
             if (System.currentTimeMillis() > upgradeTimeoutTime) {
-                // Nothing has been changed on the node, so don't leave it unschedulable
                 uncordonNodes(toUncordon);
                 logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, upgrade action timed out on Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
             }
@@ -191,14 +199,12 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
                 }
             }
             if (System.currentTimeMillis() > upgradeTimeoutTime) {
-                // The node has been upgraded, so don't leave it unschedulable, unless someone else cordoned it
-                uncordonNodes(toUncordon);
+                uncordonNodes(List.of(vm));
                 logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, upgrade action timed out on Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
             }
             if (!KubernetesClusterUtil.uncordonKubernetesClusterNode(kubernetesCluster, publicIpAddress, sshPort, getControlNodeLoginUser(), getManagementServerSshPublicKeyFile(), vm, upgradeTimeoutTime, 15000)) {
                 logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, unable to uncordon Kubernetes node : %s on VM : %s", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
             }
-            // Wait for every node, not only the first control node, to be Ready before the next one is drained
             if (!KubernetesClusterUtil.isKubernetesClusterNodeReady(kubernetesCluster, publicIpAddress, sshPort, getControlNodeLoginUser(), getManagementServerSshPublicKeyFile(), hostName, upgradeTimeoutTime, 15000)) {
                 logTransitStateDetachIsoAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, unable to get Kubernetes node : %s on VM : %s in ready state", kubernetesCluster.getName(), hostName, vm.getDisplayName()), kubernetesCluster, clusterVMs, KubernetesCluster.Event.OperationFailed, null);
             }
@@ -215,7 +221,10 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
      * Tells whether a node was upgraded to the target version by an earlier upgrade of the cluster that failed on a
      * later node, so that a retry can carry on from where that one stopped. The version recorded for the node is
      * only updated once the node has been upgraded, uncordoned and found Ready, but it is not trusted on its own:
-     * the node must also report the target version to Kubernetes, and still be Ready and schedulable.
+     * the node must also report the target version to Kubernetes, and still be Ready. A node that is Ready but
+     * cordoned (Ready,SchedulingDisabled) was cordoned by someone else after its upgrade, and is left as it is. On
+     * the first control node, being upgraded also means that kubeadm upgrade apply has run, so the other nodes only
+     * need kubeadm upgrade node.
      */
     protected boolean isNodeUpgraded(final UserVm vm, final String hostName) {
         KubernetesClusterVmMapVO vmMapVO = kubernetesClusterVmMapDao.getClusterMapFromVmId(vm.getId());
@@ -231,8 +240,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
                         hostName, vm, kubernetesCluster, version, result.second());
                 return false;
             }
-            // Only a node that is also Ready is done; any other one is upgraded again. A node that is Ready but
-            // cordoned (Ready,SchedulingDisabled) was cordoned by someone else after its upgrade, and is left as it is.
             result = executeSshCommand(publicIpAddress, sshPort,
                     String.format(NODE_STATUS_COMMAND, hostName), 10000, 10000, 20000);
             if (Boolean.TRUE.equals(result.first()) && result.second() != null &&
@@ -252,6 +259,7 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
      * copied the new ISO's autoscaler manifest to the control node. Once the nodes in this upgrade
      * have imported the new ISO's images, redeploy the autoscaler from it with the cluster's
      * settings. A failure leaves the previous autoscaler running, so it doesn't fail the upgrade.
+     * It runs while the cluster is still Upgrading, so autoscaling can't be changed meanwhile.
      */
     protected void updateAutoscaler() {
         if (!kubernetesCluster.getAutoscalingEnabled()) {
@@ -294,13 +302,10 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
         retrieveScriptFiles();
         // Compare-and-set: fails if another operation, or the Alert state scanner's recovery, got there first
         transitToOperationState(KubernetesCluster.Event.UpgradeRequested);
-        // Kept until the cluster is Running or Stopped again (see KubernetesClusterManagerImpl's state listener), so
-        // that a failed upgrade can be told apart from other causes of Alert
         kubernetesClusterDetailsDao.addDetail(kubernetesCluster.getId(), UPGRADE_VERSION_DETAIL, String.valueOf(upgradeVersion.getId()), false);
         attachIsoKubernetesVMs(clusterVMs, upgradeVersion);
         upgradeKubernetesClusterNodes(nodeSshIpPorts);
         detachIsoKubernetesVMs(clusterVMs);
-        // Before the version is recorded, so that upgrading to it again applies them again
         String error = applyAddons();
         if (error != null) {
             logTransitStateAndThrow(Level.ERROR, String.format("Failed to upgrade Kubernetes cluster : %s, %s", kubernetesCluster.getName(), error),
@@ -312,7 +317,6 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
         if (!updated) {
             stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationFailed);
         } else {
-            // While the cluster is still Upgrading, so autoscaling can't be changed meanwhile
             updateAutoscaler();
             refreshKubeConfigDataAfterUpgrade();
             stateTransitTo(kubernetesCluster.getId(), KubernetesCluster.Event.OperationSucceeded);
@@ -339,7 +343,10 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
         return commands;
     }
 
-    /** Applies the add-ons and waits for their pods; returns why it failed, or null */
+    /**
+     * Applies the add-ons and waits for their pods; returns why it failed, or null.
+     * Runs before the new version is recorded, so that upgrading to the same version again applies them again.
+     */
     protected String applyAddons() {
         for (Pair<String, String> addon : getAddonApplyCommands()) {
             boolean applied = false;
