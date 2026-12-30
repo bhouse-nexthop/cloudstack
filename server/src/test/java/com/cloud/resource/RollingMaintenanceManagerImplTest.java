@@ -515,6 +515,23 @@ public class RollingMaintenanceManagerImplTest {
     }
 
     @Test
+    public void testRunPostMaintenanceHookSkippedWhenAnotherMaintenanceStartedDuringWait() {
+        Mockito.when(host1.getId()).thenReturn(hostId1);
+        Mockito.doReturn(host1).when(manager).waitForHostUp(host1);
+        DetailVO before = new DetailVO(hostId1, RollingMaintenanceManager.HOST_MAINTENANCE_HOOKS_DETAIL, "1");
+        DetailVO after = new DetailVO(hostId1, RollingMaintenanceManager.HOST_MAINTENANCE_HOOKS_DETAIL, "2");
+        Mockito.when(hostDetailsDao.findDetail(hostId1, RollingMaintenanceManager.HOST_MAINTENANCE_HOOKS_DETAIL))
+                .thenReturn(before, after);
+        mockHooksLock(true);
+        mockHook(RollingMaintenanceManager.Stage.PostMaintenance, true, false);
+
+        manager.runPostMaintenanceHook(host1);
+
+        Mockito.verify(manager, Mockito.never()).runHookOnHost(Mockito.any(), Mockito.any());
+        Mockito.verify(hostDetailsDao, Mockito.never()).remove(Mockito.anyLong());
+    }
+
+    @Test
     public void testRunPostMaintenanceHookFailureRaisesAlert() {
         Mockito.when(host1.getId()).thenReturn(hostId1);
         Mockito.doReturn(host1).when(manager).waitForHostUp(host1);

@@ -1701,6 +1701,15 @@ public class ResourceManagerImpl extends ManagerBase implements ResourceManager,
             }
         }
 
+        return prepareHostForMaintenance(host, runMaintenanceHooks);
+    }
+
+    /**
+     * Runs the pre-maintenance hooks, if asked, and moves the host to PrepareForMaintenance. The host is checked
+     * again after the hooks, as they take a while; if it does not get there, the hooks are undone.
+     */
+    private Host prepareHostForMaintenance(final HostVO host, final boolean runMaintenanceHooks) {
+        final Long hostId = host.getId();
         checkHostCanEnterMaintenance(host);
         final boolean hooksRan = runMaintenanceHooks && rollingMaintenanceManager.runPreMaintenanceHooks(host);
         boolean prepared = false;
@@ -1731,7 +1740,8 @@ public class ResourceManagerImpl extends ManagerBase implements ResourceManager,
 
     /**
      * The pre-maintenance hooks ran but the host did not enter maintenance; let the PostMaintenance hook undo them.
-     * If the host is in a maintenance state anyway (a concurrent request, or doMaintain moved it before failing),
+     * The hook waits for a disconnected agent to come back, as it does on cancel, so a short disconnect does not skip
+     * the undo. If the host is in a maintenance state anyway (a concurrent request, or doMaintain moved it before failing),
      * the hooks stay for that maintenance.
      */
     private void undoPreMaintenanceHooks(final long hostId) {
@@ -1741,14 +1751,10 @@ public class ResourceManagerImpl extends ManagerBase implements ResourceManager,
                 return;
             }
             String error = null;
-            if (current.getStatus() != Status.Up) {
-                error = String.format("host is %s", current.getStatus());
-            } else {
-                try {
-                    rollingMaintenanceManager.runPostMaintenanceHook(current);
-                } catch (final CloudRuntimeException e) {
-                    error = e.getMessage();
-                }
+            try {
+                rollingMaintenanceManager.runPostMaintenanceHook(current);
+            } catch (final CloudRuntimeException e) {
+                error = e.getMessage();
             }
             if (error != null) {
                 final String subject = String.format("Could not undo the pre-maintenance hooks on host %s", current.getName());
