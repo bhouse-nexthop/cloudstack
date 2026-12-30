@@ -332,7 +332,7 @@ import com.cloud.vm.dao.VMInstanceDetailsDao;
 public class KubernetesClusterManagerImpl extends ManagerBase implements KubernetesClusterService {
 
     private static final String DEFAULT_NETWORK_OFFERING_FOR_KUBERNETES_SERVICE_NAME = "DefaultNetworkOfferingforKubernetesService";
-    // APIs called by the CloudStack Kubernetes provider (cloud controller manager) and the cluster autoscaler
+    /** APIs called by the CloudStack Kubernetes provider (cloud controller manager) and the cluster autoscaler. */
     protected static final List<Class<?>> CLUSTER_KEY_PAIR_ALLOWED_APIS = Arrays.asList(
             QueryAsyncJobResultCmd.class,
             ListCapabilitiesCmd.class,
@@ -362,7 +362,7 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             ListKubernetesClustersCmd.class,
             ScaleKubernetesClusterCmd.class
     );
-    // APIs called by the CloudStack CSI driver
+    /** APIs called by the CloudStack CSI driver. */
     protected static final List<Class<?>> CSI_KEY_PAIR_ALLOWED_APIS = Arrays.asList(
             ListZonesCmd.class,
             ListVolumesCmd.class,
@@ -2581,9 +2581,12 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
+    /**
+     * Returns the user of the service account that the cluster's key pairs belong to, creating it if needed. A
+     * project's service account has a single user of the same name. An account whose name starts as the project
+     * service accounts' do is not one.
+     */
     protected long getServiceUserId(Account serviceAccount, boolean project) {
-        // A project's service account has a single user of the same name. An account whose name starts as the
-        // project service accounts' do is not one.
         String username = project ? serviceAccount.getAccountName() : serviceAccount.getAccountName() + "-" + KUBEADMIN_ACCOUNT_NAME;
         UserAccount kubeadmin = accountService.getActiveUserAccount(username, serviceAccount.getDomainId());
         if (kubeadmin == null) {
@@ -2627,6 +2630,10 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
+    /**
+     * Returns the APIs the cluster's key pair allows: those its components call that the service account's role
+     * allows. None is refused, as a key pair without rules has every permission of its account.
+     */
     protected List<String> getKeyPairAllowedApis(KubernetesCluster kubernetesCluster, Account serviceAccount) {
         List<Class<?>> apis = new ArrayList<>(CLUSTER_KEY_PAIR_ALLOWED_APIS);
         if (kubernetesCluster.isCsiEnabled()) {
@@ -2649,7 +2656,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             logger.warn("The role of {} does not allow {}, so the API key pair of Kubernetes cluster {} does not allow them either",
                     serviceAccount, notGranted, kubernetesCluster);
         }
-        // A key pair without rules has every permission of its account
         if (allowed.isEmpty()) {
             throw new CloudRuntimeException(String.format("The role of %s allows none of the APIs needed by Kubernetes cluster %s",
                     serviceAccount, kubernetesCluster.getName()));
@@ -2661,8 +2667,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         return String.format("cks-%s", kubernetesCluster.getUuid());
     }
 
+    /**
+     * Returns the keys of the cluster's key pair, creating the key pair if the cluster has none. An earlier start of
+     * the cluster may have failed after creating it.
+     */
     protected String[] createKubernetesClusterKeys(KubernetesCluster kubernetesCluster) {
-        // An earlier start of the cluster may have failed after creating its key pair
         ApiKeyPair keyPair = getKubernetesClusterKeyPair(kubernetesCluster);
         if (keyPair != null) {
             return toKeys(keyPair);
@@ -2702,6 +2711,11 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         }
     }
 
+    /**
+     * Gives the cluster a new key pair. The current key pairs stay until a rotation completes or the cluster is
+     * deleted. A new key pair that the cluster failed to store stays too, as the script may have stored it before it
+     * failed.
+     */
     @Override
     @ActionEvent(eventType = KubernetesClusterEventTypes.EVENT_KUBERNETES_CLUSTER_KEYS_ROTATE,
             eventDescription = "rotating Kubernetes cluster API keys", async = true)
@@ -2741,21 +2755,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
                 // which shared key pair the cluster leaves, read before the secret holds the new one
                 String legacyApiKeyHash = recordLegacyApiKeyHash(kubernetesCluster);
                 ApiKeyPair newKeyPair = createKubernetesClusterKeyPair(kubernetesCluster);
-                // A deletion of the cluster deletes its key pairs once it is Destroyed, so one that started before the new
-                // key pair was created may have missed it
-                KubernetesClusterVO current = kubernetesClusterDao.findById(kubernetesCluster.getId());
-                if (current == null || current.getState() == KubernetesCluster.State.Destroying || current.getState() == KubernetesCluster.State.Destroyed) {
-                    try {
-                        accountService.deleteApiKey(newKeyPair);
-                    } catch (RuntimeException e) {
-                        logger.warn("Failed to delete the new API key pair {} of Kubernetes cluster {}, delete it with deleteUserKeys",
-                                newKeyPair.getUuid(), kubernetesCluster, e);
-                    }
-                    throw new CloudRuntimeException(String.format("Kubernetes cluster %s is being deleted", kubernetesCluster.getName()));
-                }
+                refuseNewKeyPairOfClusterBeingDeleted(kubernetesCluster, newKeyPair);
                 String output = updateCloudStackSecret(kubernetesCluster, newKeyPair);
-                // The current key pairs stay until a rotation completes or the cluster is deleted. The new one stays too,
-                // as the script may have stored it before it failed.
                 if (output == null) {
                     throw new CloudRuntimeException(String.format("Failed to store the new API keys in Kubernetes cluster %s, its current keys " +
                             "are kept; rotate them again", kubernetesCluster.getName()));
@@ -2805,6 +2806,25 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
         } finally {
             lock.releaseRef();
         }
+    }
+
+    /**
+     * Deletes the new key pair and fails the rotation if the cluster is being deleted. A deletion of the cluster
+     * deletes its key pairs once it is Destroyed, so one that started before the new key pair was created may have
+     * missed it.
+     */
+    private void refuseNewKeyPairOfClusterBeingDeleted(KubernetesCluster kubernetesCluster, ApiKeyPair newKeyPair) {
+        KubernetesClusterVO current = kubernetesClusterDao.findById(kubernetesCluster.getId());
+        if (current != null && current.getState() != KubernetesCluster.State.Destroying && current.getState() != KubernetesCluster.State.Destroyed) {
+            return;
+        }
+        try {
+            accountService.deleteApiKey(newKeyPair);
+        } catch (RuntimeException e) {
+            logger.warn("Failed to delete the new API key pair {} of Kubernetes cluster {}, delete it with deleteUserKeys",
+                    newKeyPair.getUuid(), kubernetesCluster, e);
+        }
+        throw new CloudRuntimeException(String.format("Kubernetes cluster %s is being deleted", kubernetesCluster.getName()));
     }
 
     /** As getLegacyApiKeyHash, for a caller that holds the cluster's rotation lock */

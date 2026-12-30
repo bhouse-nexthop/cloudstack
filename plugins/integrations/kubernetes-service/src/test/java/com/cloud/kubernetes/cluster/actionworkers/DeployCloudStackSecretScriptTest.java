@@ -54,10 +54,13 @@ public class DeployCloudStackSecretScriptTest {
     private Path dir;
     private File script;
 
+    /**
+     * The script runs from a directory under target rather than the system temporary directory, which may not allow
+     * running files.
+     */
     @Before
     public void setUp() throws IOException {
         Assume.assumeTrue(new File("/bin/bash").canExecute());
-        // Under target rather than the system temporary directory, which may not allow running files
         dir = Files.createTempDirectory(Paths.get("target"), "deploy-cloudstack-secret");
         File kubectl = dir.resolve("kubectl").toFile();
         FileUtils.writeStringToFile(kubectl, STUB_KUBECTL, StandardCharsets.UTF_8);
