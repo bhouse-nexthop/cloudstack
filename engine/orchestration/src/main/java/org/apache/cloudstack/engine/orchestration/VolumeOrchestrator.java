@@ -626,8 +626,7 @@ public class VolumeOrchestrator extends ManagerBase implements VolumeOrchestrati
             if (!storageSupportSnapshotToTemplateEnabled) {
                 DataStoreRole snapshotRole = snapshotHelper.getDataStoreRole(snapshot);
                 SnapshotInfo snapInfoInRole = snapshotFactory.getSnapshotWithRoleAndZone(snapshot.getId(), snapshotRole, zoneId);
-                // A missing Image copy is backed up below; a missing Primary copy is in another zone, so keep the one found in this zone
-                if (snapInfoInRole != null || DataStoreRole.Image.equals(snapshotRole)) {
+                if (SnapshotHelper.isSnapshotCopyInRoleUsable(snapInfoInRole, snapshotRole)) {
                     dataStoreRole = snapshotRole;
                     snapInfo = snapInfoInRole;
                 }

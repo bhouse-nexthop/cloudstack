@@ -227,6 +227,15 @@ public class SnapshotHelper {
         return snapshot.getHypervisorType() == Hypervisor.HypervisorType.KVM && dataStoreRole == DataStoreRole.Primary && isKvmSnapshotOnlyInPrimaryStorage;
     }
 
+    /**
+     * Whether the copy found by the snapshot's own role replaces the copy found in the zone. A missing Image copy is
+     * backed up to secondary storage afterwards, while a missing Primary copy is in another zone, so the copy found in
+     * the zone is kept.
+     */
+    public static boolean isSnapshotCopyInRoleUsable(SnapshotInfo snapInfoInRole, DataStoreRole snapshotRole) {
+        return snapInfoInRole != null || DataStoreRole.Image.equals(snapshotRole);
+    }
+
     public DataStoreRole getDataStoreRole(Snapshot snapshot) {
         SnapshotDataStoreVO snapshotStore = snapshotDataStoreDao.findOneBySnapshotAndDatastoreRole(snapshot.getId(), DataStoreRole.Primary);
         if (snapshotStore == null) {
