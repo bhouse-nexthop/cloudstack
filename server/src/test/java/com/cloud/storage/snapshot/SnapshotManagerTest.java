@@ -344,7 +344,7 @@ public class SnapshotManagerTest {
         _snapshotMgr.revertSnapshot(TEST_SNAPSHOT_ID);
     }
 
-    // volume removed or its row gone
+    /** The volume was removed or its row is gone. */
     @Test
     public void testRevertSnapshotVolumeGone() {
         when(_volumeDao.findById(anyLong())).thenReturn(null);
