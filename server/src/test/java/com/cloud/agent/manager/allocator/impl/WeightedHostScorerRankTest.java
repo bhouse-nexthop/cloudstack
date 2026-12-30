@@ -203,10 +203,12 @@ public class WeightedHostScorerRankTest {
         }
     }
 
+    /**
+     * Allocation charges a 128 GiB VM against four times the host's memory and the VM count terms ignore its size, so
+     * without the arriving memory the two hosts are nearly equal.
+     */
     @Test
     public void testAMigratingVmCountsAtItsRealSize() {
-        // allocation charges a 128 GiB VM against four times the host's memory and the VM count
-        // terms ignore its size, so without the arriving memory the two hosts are nearly equal
         Host target = host(1L, "target", 0.30, 0.20, new HostLoad(0.20, 0.40, 10), 30);
         Host other = host(2L, "other", 0.30, 0.20, new HostLoad(0.20, 0.40, 10), 30);
         arriving(1L, VirtualMachine.State.Migrating, 128 * 1024);
@@ -217,9 +219,11 @@ public class WeightedHostScorerRankTest {
                 scores.get(target.getId()) - scores.get(other.getId()) > 0.05);
     }
 
+    /**
+     * The filling host is measured at 70%, with 240 GiB on its way: 91% of its real memory.
+     */
     @Test
     public void testArrivingMemoryTakesAHostOverTheMemoryThreshold() {
-        // measured at 70%, with 240 GiB on its way: 91% of its real memory
         Host filling = host(1L, "filling", 0.10, 0.10, new HostLoad(0.10, 0.70, 10), 10);
         Host roomy = host(2L, "roomy", 0.50, 0.50, new HostLoad(0.50, 0.50, 10), 50);
         for (int i = 0; i < 3; i++) {

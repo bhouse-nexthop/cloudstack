@@ -223,9 +223,12 @@ public class HostLoadTrackerTest {
         return host;
     }
 
+    /**
+     * StatsCollector skips hosts in maintenance and keeps handing back its last reading, so the tracker asks the agent
+     * directly.
+     */
     @Test
     public void testHostInMaintenanceIsAskedDirectly() {
-        // StatsCollector skips hosts in maintenance and keeps handing back its last reading
         routingHost(ResourceState.Maintenance);
         HostStats beforeMaintenance = stats(50, 0.8);
         Mockito.lenient().when(statsCollector.getHostStats(HOST_ID)).thenReturn(beforeMaintenance);
@@ -241,20 +244,23 @@ public class HostLoadTrackerTest {
         assertTrue("the agent connection refuses it in maintenance otherwise", sent.getValue().isBypassHostMaintenance());
     }
 
+    /**
+     * The last reading before maintenance was folded longer ago than host.load.stale.after. Back from maintenance,
+     * StatsCollector has not polled yet and still holds its old reading, which is not folded in again; once it polls
+     * again, its new reading is folded as usual.
+     */
     @Test
     public void testHostBackAfterStaleAfterIsMeasuredStraightAway() {
         long staleAfter = HostLoadTracker.HostLoadStaleAfter.value() * 1000L;
         HostVO host = routingHost(ResourceState.Maintenance);
         HostStats beforeMaintenance = stats(50, 0.8);
         Mockito.lenient().when(statsCollector.getHostStats(HOST_ID)).thenReturn(beforeMaintenance);
-        // the last reading folded before maintenance, longer ago than host.load.stale.after
         tracker.record(HOST_ID, beforeMaintenance, System.currentTimeMillis() - staleAfter - 60_000L);
         assertFalse("precondition: the old average has gone stale", tracker.getLoad(HOST_ID).isUsable());
 
         answerDirectly(stats(1, 0.05));
         tracker.sampleAllHosts();
 
-        // back from maintenance; StatsCollector has not polled yet and still holds its old reading
         Mockito.when(host.getResourceState()).thenReturn(ResourceState.Enabled);
         tracker.sampleAllHosts();
 
@@ -262,7 +268,6 @@ public class HostLoadTrackerTest {
         assertTrue("a host back from maintenance must not wait for a new sample", load.isUsable());
         assertEquals("the reading from before maintenance must not be folded in again", 2, load.getSamples());
 
-        // StatsCollector polls again: its new reading is folded as usual
         HostStats polledAgain = stats(2, 0.06);
         Mockito.when(statsCollector.getHostStats(HOST_ID)).thenReturn(polledAgain);
         tracker.sampleAllHosts();
@@ -281,9 +286,11 @@ public class HostLoadTrackerTest {
         Mockito.verifyNoInteractions(agentManager);
     }
 
+    /**
+     * Its agent is busy migrating VMs away, so a stats request would wait behind the migrations.
+     */
     @Test
     public void testHostPreparingForMaintenanceIsNotAskedDirectly() {
-        // its agent is busy migrating VMs away; a stats request would wait behind the migrations
         routingHost(ResourceState.PrepareForMaintenance);
         HostStats polled = stats(10, 0.3);
         Mockito.when(statsCollector.getHostStats(HOST_ID)).thenReturn(polled);

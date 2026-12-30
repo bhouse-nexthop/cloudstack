@@ -168,20 +168,23 @@ public class WeightedHostScorerTest {
                 score(0.1, 0.1, load, 10, 0), measuredOnly, 1e-9);
     }
 
+    /**
+     * An unmeasured host has no memory-used term, but arriving memory still reaches the dominant resource.
+     */
     @Test
     public void testArrivingMemoryCountsAgainstAnUnmeasuredHost() {
-        // an unmeasured host has no memory-used term, but arriving memory still reaches the
-        // dominant resource
         double nothingArriving = scorer.scoreHostIn(null, 0.1, 0.1, HostLoad.UNKNOWN, 0, 10, 0);
         double arriving = scorer.scoreHostIn(null, 0.1, 0.1, HostLoad.UNKNOWN, 0.5, 10, 0);
         assertTrue(arriving > nothingArriving);
     }
 
+    /**
+     * Both hosts measure the same; one has memory arriving that takes it past the threshold.
+     */
     @Test
     public void testArrivingMemoryCountsAgainstTheMemoryThreshold() {
         Host quiet = host("quiet");
         Host filling = host("filling");
-        // both measure the same; one has memory arriving that takes it past the threshold
         HostLoad load = new HostLoad(0.10, 0.70, 10);
         Map<Long, HostLoad> loads = Map.of(quiet.getId(), load, filling.getId(), load);
         Map<Long, Double> inUse = Map.of(quiet.getId(), 0.70, filling.getId(), 0.95);
@@ -209,11 +212,13 @@ public class WeightedHostScorerTest {
         assertEquals(1.0, scorer.unseenFraction(vm(VirtualMachine.State.Starting, measuredAt - 3_600_000L), load), 1e-9);
     }
 
+    /**
+     * The VM became Running after the newest reading, or within a sample interval before it.
+     */
     @Test
     public void testVmNotYetInAnyReadingCountsInFull() {
         long measuredAt = 10_000_000L;
         HostLoad load = new HostLoad(0.1, 0.4, 10, measuredAt);
-        // became Running after the newest reading, and within a sample interval before it
         assertEquals(1.0, scorer.unseenFraction(vm(VirtualMachine.State.Running, measuredAt + 1_000L), load), 1e-9);
         assertEquals(1.0, scorer.unseenFraction(vm(VirtualMachine.State.Running, measuredAt - 30_000L), load), 1e-9);
     }

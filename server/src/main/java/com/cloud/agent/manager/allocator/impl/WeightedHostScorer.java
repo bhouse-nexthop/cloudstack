@@ -380,12 +380,15 @@ public class WeightedHostScorer extends AdapterBase implements Configurable, Hos
         return seconds * 1000L;
     }
 
+    /**
+     * The memory of the VM's offering in MiB, or null if it has none. A custom offering keeps each VM's size in the
+     * VM's details, so only fixed sizes are cached in {@code offeringMemory}.
+     */
     private Integer vmMemoryMb(VMInstanceVO vm, Map<Long, Integer> offeringMemory) {
         Integer cached = offeringMemory.get(vm.getServiceOfferingId());
         if (cached != null) {
             return cached;
         }
-        // a custom offering keeps each VM's size in the VM's details, so only fixed sizes are cached
         ServiceOfferingVO offering = serviceOfferingDao.findByIdIncludingRemoved(vm.getId(), vm.getServiceOfferingId());
         if (offering == null || offering.getRamSize() == null) {
             return null;
@@ -402,7 +405,8 @@ public class WeightedHostScorer extends AdapterBase implements Configurable, Hos
      * A VM still Starting or Migrating in counts in full. Once Running, readings taken after the
      * change carry its memory, and the average absorbs a step change by half every half life, so
      * the missing share halves each half life from there. The newest reading can be up to a sample
-     * interval older than the time it was folded, so that much is not counted as catching up.
+     * interval older than the time it was folded, so that much is not counted as catching up. A half life of 0 means
+     * no smoothing: the newest reading is taken as it is, so nothing is missing.
      */
     protected double unseenFraction(VMInstanceVO vm, HostLoad load) {
         if (vm.getState() != VirtualMachine.State.Running || vm.getUpdateTime() == null || !load.isUsable()) {
@@ -415,7 +419,6 @@ public class WeightedHostScorer extends AdapterBase implements Configurable, Hos
         }
         int halfLife = HostLoadTracker.HostLoadHalfLife.value();
         if (halfLife <= 0) {
-            // no smoothing: the newest reading is taken as it is
             return 0;
         }
         return Math.pow(0.5, caughtUpSeconds / halfLife);
@@ -492,13 +495,14 @@ public class WeightedHostScorer extends AdapterBase implements Configurable, Hos
     }
 
     /**
+     * A host with no usable load figures is ranked on allocation and arriving memory alone, and is placed behind every
+     * measured host by the caller rather than being assumed idle.
+     *
      * @param memoryInUse measured memory plus memory still arriving, as a fraction of real memory;
      *        see {@link #memoryInUse}
      */
     protected double scoreHost(Weights weights, double cpuAllocated, double memoryAllocated, HostLoad load,
             double memoryInUse, long vmCount, long recentStarts) {
-        // a host with no usable load figures is ranked on allocation and arriving memory alone, and
-        // is placed behind every measured host by the caller rather than being assumed idle
         double cpuUsedWeight = load.isUsable() ? weights.cpuUsed : 0;
         double memoryUsedWeight = load.isUsable() ? weights.memoryUsed : 0;
 
