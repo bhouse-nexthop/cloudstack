@@ -1575,9 +1575,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             return result;
         }
         for (String nodeType : CLUSTER_NODES_TYPES_LIST) {
-            // Only worker nodes can be scaled later, so a single control or etcd node has nothing to spread from.
-            long minNodes = WORKER.name().equals(nodeType) ? 1 : 2;
-            if (nodeTypeCount.getOrDefault(nodeType, 0L) < minNodes || CollectionUtils.isNotEmpty(result.get(nodeType))) {
+            if (nodeTypeCount.getOrDefault(nodeType, 0L) < getMinNodesForDefaultAntiAffinityGroup(nodeType)
+                    || CollectionUtils.isNotEmpty(result.get(nodeType))) {
                 continue;
             }
             AffinityGroupVO group = affinityGroupDao.persist(new AffinityGroupVO(getDefaultAntiAffinityGroupName(kubernetesCluster, nodeType),
@@ -1587,6 +1586,14 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             result.put(nodeType, List.of(group.getId()));
         }
         return result;
+    }
+
+    /**
+     * The node count from which a node type gets a default anti-affinity group: one for workers, two for the other
+     * types. Only worker nodes can be scaled later, so a single control or etcd node has nothing to spread from.
+     */
+    private long getMinNodesForDefaultAntiAffinityGroup(String nodeType) {
+        return WORKER.name().equals(nodeType) ? 1 : 2;
     }
 
     private boolean isVmLive(long vmId) {
