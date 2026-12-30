@@ -3040,7 +3040,8 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
     }
 
     /**
-     * Reports the clusters whose VM map does not match their VMs or their Kubernetes nodes. Changes nothing.
+     * Reports the clusters whose VM map does not match their VMs or their Kubernetes nodes. Changes nothing. The check
+     * runs on its own thread, as it needs SSH to each cluster.
      */
     protected void checkKubernetesClusterVmMaps() {
         try {
@@ -3167,7 +3168,6 @@ public class KubernetesClusterManagerImpl extends ManagerBase implements Kuberne
             } catch (Exception e) {
                 logger.warn("Caught exception while running Kubernetes cluster state scanner", e);
             }
-            // starts the check on its own thread, as it needs SSH to each cluster
             checkKubernetesClusterVmMaps();
             firstRun = false;
         }

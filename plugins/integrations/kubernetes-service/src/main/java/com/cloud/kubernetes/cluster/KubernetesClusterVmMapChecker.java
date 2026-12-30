@@ -136,7 +136,10 @@ public class KubernetesClusterVmMapChecker {
         }
     }
 
-    // from the manager, as the plugin's own beans cannot be injected here, as in the action workers
+    /**
+     * This and the next two DAOs come from the manager, as the plugin's own beans cannot be injected here, as in the
+     * action workers.
+     */
     protected KubernetesClusterDao kubernetesClusterDao;
     protected KubernetesClusterDetailsDao kubernetesClusterDetailsDao;
     protected KubernetesClusterVmMapDao kubernetesClusterVmMapDao;
@@ -163,12 +166,13 @@ public class KubernetesClusterVmMapChecker {
      * Starts a check of the clusters if it is enabled, the last one was long enough ago and it is not still running.
      * Called on each run of the cluster status scanner, which runs far more often than the check needs to. The check
      * needs SSH to each cluster, so it runs on its own thread, not holding up the scanner and its lock.
+     *
+     * The interval is measured on the monotonic clock, so that a step of the clock does not hold up the checks.
      */
     public void checkClustersIfDue() {
         if (!isCheckEnabled()) {
             return;
         }
-        // monotonic, so that a step of the clock does not hold up the checks
         long nanoTime = System.nanoTime();
         if ((lastCheckNanoTime != null && nanoTime - lastCheckNanoTime < TimeUnit.MILLISECONDS.toNanos(CHECK_INTERVAL_MS)) ||
                 !checkRunning.compareAndSet(false, true)) {
@@ -178,9 +182,11 @@ public class KubernetesClusterVmMapChecker {
         long now = System.currentTimeMillis();
         try {
             runInBackground(new ManagedContextRunnable() {
+                /**
+                 * Clears the running flag here, as the managed context may fail before runInContext is called.
+                 */
                 @Override
                 public void run() {
-                    // here, as the managed context may fail before runInContext is called
                     try {
                         super.run();
                     } finally {
@@ -234,8 +240,10 @@ public class KubernetesClusterVmMapChecker {
                 Boolean.TRUE.equals(KubernetesClusterVmMapCheckEnabled.value());
     }
 
+    /**
+     * The clusters are collected by ID, as a cluster can move from one state to the other between the two listings.
+     */
     protected void checkClusters(Date now) {
-        // by ID, as a cluster can move from one state to the other between the two listings
         Map<Long, KubernetesClusterVO> clusters = new LinkedHashMap<>();
         for (KubernetesCluster.State state : CHECKED_STATES) {
             kubernetesClusterDao.findManagedKubernetesClustersInState(state).forEach(cluster -> clusters.putIfAbsent(cluster.getId(), cluster));
@@ -259,8 +267,13 @@ public class KubernetesClusterVmMapChecker {
         return ComponentContext.inject(new KubernetesClusterVmMapCheckWorker(cluster, clusterManager));
     }
 
+    /**
+     * Checks the VM map of a cluster against its VMs and its Kubernetes nodes, and reports the mismatches. The cluster
+     * is read again, as one listed a while ago may since have been taken by an operation, during which its map
+     * changes. Nothing is reported if the cluster changed while it was checked, as an operation that ran meanwhile
+     * may have changed what was found.
+     */
     protected void checkCluster(long clusterId, Date now) {
-        // a cluster listed a while ago may since have been taken by an operation, during which its map changes
         KubernetesClusterVO cluster = kubernetesClusterDao.findById(clusterId);
         if (!isCheckable(cluster)) {
             return;
@@ -268,58 +281,13 @@ public class KubernetesClusterVmMapChecker {
         KubernetesClusterVmMapCheckWorker worker = createWorker(cluster);
 
         List<Drift> vmDrift = new ArrayList<>();
-        // the VMs of the cluster that are there, mapped or not, by lower case host name
         Map<String, VMInstanceVO> clusterVmsByHostName = new HashMap<>();
         List<KubernetesClusterVmMapVO> vmMaps = kubernetesClusterVmMapDao.listByClusterId(clusterId);
-        Set<Long> mappedVmIds = new HashSet<>();
-        Map<KubernetesClusterVmMapVO, VMInstanceVO> liveMappedVms = new LinkedHashMap<>();
-        for (KubernetesClusterVmMapVO vmMap : vmMaps) {
-            mappedVmIds.add(vmMap.getVmId());
-            VMInstanceVO vm = vmInstanceDao.findByIdIncludingRemoved(vmMap.getVmId());
-            Drift drift = getMappedVmDrift(cluster, vmMap, vm);
-            if (drift != null) {
-                vmDrift.add(drift);
-                // its Kubernetes node, if still there, is already accounted for by this report
-                if (vm != null) {
-                    addByHostName(clusterVmsByHostName, vm);
-                }
-                continue;
-            }
-            liveMappedVms.put(vmMap, vm);
-            addByHostName(clusterVmsByHostName, vm);
-        }
+        Set<Long> mappedVmIds = vmMaps.stream().map(KubernetesClusterVmMapVO::getVmId).collect(Collectors.toSet());
+        Map<KubernetesClusterVmMapVO, VMInstanceVO> liveMappedVms = checkMappedVms(cluster, vmMaps, vmDrift, clusterVmsByHostName);
+        checkUnmappedVms(cluster, worker.getClusterVmHostNamePattern(), mappedVmIds, vmDrift, clusterVmsByHostName, now);
+        List<Drift> nodeDrift = checkNodes(cluster, worker, liveMappedVms, clusterVmsByHostName, now);
 
-        Pattern hostNamePattern = worker.getClusterVmHostNamePattern();
-        for (VMInstanceVO vm : vmInstanceDao.listByAccountId(cluster.getAccountId())) {
-            if (mappedVmIds.contains(vm.getId()) || !VirtualMachine.Type.User.equals(vm.getType()) || vm.getRemoved() != null ||
-                    GONE_VM_STATES.contains(vm.getState()) || StringUtils.isEmpty(vm.getHostName()) ||
-                    !hostNamePattern.matcher(vm.getHostName()).matches()) {
-                continue;
-            }
-            // a VM of another cluster of the same owner whose name happens to match
-            if (kubernetesClusterVmMapDao.getClusterMapFromVmId(vm.getId()) != null) {
-                continue;
-            }
-            addByHostName(clusterVmsByHostName, vm);
-            // or one just created by an operation, on this cluster or another with the same name, that has not
-            // mapped it yet
-            if (isWithinGracePeriod(vm.getCreated(), now)) {
-                continue;
-            }
-            vmDrift.add(new Drift(DriftType.UNMAPPED_VM, String.valueOf(vm.getId()),
-                    String.format("VM %s (%s, %s) is named as a node of Kubernetes cluster %s but is not one of its VMs in CloudStack",
-                            vm.getHostName(), vm.getUuid(), vm.getState(), cluster.getName())));
-        }
-
-        List<Drift> nodeDrift = null;
-        List<String> nodeNames = worker.listKubernetesNodeNames();
-        if (nodeNames == null) {
-            logger.debug("Could not list the Kubernetes nodes of cluster {}, comparing its VM map with the VMs in CloudStack only", cluster);
-        } else {
-            nodeDrift = getNodeDrift(cluster, nodeNames, liveMappedVms, clusterVmsByHostName, getReportedKeys(clusterId, REPORTED_NODE_DRIFT_DETAIL), now);
-        }
-
-        // nor report what an operation that ran meanwhile may have changed
         if (!isCheckable(kubernetesClusterDao.findById(clusterId)) || !mappedVmIds.equals(getMappedVmIds(clusterId))) {
             logger.debug("Kubernetes cluster {} changed during its VM map check, not reporting it", cluster);
             return;
@@ -328,6 +296,74 @@ public class KubernetesClusterVmMapChecker {
         if (nodeDrift != null) {
             reportDrift(cluster, REPORTED_NODE_DRIFT_DETAIL, nodeDrift);
         }
+    }
+
+    /**
+     * Adds the mismatches of the mapped VMs to {@code vmDrift}, and the mapped VMs that are there, by lower case host
+     * name, to {@code clusterVmsByHostName}. A mapped VM with a mismatch is added too, as its Kubernetes node, if
+     * still there, is already accounted for by this report.
+     *
+     * @return the mapped VMs without a mismatch
+     */
+    private Map<KubernetesClusterVmMapVO, VMInstanceVO> checkMappedVms(KubernetesCluster cluster, List<KubernetesClusterVmMapVO> vmMaps,
+            List<Drift> vmDrift, Map<String, VMInstanceVO> clusterVmsByHostName) {
+        Map<KubernetesClusterVmMapVO, VMInstanceVO> liveMappedVms = new LinkedHashMap<>();
+        for (KubernetesClusterVmMapVO vmMap : vmMaps) {
+            VMInstanceVO vm = vmInstanceDao.findByIdIncludingRemoved(vmMap.getVmId());
+            Drift drift = getMappedVmDrift(cluster, vmMap, vm);
+            if (drift != null) {
+                vmDrift.add(drift);
+                if (vm != null) {
+                    addByHostName(clusterVmsByHostName, vm);
+                }
+                continue;
+            }
+            liveMappedVms.put(vmMap, vm);
+            addByHostName(clusterVmsByHostName, vm);
+        }
+        return liveMappedVms;
+    }
+
+    /**
+     * Adds the owner's VMs that are named as nodes of the cluster but are not in its map to
+     * {@code clusterVmsByHostName}, and their mismatches to {@code vmDrift}. A VM of another cluster of the same owner
+     * whose name happens to match is skipped. A VM just created by an operation, on this cluster or another with the
+     * same name, that has not mapped it yet is added by name but not reported.
+     */
+    private void checkUnmappedVms(KubernetesCluster cluster, Pattern hostNamePattern, Set<Long> mappedVmIds, List<Drift> vmDrift,
+            Map<String, VMInstanceVO> clusterVmsByHostName, Date now) {
+        for (VMInstanceVO vm : vmInstanceDao.listByAccountId(cluster.getAccountId())) {
+            if (mappedVmIds.contains(vm.getId()) || !VirtualMachine.Type.User.equals(vm.getType()) || vm.getRemoved() != null ||
+                    GONE_VM_STATES.contains(vm.getState()) || StringUtils.isEmpty(vm.getHostName()) ||
+                    !hostNamePattern.matcher(vm.getHostName()).matches()) {
+                continue;
+            }
+            if (kubernetesClusterVmMapDao.getClusterMapFromVmId(vm.getId()) != null) {
+                continue;
+            }
+            addByHostName(clusterVmsByHostName, vm);
+            if (isWithinGracePeriod(vm.getCreated(), now)) {
+                continue;
+            }
+            vmDrift.add(new Drift(DriftType.UNMAPPED_VM, String.valueOf(vm.getId()),
+                    String.format("VM %s (%s, %s) is named as a node of Kubernetes cluster %s but is not one of its VMs in CloudStack",
+                            vm.getHostName(), vm.getUuid(), vm.getState(), cluster.getName())));
+        }
+    }
+
+    /**
+     * @return the mismatches between the cluster's Kubernetes nodes and its VMs, or null if the nodes could not be
+     *         listed
+     */
+    private List<Drift> checkNodes(KubernetesCluster cluster, KubernetesClusterVmMapCheckWorker worker,
+            Map<KubernetesClusterVmMapVO, VMInstanceVO> liveMappedVms, Map<String, VMInstanceVO> clusterVmsByHostName, Date now) {
+        List<String> nodeNames = worker.listKubernetesNodeNames();
+        if (nodeNames == null) {
+            logger.debug("Could not list the Kubernetes nodes of cluster {}, comparing its VM map with the VMs in CloudStack only", cluster);
+            return null;
+        }
+        return getNodeDrift(cluster, nodeNames, liveMappedVms, clusterVmsByHostName,
+                getReportedKeys(cluster.getId(), REPORTED_NODE_DRIFT_DETAIL), now);
     }
 
     private Set<String> getReportedKeys(long clusterId, String reportedDetail) {
@@ -363,11 +399,15 @@ public class KubernetesClusterVmMapChecker {
                 String.format("VM %s is one of the VMs of Kubernetes cluster %s in CloudStack, but %s", vmName, cluster.getName(), problem));
     }
 
+    /**
+     * A node may be registered under the fully qualified name of its VM. Etcd nodes run etcd only and are not
+     * Kubernetes nodes. A node VM that was just created or started may still be joining, unless it was already
+     * reported, as a restart or a migration does not make it one.
+     */
     protected List<Drift> getNodeDrift(KubernetesCluster cluster, List<String> nodeNames, Map<KubernetesClusterVmMapVO, VMInstanceVO> liveMappedVms,
             Map<String, VMInstanceVO> clusterVmsByHostName, Set<String> reportedKeys, Date now) {
         List<Drift> drift = new ArrayList<>();
         Set<String> nodes = new HashSet<>(nodeNames);
-        // a node may be registered under the fully qualified name of its VM
         Set<String> shortNodeNames = nodes.stream().map(n -> StringUtils.substringBefore(n, ".")).collect(Collectors.toSet());
         for (String nodeName : new TreeSet<>(nodes)) {
             if (!clusterVmsByHostName.containsKey(nodeName) && !clusterVmsByHostName.containsKey(StringUtils.substringBefore(nodeName, "."))) {
@@ -379,7 +419,6 @@ public class KubernetesClusterVmMapChecker {
         for (Map.Entry<KubernetesClusterVmMapVO, VMInstanceVO> entry : liveMappedVms.entrySet()) {
             KubernetesClusterVmMapVO vmMap = entry.getKey();
             VMInstanceVO vm = entry.getValue();
-            // etcd nodes run etcd only and are not Kubernetes nodes
             if (vmMap.isEtcdNode() || !VirtualMachine.State.Running.equals(vm.getState()) || StringUtils.isEmpty(vm.getHostName()) ||
                     nodes.contains(vm.getHostName().toLowerCase(Locale.ROOT)) || shortNodeNames.contains(vm.getHostName().toLowerCase(Locale.ROOT))) {
                 continue;
@@ -387,8 +426,6 @@ public class KubernetesClusterVmMapChecker {
             Drift notANode = new Drift(DriftType.VM_NOT_A_NODE, String.valueOf(vm.getId()),
                     String.format("VM %s (%s) of Kubernetes cluster %s is running but is not a Kubernetes node of the cluster",
                             vm.getHostName(), vm.getUuid(), cluster.getName()));
-            // a node VM that was just created or started may still be joining, unless it was already reported, as
-            // a restart or a migration does not make it one
             if (isWithinNodeJoinGracePeriod(vm, now) && !reportedKeys.contains(notANode.getKey())) {
                 continue;
             }
@@ -408,6 +445,9 @@ public class KubernetesClusterVmMapChecker {
     /**
      * Raises an event and an alert for each mismatch not reported yet, and records the mismatches reported. A
      * mismatch that went away is reported again if it comes back.
+     *
+     * The mismatches are recorded first, so that a failure to record does not report the same mismatches on every
+     * check. Each one is reported once, as the map may hold the same VM twice.
      */
     protected void reportDrift(KubernetesCluster cluster, String reportedDetail, List<Drift> drift) {
         KubernetesClusterDetailsVO detail = kubernetesClusterDetailsDao.findDetail(cluster.getId(), reportedDetail);
@@ -425,10 +465,8 @@ public class KubernetesClusterVmMapChecker {
             recordEvent(cluster, EventVO.LEVEL_INFO, message);
             return;
         }
-        // recorded first, so that a failure to record does not report the same mismatches on every check
         kubernetesClusterDetailsDao.addDetail(cluster.getId(), reportedDetail, toReport, false);
         Set<String> reportedKeys = parseKeys(reported);
-        // distinct, as the map may hold the same VM twice
         Set<String> seen = new HashSet<>(reportedKeys);
         List<Drift> newDrift = drift.stream().filter(item -> seen.add(item.getKey())).collect(Collectors.toList());
         for (int i = 0; i < newDrift.size(); i++) {

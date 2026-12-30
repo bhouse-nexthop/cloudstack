@@ -243,12 +243,15 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertEquals(1, events.size());
     }
 
+    /**
+     * Not reported: names that do not match, VMs on their way out and VMs of another cluster. The node of the VM of the
+     * other cluster has no VM in this one, so it is reported as a node without a VM.
+     */
     @Test
     public void unmappedVmNamedAsANodeOfTheClusterIsReported() {
         addHealthyCluster();
         addVm(13L, "k8s-node-4d", VirtualMachine.State.Running, false, false);
         nodeNames.add("k8s-node-4d");
-        // not reported: names that do not match, VMs on their way out and VMs of another cluster
         addVm(14L, "k8s-node-other", VirtualMachine.State.Running, false, false);
         addVm(15L, "k8s-node-5e", VirtualMachine.State.Destroyed, false, false);
         addVm(16L, "k8s-node-6f", VirtualMachine.State.Error, false, false);
@@ -259,17 +262,18 @@ public class KubernetesClusterVmMapCheckerTest {
         Mockito.when(router.getType()).thenReturn(VirtualMachine.Type.DomainRouter);
         check();
         Assert.assertEquals(Set.of("UNMAPPED_VM:13"), reportedKeys(KubernetesClusterVmMapChecker.REPORTED_VM_DRIFT_DETAIL));
-        // the node of the VM of the other cluster has no VM in this one
         Assert.assertEquals(Set.of("NODE_WITHOUT_VM:k8s-node-7a"), reportedKeys(KubernetesClusterVmMapChecker.REPORTED_NODE_DRIFT_DETAIL));
         Assert.assertEquals(2, alerts.size());
     }
 
+    /**
+     * Nor is its node, if it already joined.
+     */
     @Test
     public void unmappedVmJustCreatedIsNotReported() {
         addHealthyCluster();
         VMInstanceVO vm = addVm(13L, "k8s-node-4d", VirtualMachine.State.Running, false, false);
         Mockito.when(vm.getCreated()).thenReturn(new Date(now.getTime() - TimeUnit.MINUTES.toMillis(1)));
-        // nor is its node, if it already joined
         nodeNames.add("k8s-node-4d");
         check();
         Assert.assertTrue(alerts.isEmpty());
@@ -333,12 +337,14 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertTrue(events.isEmpty());
     }
 
+    /**
+     * The map changes while kubectl runs, as in a scale down that started and finished meanwhile.
+     */
     @Test
     public void clusterWhoseMapChangedDuringTheCheckIsNotReported() {
         addHealthyCluster();
         nodeNames = null;
         Mockito.when(worker.listKubernetesNodeNames()).thenAnswer(i -> {
-            // e.g. a scale down that started and finished while kubectl ran
             vmMaps.removeIf(m -> m.getVmId() == 12L);
             return null;
         });
@@ -376,13 +382,16 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertTrue(details.isEmpty());
     }
 
+    /**
+     * A VM that was migrated or restarted after it was reported is still not a node: it is neither cleared nor reported
+     * again.
+     */
     @Test
     public void reportedVmThatIsNotANodeStaysReportedThroughTheGracePeriod() {
         addHealthyCluster();
         nodeNames.remove("k8s-node-3c");
         check();
         Assert.assertEquals(1, alerts.size());
-        // e.g. migrated or restarted: still not a node, and neither cleared nor reported again
         Mockito.when(vms.get(12L).getUpdateTime()).thenReturn(new Date(now.getTime() - TimeUnit.MINUTES.toMillis(1)));
         check();
         Assert.assertTrue(alerts.isEmpty());
@@ -430,6 +439,10 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertTrue(events.isEmpty());
     }
 
+    /**
+     * One of the mismatches going away changes what is recorded but raises no alert, and it is reported again if it
+     * comes back.
+     */
     @Test
     public void onlyNewDriftIsReportedWhenTheDriftChanges() {
         addHealthyCluster();
@@ -442,12 +455,10 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertTrue(alerts.get(0).contains("VM with ID 98"));
         Assert.assertEquals(Set.of("MAPPED_VM:98", "MAPPED_VM:99"),
                 reportedKeys(KubernetesClusterVmMapChecker.REPORTED_VM_DRIFT_DETAIL));
-        // one of them going away changes what is recorded but raises no alert
         vmMaps.removeIf(m -> m.getVmId() == 98L);
         check();
         Assert.assertTrue(alerts.isEmpty());
         Assert.assertEquals(Set.of("MAPPED_VM:99"), reportedKeys(KubernetesClusterVmMapChecker.REPORTED_VM_DRIFT_DETAIL));
-        // and is reported again if it comes back
         addVmMap(CLUSTER_ID, 98L, false);
         check();
         Assert.assertEquals(1, alerts.size());
@@ -473,13 +484,16 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertEquals(1, alerts.size());
     }
 
+    /**
+     * When SSH fails, the VMs are still compared, and what was found on the nodes is neither cleared nor reported
+     * again, nor once SSH works again.
+     */
     @Test
     public void onlyTheVmComparisonRunsWhenTheNodesCannotBeListed() {
         addHealthyCluster();
         nodeNames.add("k8s-node-0ld");
         check();
         Assert.assertEquals(1, alerts.size());
-        // SSH fails: the VMs are still compared, and what was found on the nodes is neither cleared nor reported again
         nodeNames = null;
         addVmMap(CLUSTER_ID, 99L, false);
         check();
@@ -487,7 +501,6 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertTrue(alerts.get(0).contains("VM with ID 99"));
         Assert.assertEquals(1, events.size());
         Assert.assertEquals(Set.of("NODE_WITHOUT_VM:k8s-node-0ld"), reportedKeys(KubernetesClusterVmMapChecker.REPORTED_NODE_DRIFT_DETAIL));
-        // and is not reported again once SSH works again
         nodeNames = new ArrayList<>(Arrays.asList("k8s-control-1a", "k8s-node-2b", "k8s-node-3c", "k8s-node-0ld"));
         check();
         Assert.assertTrue(alerts.isEmpty());
@@ -543,6 +556,10 @@ public class KubernetesClusterVmMapCheckerTest {
         Assert.assertTrue(details.isEmpty());
     }
 
+    /**
+     * The Running cluster moves to Alert between the two listings and is checked once. A failure on one cluster does
+     * not stop the others being checked.
+     */
     @Test
     public void checkClustersChecksRunningAndAlertClustersOnly() {
         KubernetesClusterVO running = Mockito.mock(KubernetesClusterVO.class);
@@ -551,9 +568,7 @@ public class KubernetesClusterVmMapCheckerTest {
         Mockito.when(alert.getId()).thenReturn(6L);
         Mockito.when(kubernetesClusterDao.findManagedKubernetesClustersInState(ArgumentMatchers.any())).thenReturn(Collections.emptyList());
         Mockito.when(kubernetesClusterDao.findManagedKubernetesClustersInState(KubernetesCluster.State.Running)).thenReturn(List.of(running));
-        // the running cluster moved to Alert between the two listings: checked once
         Mockito.when(kubernetesClusterDao.findManagedKubernetesClustersInState(KubernetesCluster.State.Alert)).thenReturn(List.of(running, alert));
-        // a failure on one cluster does not stop the others being checked
         Mockito.doThrow(new RuntimeException("test")).when(checker).checkCluster(ArgumentMatchers.eq(5L), ArgumentMatchers.any());
         Mockito.doNothing().when(checker).checkCluster(ArgumentMatchers.eq(6L), ArgumentMatchers.any());
         checker.checkClusters(now);
