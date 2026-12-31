@@ -353,12 +353,16 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
     /**
      * Applies the add-ons and waits for their pods; returns why it failed, or null.
      * Runs before the new version is recorded, so that upgrading to the same version again applies them again.
+     * No attempt starts once the upgrade has timed out; an attempt already running is not cut short.
      */
     protected String applyAddons() {
         for (Pair<String, String> addon : getAddonApplyCommands()) {
             boolean applied = false;
             String output = null;
             for (int retry = KubernetesClusterService.KubernetesClusterUpgradeRetries.value(); retry >= 0; retry--) {
+                if (System.currentTimeMillis() >= upgradeTimeoutTime) {
+                    return addonTimedOutError(addon.first(), output);
+                }
                 try {
                     Pair<Boolean, String> result = SshHelper.sshExecute(publicIpAddress, sshPort, getControlNodeLoginUser(), sshKeyFile, null,
                             addon.second(), 10000, 10000, ADDON_APPLY_TIMEOUT_MS);
@@ -371,8 +375,11 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
                     logger.info("Finished the {} apply of Kubernetes version {} on Kubernetes cluster {}: {}", addon.first(), upgradeVersion.getSemanticVersion(), kubernetesCluster, output);
                     break;
                 }
-                if (retry == 0 || System.currentTimeMillis() >= upgradeTimeoutTime) {
+                if (retry == 0) {
                     break;
+                }
+                if (System.currentTimeMillis() >= upgradeTimeoutTime) {
+                    return addonTimedOutError(addon.first(), output);
                 }
                 logger.warn("Unable to apply the {} to Kubernetes cluster {}, retries left: {}: {}", addon.first(), kubernetesCluster, retry, output);
                 try {
@@ -387,6 +394,10 @@ public class KubernetesClusterUpgradeWorker extends KubernetesClusterActionWorke
             }
         }
         return null;
+    }
+
+    private String addonTimedOutError(String addon, String output) {
+        return String.format("upgrade action timed out before the %s was applied%s", addon, output == null ? "" : ": " + output);
     }
 
     protected void filterOutManualUpgradeNodesFromClusterUpgrade() {

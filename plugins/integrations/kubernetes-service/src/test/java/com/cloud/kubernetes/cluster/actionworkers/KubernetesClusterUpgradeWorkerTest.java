@@ -531,13 +531,36 @@ public class KubernetesClusterUpgradeWorkerTest {
         }
     }
 
+    private MockedStatic<SshHelper> mockSshTimingOutTheUpgrade(Pair<Boolean, String> result) {
+        MockedStatic<SshHelper> ssh = Mockito.mockStatic(SshHelper.class);
+        ssh.when(() -> SshHelper.sshExecute(Mockito.any(), Mockito.anyInt(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyString(),
+                Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt())).thenAnswer(invocation -> {
+                    worker.upgradeTimeoutTime = 0;
+                    return result;
+                });
+        return ssh;
+    }
+
     @Test
     public void applyAddonsStopsRetryingOnceTheUpgradeTimedOut() {
         mockAddons(true, false);
-        worker.upgradeTimeoutTime = 0;
-        try (MockedStatic<SshHelper> ssh = mockSsh(new Pair<>(false, "error"))) {
-            Assert.assertNotNull(worker.applyAddons());
+        try (MockedStatic<SshHelper> ssh = mockSshTimingOutTheUpgrade(new Pair<>(false, "rollout failed"))) {
+            String error = worker.applyAddons();
+            Assert.assertNotNull(error);
+            Assert.assertTrue(error, error.contains("timed out") && error.contains("provider") && error.contains("rollout failed"));
             verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, 1);
+        }
+    }
+
+    @Test
+    public void applyAddonsStartsNoAddonOnceTheUpgradeTimedOut() {
+        mockAddons(true, true);
+        try (MockedStatic<SshHelper> ssh = mockSshTimingOutTheUpgrade(new Pair<>(true, ""))) {
+            String error = worker.applyAddons();
+            Assert.assertNotNull(error);
+            Assert.assertTrue(error, error.contains("timed out") && error.contains("CSI driver"));
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_PROVIDER_COMMAND, 1);
+            verifyApplied(ssh, KubernetesClusterUpgradeWorker.APPLY_CSI_DRIVER_COMMAND, 0);
         }
     }
 
