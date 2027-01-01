@@ -2026,11 +2026,16 @@ public class KubernetesClusterActionWorker {
     }
 
     public String getKubernetesNodeConfig(final String joinIp, final boolean ejectIso, final boolean mountCksIsoOnVR) throws IOException {
+        return setNodeJoinValues(getKubernetesNodeConfigWithoutJoinValues(ejectIso, mountCksIsoOnVR), joinIp, joinToken, joinCaCertHash);
+    }
+
+    /**
+     * The worker node cloud-config with everything but the values a node joins with, which are only known once the
+     * join token exists; {@link #setNodeJoinValues} fills those in.
+     */
+    protected String getKubernetesNodeConfigWithoutJoinValues(final boolean ejectIso, final boolean mountCksIsoOnVR) throws IOException {
         String k8sNodeConfig = readK8sConfigFile("/conf/k8s-node.yml");
         final String sshPubKey = "{{ k8s.ssh.pub.key }}";
-        final String joinIpKey = "{{ k8s_control_node.join_ip }}";
-        final String clusterTokenKey = "{{ k8s_control_node.cluster.token }}";
-        final String caCertHashKey = "{{ k8s_control_node.cluster.ca_cert_hash }}";
         final String ejectIsoKey = "{{ k8s.eject.iso }}";
         final String routerIpKey = "{{ k8s.vr.iso.mounted.ip }}";
         final String installWaitTime = "{{ k8s.install.wait.time }}";
@@ -2055,9 +2060,6 @@ public class KubernetesClusterActionWorker {
             }
         }
         k8sNodeConfig = k8sNodeConfig.replace(sshPubKey, pubKey);
-        k8sNodeConfig = k8sNodeConfig.replace(joinIpKey, joinIp);
-        k8sNodeConfig = k8sNodeConfig.replace(clusterTokenKey, joinToken);
-        k8sNodeConfig = k8sNodeConfig.replace(caCertHashKey, joinCaCertHash);
         k8sNodeConfig = k8sNodeConfig.replace(ejectIsoKey, String.valueOf(ejectIso));
         k8sNodeConfig = k8sNodeConfig.replace(routerIpKey, routerIp);
         k8sNodeConfig = k8sNodeConfig.replace(installWaitTime, String.valueOf(waitTime));
@@ -2069,6 +2071,12 @@ public class KubernetesClusterActionWorker {
         k8sNodeConfig = updateKubeConfigWithRegistryDetails(k8sNodeConfig);
 
         return k8sNodeConfig;
+    }
+
+    protected static String setNodeJoinValues(final String k8sNodeConfig, final String joinIp, final String token, final String caCertHash) {
+        return k8sNodeConfig.replace("{{ k8s_control_node.join_ip }}", joinIp)
+                .replace("{{ k8s_control_node.cluster.token }}", token)
+                .replace("{{ k8s_control_node.cluster.ca_cert_hash }}", caCertHash);
     }
 
     /**
