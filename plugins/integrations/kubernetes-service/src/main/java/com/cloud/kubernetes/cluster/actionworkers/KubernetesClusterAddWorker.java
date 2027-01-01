@@ -50,6 +50,7 @@ import org.apache.cloudstack.api.ApiCommandResourceType;
 import org.apache.cloudstack.api.BaseCmd;
 import org.apache.cloudstack.api.command.user.vm.RebootVMCmd;
 import org.apache.cloudstack.context.CallContext;
+import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Level;
@@ -77,6 +78,12 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
 
     private static final int EVENT_DESCRIPTION_MAX_LENGTH = 1024;
 
+    /** A join token of the length of a kubeadm bootstrap token, [a-z0-9]{6}.[a-z0-9]{16}. */
+    static final String JOIN_TOKEN_PLACEHOLDER = "abcdef.0123456789abcdef";
+
+    /** A CA certificate hash of the length of the one kubeadm prints, sha256: and 64 hex digits. */
+    static final String JOIN_CA_CERT_HASH_PLACEHOLDER = "sha256:" + "0".repeat(64);
+
     public KubernetesClusterAddWorker(KubernetesCluster kubernetesCluster, KubernetesClusterManagerImpl clusterManager) {
         super(kubernetesCluster, clusterManager);
     }
@@ -84,8 +91,12 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
     /**
      * Adds the nodes to the cluster. The cluster is taken before the ISO is attached, so that an add which is refused
      * leaves nothing behind. A failure before that must not end the operation that holds the cluster; after it, the
-     * cluster is only moved while this operation still holds it, see {@link #stateTransitTo}. The node user data is
-     * rendered once the join token exists, as the token is part of it.
+     * cluster is only moved while this operation still holds it, see {@link #stateTransitTo}.
+     * <p>
+     * The node user data holds the join token, which only exists once the cluster is taken. Its size is checked before
+     * that, on the same config with placeholders of the same length as the token and the CA certificate hash, and the
+     * control node's IP; see {@link #getNodeConfig}. The real user data is exactly as long when the node joins on that
+     * IP. When it joins on another, the length differs by that of the IPs, and the real user data is checked again.
      */
     public boolean addNodesToCluster(List<Long> nodeIds, boolean mountCksIsoOnVr, boolean manualUpgrade) throws CloudRuntimeException {
         try {
@@ -103,13 +114,15 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
             } catch (ManagementServerException e) {
                 throw new CloudRuntimeException(String.format("Failed to retrieve public IP for the network: %s ", network.getName()));
             }
+            String nodeConfig = getNodeConfig(mountCksIsoOnVr);
+            getNodeUserData(nodeConfig, StringUtils.defaultString(getControlVmPrivateIp()), JOIN_TOKEN_PLACEHOLDER, JOIN_CA_CERT_HASH_PLACEHOLDER);
             transitToOperationState(KubernetesCluster.Event.AddNodeRequested);
-            createJoinToken(KubernetesClusterService.KubernetesClusterAddNodeTimeout.value());
-            String base64UserData = getNodeUserData(getNodeJoinIp(), mountCksIsoOnVr);
             if (Objects.isNull(getFreeNodeSshPort(network, publicIp))) {
                 throw new CloudRuntimeException(String.format("No free port left on public IP %s for SSH to new nodes of Kubernetes cluster %s",
                         publicIp.getAddress().addr(), kubernetesCluster.getName()));
             }
+            createJoinToken(KubernetesClusterService.KubernetesClusterAddNodeTimeout.value());
+            String base64UserData = getNodeUserData(nodeConfig, getNodeJoinIp(), joinToken, joinCaCertHash);
             attachCksIsoForNodesAdditionToCluster(nodeIds, kubernetesCluster.getId(), mountCksIsoOnVr);
             Ternary<Integer, Long, Long> nodesAddedAndMemory = importNodeToCluster(nodeIds, network, publicIp, base64UserData);
             int nodesAdded = nodesAddedAndMemory.first();
@@ -304,17 +317,28 @@ public class KubernetesClusterAddWorker extends KubernetesClusterActionWorker {
         }
     }
 
-    private String getNodeUserData(String controlNodeGuestIp, boolean mountCksIsoOnVr) {
+    /**
+     * The worker node cloud-config, its write_files content compressed, with the join values still to be filled in.
+     * Compressing before they are filled in leaves the blocks that hold them as they are (see
+     * {@link #compressWriteFilesContent}), so the user data is as long for any values of the same length. Once
+     * compressed, those blocks would not be: their compressed size depends on the characters of the token.
+     */
+    protected String getNodeConfig(boolean mountCksIsoOnVr) {
         String k8sNodeConfig = null;
         try {
-            k8sNodeConfig = getKubernetesNodeConfig(controlNodeGuestIp, Hypervisor.HypervisorType.VMware.equals(clusterTemplate.getHypervisorType()), mountCksIsoOnVr);
+            k8sNodeConfig = getKubernetesNodeConfigWithoutJoinValues(Hypervisor.HypervisorType.VMware.equals(clusterTemplate.getHypervisorType()), mountCksIsoOnVr);
         } catch (IOException e) {
             logAndThrow(Level.ERROR, "Failed to read Kubernetes node configuration file", e);
         }
         if (Objects.isNull(k8sNodeConfig)) {
             logAndThrow(Level.ERROR, "Error generating worker node configuration");
         }
-        String base64UserData = encodeNodeUserData(k8sNodeConfig);
+        return compressWriteFilesContent(k8sNodeConfig);
+    }
+
+    protected String getNodeUserData(String nodeConfig, String joinIp, String token, String caCertHash) {
+        String cloudConfig = setNodeJoinValues(nodeConfig, joinIp, token, caCertHash);
+        String base64UserData = Base64.encodeBase64String(cloudConfig.getBytes(com.cloud.utils.StringUtils.getPreferredCharset()));
         validateNodeUserDataLength(base64UserData, WORKER);
         return base64UserData;
     }
