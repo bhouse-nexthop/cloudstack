@@ -1479,9 +1479,9 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
                         String.format("Volume resize operation failed for volume ID: %s as migration failed to storage pool %s accommodating new size", volume.getUuid(), destPool));
             }
 
-            UserVmVO userVm = _userVmDao.findById(volume.getInstanceId());
+            VMInstanceVO vm = _vmInstanceDao.findById(volume.getInstanceId());
 
-            if (userVm != null) {
+            if (vm != null) {
                 // serialize VM operation
                 AsyncJobExecutionContext jobContext = AsyncJobExecutionContext.getCurrentExecutionContext();
 
@@ -1490,7 +1490,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
 
                     VmWorkJobVO placeHolder = null;
 
-                    placeHolder = createPlaceHolderWork(userVm.getId());
+                    placeHolder = createPlaceHolderWork(vm.getId());
 
                     try {
                         return orchestrateResizeVolume(volume.getId(), currentSize, newSize, newMinIops, newMaxIops, newHypervisorSnapshotReserve,
@@ -1499,7 +1499,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
                         _workJobDao.expunge(placeHolder.getId());
                     }
                 } else {
-                    Outcome<Volume> outcome = resizeVolumeThroughJobQueue(userVm.getId(), volume.getId(), currentSize, newSize, newMinIops, newMaxIops, newHypervisorSnapshotReserve,
+                    Outcome<Volume> outcome = resizeVolumeThroughJobQueue(vm.getId(), volume.getId(), currentSize, newSize, newMinIops, newMaxIops, newHypervisorSnapshotReserve,
                             newDiskOffering != null ? cmd.getNewDiskOfferingId() : null, shrinkOk);
 
                     try {
@@ -1636,6 +1636,9 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
     private VolumeVO orchestrateResizeVolume(long volumeId, long currentSize, long newSize, Long newMinIops, Long newMaxIops, Integer newHypervisorSnapshotReserve, Long newDiskOfferingId,
                                              boolean shrinkOk) {
         VolumeVO volume = _volsDao.findById(volumeId);
+        if (currentSize != newSize) {
+            validateSystemVmIsStoppedForResize(volume);
+        }
         UserVmVO userVm = _userVmDao.findById(volume.getInstanceId());
         StoragePoolVO storagePool = _storagePoolDao.findById(volume.getPoolId());
         Long currentDiskOfferingId = volume.getDiskOfferingId();
@@ -2416,6 +2419,10 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
                 logger.error("For ROOT volume resize VM should be in Stopped state.");
                 throw new InvalidParameterValueException("The current VM state is '" + userVm.getState() + "'. But the VM should be in " + State.Stopped + " state.");
             }
+        }
+
+        VMInstanceVO vm = _vmInstanceDao.findById(volume.getInstanceId());
+        if (vm != null) {
             // serialize VM operation
             AsyncJobExecutionContext jobContext = AsyncJobExecutionContext.getCurrentExecutionContext();
 
@@ -2424,7 +2431,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
 
                 VmWorkJobVO placeHolder = null;
 
-                placeHolder = createPlaceHolderWork(userVm.getId());
+                placeHolder = createPlaceHolderWork(vm.getId());
 
                 try {
                     return orchestrateResizeVolume(volume.getId(), currentSize, newSize, newMinIops, newMaxIops, newHypervisorSnapshotReserve,
@@ -2433,7 +2440,7 @@ public class VolumeApiServiceImpl extends ManagerBase implements VolumeApiServic
                     _workJobDao.expunge(placeHolder.getId());
                 }
             } else {
-                Outcome<Volume> outcome = resizeVolumeThroughJobQueue(userVm.getId(), volume.getId(), currentSize, newSize, newMinIops, newMaxIops, newHypervisorSnapshotReserve,
+                Outcome<Volume> outcome = resizeVolumeThroughJobQueue(vm.getId(), volume.getId(), currentSize, newSize, newMinIops, newMaxIops, newHypervisorSnapshotReserve,
                         newDiskOffering != null ? newDiskOffering.getId() : null, shrinkOk);
 
                 try {
