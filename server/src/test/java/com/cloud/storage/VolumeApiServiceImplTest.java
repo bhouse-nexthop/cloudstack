@@ -65,6 +65,7 @@ import org.apache.cloudstack.framework.jobs.AsyncJobManager;
 import org.apache.cloudstack.framework.jobs.Outcome;
 import org.apache.cloudstack.framework.jobs.dao.AsyncJobJoinMapDao;
 import org.apache.cloudstack.framework.jobs.impl.AsyncJobVO;
+import org.apache.cloudstack.framework.jobs.impl.VmWorkJobVO;
 import org.apache.cloudstack.resourcedetail.dao.SnapshotPolicyDetailsDao;
 import org.apache.cloudstack.snapshot.SnapshotHelper;
 import org.apache.cloudstack.storage.datastore.db.ImageStoreDao;
@@ -81,6 +82,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -143,6 +145,9 @@ import com.cloud.vm.VMInstanceVO;
 import com.cloud.vm.VirtualMachine;
 import com.cloud.vm.VirtualMachine.State;
 import com.cloud.vm.VirtualMachineManager;
+import com.cloud.vm.VmWorkConstants;
+import com.cloud.vm.VmWorkJobHandlerProxy;
+import com.cloud.vm.VmWorkResizeVolume;
 import com.cloud.vm.dao.UserVmDao;
 import com.cloud.vm.dao.VMInstanceDao;
 import com.cloud.vm.snapshot.VMSnapshot;
@@ -2317,10 +2322,9 @@ public class VolumeApiServiceImplTest {
     }
 
     /**
-     * Grows the 425 GiB volumeVoMock to 1000 GiB.
+     * A size-only resize command that grows the 425 GiB volumeVoMock to 1000 GiB.
      */
-    @Test
-    public void resizeVolumeSizeOnlyOnRunningRouterIsRefused() throws ResourceAllocationException {
+    private ResizeVolumeCmd mockSizeOnlyResizeCmd() {
         ResizeVolumeCmd cmd = new ResizeVolumeCmd();
         ReflectionTestUtils.setField(cmd, "id", volumeMockId);
         ReflectionTestUtils.setField(cmd, "size", 1000L);
@@ -2332,11 +2336,83 @@ public class VolumeApiServiceImplTest {
         Mockito.when(_diskOfferingDao.findById(diskOfferingMockId)).thenReturn(diskOfferingMock);
         Mockito.doReturn(false).when(volumeApiServiceImpl).isNotPossibleToResize(volumeVoMock, diskOfferingMock);
         Mockito.when(volumeDataFactoryMock.getVolume(volumeMockId)).thenReturn(volumeInfoMock);
+        return cmd;
+    }
+
+    @Test
+    public void resizeVolumeSizeOnlyOnRunningRouterIsRefused() throws ResourceAllocationException {
+        ResizeVolumeCmd cmd = mockSizeOnlyResizeCmd();
         mockVmInstance(VirtualMachine.Type.DomainRouter, State.Running);
 
         try {
             volumeApiServiceImpl.resizeVolume(cmd);
             Assert.fail("A size-only resize of a running router's volume must be refused");
+        } catch (InvalidParameterValueException e) {
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("Stop the system VM"));
+        }
+        Mockito.verify(volumeServiceMock, Mockito.never()).resize(any(VolumeInfo.class));
+    }
+
+    /**
+     * A start of the router is queued by the router's id in the VM work queue, with the work job type
+     * {@link VirtualMachine.Type#Instance} that every VM work job uses. The resize must join the same queue.
+     */
+    @Test
+    public void resizeVolumeOfStoppedRouterRunsInTheRoutersVmWorkQueue() throws ResourceAllocationException {
+        ResizeVolumeCmd cmd = mockSizeOnlyResizeCmd();
+        VMInstanceVO router = mockVmInstance(VirtualMachine.Type.DomainRouter, State.Stopped);
+        Mockito.when(router.getId()).thenReturn(vmInstanceMockId);
+        Mockito.when(storageMgr.storagePoolHasEnoughSpaceForResize(any(), anyLong(), anyLong())).thenReturn(true);
+        @SuppressWarnings("unchecked")
+        Outcome<Volume> outcome = Mockito.mock(Outcome.class);
+        Mockito.when(outcome.getJob()).thenReturn(new AsyncJobVO());
+        Mockito.doAnswer(invocation -> {
+            invocation.callRealMethod();
+            return outcome;
+        }).when(volumeApiServiceImpl).resizeVolumeThroughJobQueue(anyLong(), anyLong(), anyLong(), anyLong(),
+                nullable(Long.class), nullable(Long.class), nullable(Integer.class), nullable(Long.class), anyBoolean());
+
+        volumeApiServiceImpl.resizeVolume(cmd);
+
+        ArgumentCaptor<VmWorkJobVO> workJob = ArgumentCaptor.forClass(VmWorkJobVO.class);
+        Mockito.verify(_jobMgr).submitAsyncJob(workJob.capture(), Mockito.eq(VmWorkConstants.VM_WORK_QUEUE), Mockito.eq(vmInstanceMockId));
+        Assert.assertEquals(VmWorkResizeVolume.class.getName(), workJob.getValue().getCmd());
+        Assert.assertEquals(VirtualMachine.Type.Instance, workJob.getValue().getVmType());
+        Assert.assertEquals(vmInstanceMockId, workJob.getValue().getVmInstanceId());
+        Mockito.verify(volumeServiceMock, Mockito.never()).resize(any(VolumeInfo.class));
+    }
+
+    @Test
+    public void resizeVolumeInternalOfStoppedRouterRunsInTheRoutersVmWorkQueue() throws ResourceAllocationException {
+        VMInstanceVO router = mockVmInstance(VirtualMachine.Type.DomainRouter, State.Stopped);
+        Mockito.when(router.getId()).thenReturn(vmInstanceMockId);
+        @SuppressWarnings("unchecked")
+        Outcome<Volume> outcome = Mockito.mock(Outcome.class);
+        Mockito.when(outcome.getJob()).thenReturn(new AsyncJobVO());
+        Mockito.doReturn(outcome).when(volumeApiServiceImpl).resizeVolumeThroughJobQueue(anyLong(), anyLong(), anyLong(), anyLong(),
+                nullable(Long.class), nullable(Long.class), nullable(Integer.class), nullable(Long.class), anyBoolean());
+
+        volumeApiServiceImpl.resizeVolumeInternal(volumeVoMock, null, 425L << 30, 1000L << 30, null, null, null, false);
+
+        Mockito.verify(volumeApiServiceImpl).resizeVolumeThroughJobQueue(Mockito.eq(vmInstanceMockId), anyLong(), anyLong(), anyLong(),
+                nullable(Long.class), nullable(Long.class), nullable(Integer.class), nullable(Long.class), anyBoolean());
+        Mockito.verify(volumeServiceMock, Mockito.never()).resize(any(VolumeInfo.class));
+    }
+
+    /**
+     * The router was stopped when the resize was accepted and started before the queued resize job ran.
+     */
+    @Test
+    public void queuedResizeOfRouterStartedSinceTheRequestIsRefused() throws Exception {
+        ReflectionTestUtils.setField(volumeApiServiceImpl, "_jobHandlerProxy", new VmWorkJobHandlerProxy(volumeApiServiceImpl));
+        Mockito.when(volumeDaoMock.findById(volumeMockId)).thenReturn(volumeVoMock);
+        mockVmInstance(VirtualMachine.Type.DomainRouter, State.Running);
+        VmWorkResizeVolume work = new VmWorkResizeVolume(1L, 1L, vmInstanceMockId, VolumeApiServiceImpl.VM_WORK_JOB_HANDLER, volumeMockId,
+                425L << 30, 1000L << 30, null, null, null, null, false);
+
+        try {
+            volumeApiServiceImpl.handleVmWorkJob(work);
+            Assert.fail("The queued resize of a router that is now running must be refused");
         } catch (InvalidParameterValueException e) {
             Assert.assertTrue(e.getMessage(), e.getMessage().contains("Stop the system VM"));
         }
@@ -2508,6 +2584,7 @@ public class VolumeApiServiceImplTest {
         when(stoppedVm.getState()).thenReturn(State.Stopped); // authoritative cloud state
         // getPowerState() deliberately NOT stubbed – power_state lag scenario
         when(userVmDaoMock.findById(vmId)).thenReturn(stoppedVm);
+        when(_vmInstanceDao.findById(vmId)).thenReturn(stoppedVm);
 
         when(volumeDaoMock.getHypervisorType(volumeId)).thenReturn(HypervisorType.VMware);
 
